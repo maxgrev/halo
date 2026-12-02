@@ -255,7 +255,8 @@ def _sort_route(indices: torch.Tensor, weights: torch.Tensor) -> tuple[torch.Ten
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("use_bias", [True, False], ids=["with_bias", "no_bias"])
 @pytest.mark.parametrize("norm_topk_prob", [True, False], ids=["norm", "unnorm"])
-def test_cuda_nemotron_fused_router_parity(dtype, use_bias, norm_topk_prob):
+def test_cuda_nemotron_fused_router_parity(dtype, use_bias, norm_topk_prob, monkeypatch):
+    monkeypatch.setenv("HALO_NEMOTRON_FUSED_ROUTER", "1")
     torch.manual_seed(_SEED)
     T, H, E, top_k = 131, 512, 128, 6
     scale = 2.5

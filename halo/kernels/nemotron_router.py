@@ -23,7 +23,7 @@ _ROUTER_HITS = 0
 
 def nemotron_fused_router_enabled() -> bool:
     """Read dynamically so shared-weights in-process A/B benchmarks can toggle without reloading."""
-    return env_flag("HALO_NEMOTRON_FUSED_ROUTER", True) and env_flag("HALO_NEMOTRON_KERNELS", True)
+    return env_flag("HALO_NEMOTRON_FUSED_ROUTER", False) and env_flag("HALO_NEMOTRON_KERNELS", True)
 
 
 def nemotron_bf16_router_enabled() -> bool:
