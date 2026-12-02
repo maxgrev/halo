@@ -188,5 +188,66 @@ def test_a_reentrant_layers_cache_dies_with_its_recompute():
     assert _alive(caches) == [], "a replay cache outlived the backward while the loss is still held"
 
 
+def test_scoped_checkpoint_func_direct_max_tokens_metadata_and_cpu_fallback():
+    seen = []
+
+    def fake_checkpoint(function, *args, **kwargs):
+        function(*args, **kwargs)
+        return function(*args, **kwargs)
+
+    def body(x):
+        scope = active_recompute_scope()
+        seen.append(None if scope is None else scope.is_recompute)
+        return x * 2
+
+    wrapped_zero = scoped_checkpoint_func(fake_checkpoint, direct_max_tokens=0)
+    assert scoped_checkpoint_func(wrapped_zero, direct_max_tokens=0) is wrapped_zero
+
+    wrapped_32 = scoped_checkpoint_func(wrapped_zero, direct_max_tokens=32)
+    assert wrapped_32 is not wrapped_zero
+    assert getattr(wrapped_32, "_direct_max_tokens", 0) == 32
+    assert scoped_checkpoint_func(wrapped_32, direct_max_tokens=32) is wrapped_32
+
+    # CPU tensors always take the 2-pass checkpoint path even when token count <= direct_max_tokens.
+    x = torch.randn(1, 16, HIDDEN, requires_grad=True)
+    wrapped_32(body, x)
+    assert seen == [False, True]
+
+
+def test_nemotron_gradient_checkpointing_layer_passes_hidden_tensor_to_scoped_func():
+    """Verify _extract_hidden_tensor finds NemotronHBlock's hidden_states through transformers' GC wrapper."""
+    from transformers import NemotronHConfig, NemotronHForCausalLM  # noqa: PLC0415
+
+    from halo.models.gradient_checkpointing import (  # noqa: PLC0415
+        _extract_hidden_tensor,
+        enable_scoped_gradient_checkpointing,
+    )
+    from tests.common.models import TINY_NEMOTRON_H_CONFIG  # noqa: PLC0415
+
+    cfg = NemotronHConfig(
+        **{
+            **TINY_NEMOTRON_H_CONFIG,
+            "num_hidden_layers": 2,
+            "layers_block_type": ["mamba", "moe"],
+        }
+    )
+    model = NemotronHForCausalLM(cfg).train()
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    captured_shapes = []
+    orig_gc = model.model.layers[0]._gradient_checkpointing_func
+
+    def spy_gc(function, *args, **kwargs):
+        hs = _extract_hidden_tensor(function, args, kwargs)
+        captured_shapes.append(tuple(hs.shape) if hs is not None else None)
+        return orig_gc(function, *args, **kwargs)
+
+    model.model.layers[0]._gradient_checkpointing_func = spy_gc
+    ids = torch.randint(4, cfg.vocab_size, (1, 24))
+    loss = model(input_ids=ids, labels=ids, use_cache=False).loss
+    loss.backward()
+    assert captured_shapes == [(1, 24, cfg.hidden_size)], f"Expected [(1, 24, H)], got {captured_shapes}"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

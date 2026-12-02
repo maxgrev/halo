@@ -56,9 +56,9 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
-# B200 and B300, where the multi-tensor launch is measured. Elsewhere each launch steps one tensor at TABLE_SIZE 1,
-# which compiles to a lone tensor's per-element code.
-_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(10, 0), (10, 3)})
+# Hopper (H100/H200) and Blackwell (B200/B300), where the multi-tensor launch is measured. Elsewhere each launch steps
+# one tensor at TABLE_SIZE 1, which compiles to a lone tensor's per-element code.
+_MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -245,13 +245,23 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
+def _fused_update(
+    p: Tensor,
+    name: str,
+    state: dict,
+    group: dict,
+    *,
+    param_idx: int | None = None,
+    hparams: tuple[float, float, float, float, float, float, float, float] | None = None,
+) -> _FusedUpdate:
     tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
     step = state["step"]
     # The kernel derives both noise streams from the first seed.
-    seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
-    beta1, beta2 = group["betas"]
-    hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+    idx = sr_param_index(name) if param_idx is None else param_idx
+    seed = sr_seed_pair(_SR_KEY, step, idx)[0]
+    if hparams is None:
+        beta1, beta2 = group["betas"]
+        hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
@@ -282,7 +292,12 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
             column.append(byte_offset // size)
         num_programs += (n + per_program - 1) // per_program
     index = torch.tensor(rows, dtype=torch.int64)
-    hparams = torch.tensor(list(zip(*(update.hparams for update in updates), strict=True)), dtype=torch.float32)
+    h0 = updates[0].hparams
+    if all(update.hparams == h0 for update in updates):
+        n_u = len(updates)
+        hparams = torch.tensor([[v] * n_u for v in h0], dtype=torch.float32)
+    else:
+        hparams = torch.tensor(list(zip(*(update.hparams for update in updates), strict=True)), dtype=torch.float32)
     return index, hparams, num_programs
 
 
@@ -387,7 +402,7 @@ def _eager_adam_bf16_step(
 
 class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     """bf16 params take the fused Triton step (eager with ``use_triton=False`` or off CUDA), many per launch on
-    sm_100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
+    sm_90/100/103 and one elsewhere; fp32 params (``fp32_router`` / ``fp32_experts``) take plain AdamW."""
 
     def __init__(
         self,
@@ -411,6 +426,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        self._sr_idx_cache: dict[str, int] = {}
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -435,9 +451,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         fused_params = []
+        sr_idx_cache = self._sr_idx_cache
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
+            group_hparams_cache: dict[int, tuple[float, float, float, float, float, float, float, float]] = {}
+            beta1, beta2 = group["betas"]
+            one_minus_b1, one_minus_b2 = 1.0 - beta1, 1.0 - beta2
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = self.state[p]
@@ -451,7 +471,16 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
+                    step_n = state["step"]
+                    hp = group_hparams_cache.get(step_n)
+                    if hp is None:
+                        hp = (*_step_hparams(group, step_n), one_minus_b1, one_minus_b2)
+                        group_hparams_cache[step_n] = hp
+                    pidx = sr_idx_cache.get(name)
+                    if pidx is None:
+                        pidx = sr_param_index(name)
+                        sr_idx_cache[name] = pidx
+                    update = _fused_update(p, name, state, group, param_idx=pidx, hparams=hp)
                     if not update.tensors[0].numel():
                         continue
                     launch = pending[update.group_key]

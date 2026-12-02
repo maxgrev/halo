@@ -103,13 +103,36 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
-def scoped_checkpoint_func(inner: Callable) -> Callable:
-    """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
+def _extract_hidden_tensor(function: Callable, args: tuple, kwargs: dict) -> torch.Tensor | None:
+    """First floating >=2D tensor from positional args, kwargs['hidden_states'], or partial keywords."""
+    for arg in args:
+        if isinstance(arg, torch.Tensor) and arg.ndim >= 2 and arg.is_floating_point():
+            return arg
+    cand = kwargs.get("hidden_states")
+    if isinstance(cand, torch.Tensor) and cand.ndim >= 2 and cand.is_floating_point():
+        return cand
+    if isinstance(function, functools.partial) and function.keywords:
+        cand = function.keywords.get("hidden_states")
+        if isinstance(cand, torch.Tensor) and cand.ndim >= 2 and cand.is_floating_point():
+            return cand
+    return None
+
+
+def scoped_checkpoint_func(inner: Callable, *, direct_max_tokens: int = 0) -> Callable:
+    """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all.
+    When ``direct_max_tokens > 0`` and a CUDA hidden-state tensor has at most that many tokens during forward, bypass
+    recomputation and execute ``function`` directly with autograd enabled."""
     if getattr(inner, "_ep_scoped", False):
-        return inner
+        if getattr(inner, "_direct_max_tokens", 0) == direct_max_tokens:
+            return inner
+        inner = inner.__wrapped__
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
+        if direct_max_tokens > 0 and torch.is_grad_enabled() and not in_backward_pass():
+            hs = _extract_hidden_tensor(function, args, kwargs)
+            if hs is not None and hs.is_cuda and hs.shape[-1] > 0 and (hs.numel() // hs.shape[-1]) <= direct_max_tokens:
+                return function(*args, **kwargs)
         scope = RecomputeScope()
 
         def in_scope(*call_args, **call_kwargs):
@@ -119,10 +142,11 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
         return inner(in_scope, *args, **kwargs)
 
     scoped._ep_scoped = True
+    scoped._direct_max_tokens = direct_max_tokens
     return scoped
 
 
-def install_recompute_scopes(model) -> int:
+def install_recompute_scopes(model, *, direct_max_tokens: int = 0) -> int:
     """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
     already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function."""
     installed = 0
@@ -130,7 +154,7 @@ def install_recompute_scopes(model) -> int:
         inner = getattr(module, "_gradient_checkpointing_func", None)
         if inner is None:
             continue
-        module._gradient_checkpointing_func = scoped_checkpoint_func(inner)
+        module._gradient_checkpointing_func = scoped_checkpoint_func(inner, direct_max_tokens=direct_max_tokens)
         installed += 1
     return installed
 
@@ -146,7 +170,7 @@ def _split_enable_kwargs(
     return kwargs or None, every_n_layers, offload
 
 
-def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str) -> Callable:
+def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str, *, direct_max_tokens: int = 0) -> Callable:
     """``enable`` followed by the scope install, taking the checkpoint kwargs first or as ``kwargs_name``."""
 
     @functools.wraps(enable)
@@ -154,14 +178,14 @@ def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str) -> Call
         checkpointing_kwargs = named.pop(kwargs_name, checkpointing_kwargs)
         kwargs, every_n_layers, offload = _split_enable_kwargs(checkpointing_kwargs, every_n_layers, offload)
         result = enable(**{kwargs_name: kwargs}, every_n_layers=every_n_layers, offload=offload, **named)
-        install_recompute_scopes(model)
+        install_recompute_scopes(model, direct_max_tokens=direct_max_tokens)
         return result
 
     enable_with_scopes._ep_scoped = True
     return enable_with_scopes
 
 
-def _rescope_on_reenable(model: nn.Module) -> None:
+def _rescope_on_reenable(model: nn.Module, *, direct_max_tokens: int = 0) -> None:
     """A re-enable installs HF's bare checkpoint function, and online GRPO re-enables every step. Both spellings are
     wrapped: TRL calls ``gradient_checkpointing_enable``, transformers' Trainer ``activation_checkpointing_enable``."""
     for method, kwargs_name in (
@@ -170,10 +194,16 @@ def _rescope_on_reenable(model: nn.Module) -> None:
     ):
         enable = getattr(model, method, None)
         if enable is not None and not getattr(enable, "_ep_scoped", False):
-            setattr(model, method, _scoped_enable(model, enable, kwargs_name))
+            setattr(
+                model,
+                method,
+                _scoped_enable(model, enable, kwargs_name, direct_max_tokens=direct_max_tokens),
+            )
 
 
-def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpointing_kwargs: dict) -> None:
+def enable_scoped_gradient_checkpointing(
+    model: nn.Module, *, gradient_checkpointing_kwargs: dict, direct_max_tokens: int = 0
+) -> None:
     """An EP layer replays its DeepEP dispatch/combine from the scope, as a fresh all-to-all in the recompute would
     invalidate the handle the first pass's backward still holds."""
     if not hasattr(model, "gradient_checkpointing_enable"):
@@ -188,16 +218,18 @@ def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpoin
     model.gradient_checkpointing_enable(
         gradient_checkpointing_kwargs=kwargs, every_n_layers=every_n_layers, offload=offload
     )
-    scoped = install_recompute_scopes(model)
+    scoped = install_recompute_scopes(model, direct_max_tokens=direct_max_tokens)
     if scoped == 0:
         raise RuntimeError(
             f"gradient_checkpointing=True but {type(model).__name__}.gradient_checkpointing_enable() "
             f"installed no checkpoint function: EP's dispatch replay hangs off that function, so the "
             f"run would issue a second DeepEP dispatch inside backward and corrupt every gradient."
         )
-    _rescope_on_reenable(model)
+    _rescope_on_reenable(model, direct_max_tokens=direct_max_tokens)
+    direct_info = f", direct_max_tokens={direct_max_tokens}" if direct_max_tokens > 0 else ""
     logger.info(
-        f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers})"
+        f"Gradient checkpointing enabled on {scoped} modules "
+        f"(kwargs={kwargs}, every_n_layers={every_n_layers}{direct_info})"
     )
 
 
@@ -219,6 +251,14 @@ def _declares_non_reentrant(checkpoint_func: Callable) -> bool:
     return getattr(checkpoint_func, "keywords", {}).get("use_reentrant") is False
 
 
+@functools.cache
+def _first_forward_param(cls: type) -> str | None:
+    params = inspect.signature(cls.forward).parameters
+    it = iter(params)
+    first = next(it, None)
+    return next(it, None) if first == "self" else first
+
+
 def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
     """A reentrant checkpoint's outputs carry a gradient only if a positional input does. transformers' input-grad hook
     gives that to the text embedding and to a tower declaring ``get_input_embeddings``; any other layer behind frozen
@@ -231,7 +271,7 @@ def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple
     if _declares_non_reentrant(layer._gradient_checkpointing_func):
         return args, kwargs
     if not args:
-        first_parameter = next(iter(inspect.signature(layer.forward).parameters), None)
+        first_parameter = _first_forward_param(type(layer))
         if isinstance(kwargs.get(first_parameter), torch.Tensor):
             args = (kwargs[first_parameter],)
             kwargs = {name: value for name, value in kwargs.items() if name != first_parameter}

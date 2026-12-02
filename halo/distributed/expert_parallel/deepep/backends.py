@@ -32,9 +32,20 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.env import env_flag
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
+
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except ImportError:  # pragma: no cover — CPU-only environments without Triton
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
 
 if TYPE_CHECKING:
     from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
@@ -46,6 +57,31 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
+
+if _HAS_TRITON:
+
+    @triton.jit(do_not_specialize=["n_rows", "stride_row"])
+    def _pad_rows_to_width_kernel(
+        src_ptr,
+        dst_ptr,
+        n_rows,
+        stride_row,
+        HIDDEN: tl.constexpr,
+        PADDED_HIDDEN: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        """Copy row-strided ``[n_rows, HIDDEN]`` into contiguous zero-padded ``[n_rows, PADDED_HIDDEN]`` in one pass."""
+        row = tl.program_id(0).to(tl.int64)
+        if row >= n_rows:
+            return
+        src_row = src_ptr + row * stride_row
+        dst_row = dst_ptr + row * PADDED_HIDDEN
+        for col_start in tl.static_range(0, PADDED_HIDDEN, BLOCK_H):
+            cols = col_start + tl.arange(0, BLOCK_H)
+            vals = tl.load(src_row + cols, mask=cols < HIDDEN, other=0.0)
+            tl.store(dst_row + cols, vals, mask=cols < PADDED_HIDDEN)
+else:
+    _pad_rows_to_width_kernel = None
 
 
 @lru_cache(maxsize=1)
@@ -231,6 +267,7 @@ class DeepEPBackend(ABC):
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
         self._arena: _Arena | None = None
+        self.accepts_row_strided: bool = False
 
     @property
     def buffer(self):
@@ -275,6 +312,7 @@ class _ElasticBackend(DeepEPBackend):
         self._resolved_num_sms = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
+        self.accepts_row_strided = self._needs_pad
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
@@ -334,7 +372,7 @@ class _ElasticBackend(DeepEPBackend):
         if DEEPEP_NUM_SMS:
             return DEEPEP_NUM_SMS
         try:
-            return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
+            theoretical = self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
             # Seen on some cross-NVLink-domain Blackwell topologies.
             logger.warning(
@@ -342,6 +380,15 @@ class _ElasticBackend(DeepEPBackend):
                 f"falling back to num_sms={DEEPEP_DEFAULT_INTERNODE_NUM_SMS} (override with HALO_DEEPEP_NUM_SMS)."
             )
             return DEEPEP_DEFAULT_INTERNODE_NUM_SMS
+        if (
+            not self._d.spans_domains
+            and self._padded_hidden >= 2048
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (9, 0)
+            and env_flag("HALO_DEEPEP_HOPPER_WIDE_SMS", False)
+        ):
+            return max(theoretical, 24)
+        return theoretical
 
     def _log_built(self, capacity: int, deterministic: bool) -> None:
         d = self._d
@@ -398,6 +445,28 @@ class _ElasticBackend(DeepEPBackend):
             return t
         hidden = self._d.hidden_dim
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
+        if (
+            _HAS_TRITON
+            and t.is_cuda
+            and t.ndim == 2
+            and t.stride(-1) == 1
+            and t.shape[0] > 0
+            and t.is_floating_point()
+        ):
+            n_rows = t.shape[0]
+            block_h = triton.next_power_of_2(self._padded_hidden) if self._padded_hidden <= 4096 else 1024
+            num_warps = 8 if block_h >= 2048 else 4
+            _pad_rows_to_width_kernel[(n_rows,)](
+                t,
+                out,
+                n_rows,
+                t.stride(0),
+                HIDDEN=hidden,
+                PADDED_HIDDEN=self._padded_hidden,
+                BLOCK_H=block_h,
+                num_warps=num_warps,
+            )
+            return out
         out[..., :hidden].copy_(t)
         out[..., hidden:].zero_()
         return out
