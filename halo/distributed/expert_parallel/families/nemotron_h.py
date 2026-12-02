@@ -9,8 +9,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.env import env_flag
 from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation
+from halo.kernels.nemotron_router import can_use_nemotron_router, nemotron_fused_route
 from halo.models.moe.family_specs import NEMOTRON_H
+
+_nemotron_shared_streams: dict[int, torch.cuda.Stream] = {}
 
 
 class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
@@ -70,6 +74,58 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), self.gate.weight.float())
+
+    def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self.n_group == 1
+            and self._forced_topk_indices is None
+            and self._transient_balancing_bias(flat) is None
+            and can_use_nemotron_router(flat, self.gate.weight, self.top_k)
+        ):
+            target = self._native_balancing_target()
+            if target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
+                raise AttributeError(
+                    f"{type(self).__name__} declares the balancing slot "
+                    f"'{self._native_balancing_attr}' as the bias its own selection applies, but this "
+                    f"instance carries no such tensor — the family renamed it upstream. Routing on would "
+                    f"silently drop the pretrained correction bias. Fix the declaration, or override "
+                    f"_native_slot_absence_is_legal() to answer True for the configuration that omits it."
+                )
+            bias = getattr(*target) if target is not None else None
+            return nemotron_fused_route(
+                flat,
+                self.gate.weight,
+                bias,
+                self.top_k,
+                self.routed_scaling_factor,
+                norm_topk_prob=self.norm_topk_prob,
+                eps=self._TOPK_WEIGHT_NORM_EPS,
+            )
+        return super()._route_hidden_states(flat, **kwargs)
+
+    def _dispatch_compute_combine_shared(
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        orig_shape: torch.Size,
+        shared_fn: Callable[[], torch.Tensor] | None,
+    ) -> torch.Tensor:
+        if shared_fn is not None and flat.is_cuda and env_flag("HALO_NEMOTRON_SHARED_OVERLAP", False):
+            idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
+            if idx not in _nemotron_shared_streams:
+                _nemotron_shared_streams[idx] = torch.cuda.Stream(device=idx)
+            side = _nemotron_shared_streams[idx]
+            current = torch.cuda.current_stream()
+            side.wait_stream(current)
+            with torch.cuda.stream(side):
+                shared = shared_fn()
+            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+            current.wait_stream(side)
+            shared.record_stream(current)
+            return routed + shared
+        return super()._dispatch_compute_combine_shared(flat, experts, weights, input_dtype, orig_shape, shared_fn)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

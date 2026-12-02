@@ -362,6 +362,54 @@ def _patch_mlp() -> None:
     patch_layer_forward(mlp_cls, forward)
 
 
+class _FusedRelu2Module(nn.Module):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return fused_relu2(x)
+
+
+_FUSED_RELU2_MODULE = _FusedRelu2Module()
+
+
+def _has_cuda_tensor(args: tuple, kwargs: dict) -> bool:
+    return any(isinstance(arg, torch.Tensor) and arg.is_cuda for arg in args) or any(
+        isinstance(arg, torch.Tensor) and arg.is_cuda for arg in kwargs.values()
+    )
+
+
+def _patch_moe_experts() -> None:
+    experts_cls = getattr(nemotron_modeling, "NemotronHExperts", None)
+    if experts_cls is None or getattr(experts_cls.forward, "_halo_nemotron_patched", False):
+        return
+    original_forward = experts_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, *args, **kwargs):
+        act_fn = getattr(self, "act_fn", None)
+        if (
+            act_fn is not None
+            and act_fn is not _FUSED_RELU2_MODULE
+            and act_fn is not fused_relu2
+            and fused_relu2_enabled()
+            and _has_cuda_tensor(args, kwargs)
+        ):
+            uses_relu2 = getattr(self, "_halo_uses_relu2", None)
+            if uses_relu2 is None or getattr(self, "_halo_latched_act_fn", None) is not act_fn:
+                uses_relu2 = is_relu2_activation(act_fn)
+                self._halo_uses_relu2 = uses_relu2
+                self._halo_latched_act_fn = act_fn
+            if uses_relu2:
+                self.act_fn = _FUSED_RELU2_MODULE if isinstance(act_fn, nn.Module) else fused_relu2
+                try:
+                    return original_forward(self, *args, **kwargs)
+                finally:
+                    self.act_fn = act_fn
+        return original_forward(self, *args, **kwargs)
+
+    forward._halo_nemotron_patched = True
+    forward._halo_original = original_forward
+    patch_layer_forward(experts_cls, forward)
+
+
 def _patch_model_forward() -> None:
     model_cls = nemotron_modeling.NemotronHModel
     if getattr(model_cls.forward, "_halo_nemotron_patched", False):
@@ -459,11 +507,12 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_gated_norm()
     _patch_mlp()
+    _patch_moe_experts()
     _patch_model_forward()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan (SSD kernel + doc isolation), gated RMSNorm, relu2 MLP, position_ids "
-            "memo, time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan (SSD kernel + doc isolation), gated RMSNorm, relu2 MLP/experts, "
+            "position_ids memo, time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )

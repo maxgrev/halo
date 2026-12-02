@@ -8,14 +8,24 @@
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from transformers import NemotronHConfig, NemotronHForCausalLM
 from transformers import modeling_flash_attention_utils as flash_utils
-from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMLP, NemotronHRMSNormGated
+from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMLP, NemotronHMoE, NemotronHRMSNormGated
 
+from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.kernels.fused_relu2 import fused_relu2, is_relu2_activation
+from halo.kernels.nemotron_router import (
+    can_use_nemotron_router,
+    get_nemotron_router_hits,
+    nemotron_fused_route,
+    reset_nemotron_router_hits,
+)
 from halo.kernels.nemotron_ssd import can_use_nemotron_ssd, nemotron_rms_norm_gated, nemotron_ssd_chunk_scan
 from halo.models.attention.backend_setup import POSIDS_PACKED_MEMO_ATTR, patch_transformers_flash_posids_memo
 from halo.models.families import nemotron_h
@@ -23,6 +33,7 @@ from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.packed_flash_varlen import AttentionHostReads, install_reference_flash
+from tests.common.parallelism import single_process_ep_config
 
 _SEED = 2026
 
@@ -233,3 +244,182 @@ def test_cuda_ssd_initial_and_final_state_parity():
     gr = torch.autograd.grad((y_ref, fs_ref), (xr, dtr, Ar, Br, Cr, Dr, dt_bias_r, init_r), (dy, dfs))
     for name, ga, gb in zip(("x", "dt", "A", "B", "C", "D", "dt_bias", "init"), g, gr, strict=True):
         assert _rel_err(ga, gb) <= 1e-4, f"{name}: {_rel_err(ga, gb)}"
+
+
+def _sort_route(indices: torch.Tensor, weights: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    order = indices.argsort(dim=-1)
+    return indices.gather(1, order), weights.gather(1, order)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel parity tests")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_bias", [True, False], ids=["with_bias", "no_bias"])
+@pytest.mark.parametrize("norm_topk_prob", [True, False], ids=["norm", "unnorm"])
+def test_cuda_nemotron_fused_router_parity(dtype, use_bias, norm_topk_prob):
+    torch.manual_seed(_SEED)
+    T, H, E, top_k = 131, 512, 128, 6
+    scale = 2.5
+    eps = 1e-20
+
+    flat_base = torch.randn(T, H, device="cuda", dtype=torch.float32) * 0.05
+    weight_base = torch.randn(E, H, device="cuda", dtype=torch.float32) * 0.05
+    picked = (torch.arange(top_k, device="cuda")[None, :] * 13 + torch.arange(T, device="cuda")[:, None] * 5) % E
+    flat_base.scatter_add_(1, picked, torch.linspace(3.0, 1.5, top_k, device="cuda").expand(T, top_k))
+    weight_base[:, :E] += torch.eye(E, device="cuda", dtype=torch.float32) * 1.5
+
+    flat = flat_base.to(dtype).detach().requires_grad_(True)
+    weight = weight_base.to(dtype).detach().requires_grad_(True)
+    bias = torch.linspace(-0.08, 0.08, E, device="cuda", dtype=torch.float32) if use_bias else None
+
+    assert can_use_nemotron_router(flat, weight, top_k)
+    idx, w = nemotron_fused_route(flat, weight, bias, top_k, scale, norm_topk_prob=norm_topk_prob, eps=eps)
+    assert idx.dtype == torch.int64
+    assert w.dtype == torch.float32
+
+    flat_ref = flat.detach().clone().requires_grad_(True)
+    weight_ref = weight.detach().clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", enabled=False):
+        logits_ref = F.linear(flat_ref.float(), weight_ref.float())
+        scores_ref = logits_ref.sigmoid()
+        sel_ref = scores_ref + bias.float() if bias is not None else scores_ref
+        idx_ref = torch.topk(sel_ref, k=top_k, dim=-1, sorted=True)[1]
+        w_ref = scores_ref.gather(1, idx_ref)
+        if norm_topk_prob:
+            w_ref = w_ref / (w_ref.sum(dim=-1, keepdim=True) + eps)
+        w_ref = w_ref * scale
+
+    assert torch.equal(idx, idx_ref)
+    tol = 1e-4 if dtype == torch.float32 else 1e-2
+    assert _rel_err(w, w_ref) <= tol
+
+    grad_w = torch.randn_like(w)
+    d_flat, d_weight = torch.autograd.grad(w, (flat, weight), grad_w)
+    d_flat_ref, d_weight_ref = torch.autograd.grad(w_ref, (flat_ref, weight_ref), grad_w)
+    assert d_flat.dtype == dtype
+    assert d_weight.dtype == dtype
+    assert _rel_err(d_flat, d_flat_ref) <= tol
+    assert _rel_err(d_weight, d_weight_ref) <= tol
+
+    # Verify T == 0 empty-batch edge case cleanly produces empty outputs and zero weight grad.
+    empty_flat = torch.empty((0, H), device="cuda", dtype=dtype, requires_grad=True)
+    empty_weight = weight.detach().clone().requires_grad_(True)
+    idx_empty, w_empty = nemotron_fused_route(
+        empty_flat, empty_weight, bias, top_k, scale, norm_topk_prob=norm_topk_prob, eps=eps
+    )
+    assert idx_empty.shape == (0, top_k) and idx_empty.dtype == torch.int64
+    assert w_empty.shape == (0, top_k) and w_empty.dtype == torch.float32
+    d_ef, d_ew = torch.autograd.grad(w_empty.sum(), (empty_flat, empty_weight))
+    assert d_ef.shape == (0, H) and torch.all(d_ew == 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel parity tests")
+def test_cuda_ep_nemotron_layer_fused_router_parity(monkeypatch):
+    torch.manual_seed(_SEED)
+    cfg = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    num_experts = cfg.n_routed_experts
+    hidden_size = cfg.hidden_size
+
+    block = NemotronHMoE(cfg, layer_idx=1).to(torch.float32)
+    for param in block.parameters():
+        nn.init.normal_(param, std=0.2)
+    block.gate.e_score_correction_bias.copy_(torch.linspace(-0.08, 0.08, num_experts))
+
+    reference = copy.deepcopy(block).cuda()
+    layer = EPNemotronHMoELayer(block, single_process_ep_config(num_experts)).cuda()
+
+    flat_base = torch.randn(64, hidden_size, device="cuda", dtype=torch.float32)
+    flat_fused = flat_base.clone().requires_grad_(True)
+    flat_off = flat_base.clone().requires_grad_(True)
+    flat_ref = flat_base.clone().requires_grad_(True)
+
+    reset_nemotron_router_hits()
+    monkeypatch.setenv("HALO_NEMOTRON_FUSED_ROUTER", "1")
+    idx_fused, w_fused = layer._route_hidden_states(flat_fused)
+    assert get_nemotron_router_hits() == 1
+
+    monkeypatch.setenv("HALO_NEMOTRON_FUSED_ROUTER", "0")
+    idx_off, w_off = layer._route_hidden_states(flat_off)
+    assert get_nemotron_router_hits() == 1
+
+    _, w_ref, idx_ref = reference.gate(flat_ref)
+
+    s_idx_fused, s_w_fused = _sort_route(idx_fused, w_fused)
+    s_idx_off, s_w_off = _sort_route(idx_off, w_off)
+    s_idx_ref, s_w_ref = _sort_route(idx_ref, w_ref)
+
+    assert torch.equal(s_idx_fused, s_idx_ref)
+    assert torch.equal(s_idx_off, s_idx_ref)
+    assert _rel_err(s_w_fused, s_w_ref) <= 1e-4
+    assert _rel_err(s_w_off, s_w_ref) <= 1e-4
+
+    grad_w = torch.randn_like(s_w_ref)
+    df_fused, dw_fused = torch.autograd.grad(s_w_fused, (flat_fused, layer.gate.weight), grad_w)
+    df_ref, dw_ref = torch.autograd.grad(s_w_ref, (flat_ref, reference.gate.weight), grad_w)
+    assert _rel_err(df_fused, df_ref) <= 1e-4
+    assert _rel_err(dw_fused, dw_ref) <= 1e-4
+
+
+def test_patched_moe_experts_uses_fused_relu2(monkeypatch):
+    class _Relu2Module(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.relu(x).square()
+
+    class _DummyExperts(nn.Module):
+        def __init__(self, act_fn):
+            super().__init__()
+            self.act_fn = act_fn
+            self.seen_act_fns: list[object] = []
+
+        def forward(self, hidden_states: torch.Tensor, fail: bool = False) -> torch.Tensor:
+            self.seen_act_fns.append(self.act_fn)
+            if fail:
+                raise RuntimeError("boom")
+            return self.act_fn(hidden_states)
+
+    monkeypatch.setattr(nemotron_h.nemotron_modeling, "NemotronHExperts", _DummyExperts, raising=False)
+    nemotron_h._patch_moe_experts()
+
+    x = torch.randn(4, 16)
+    orig_mod_act = _Relu2Module()
+    mod_experts = _DummyExperts(orig_mod_act)
+
+    # CPU tensor without CUDA should not swap act_fn.
+    out_cpu = mod_experts(x)
+    torch.testing.assert_close(out_cpu, F.relu(x).square())
+    assert mod_experts.seen_act_fns == [orig_mod_act]
+    assert mod_experts.act_fn is orig_mod_act
+
+    # Simulate CUDA inputs to verify swapping, latching, restoration on exception, and env toggle.
+    monkeypatch.setattr(nemotron_h, "_has_cuda_tensor", lambda *_args: True)
+
+    out_swapped = mod_experts(x)
+    torch.testing.assert_close(out_swapped, F.relu(x).square())
+    assert mod_experts.seen_act_fns[-1] is nemotron_h._FUSED_RELU2_MODULE
+    assert mod_experts.act_fn is orig_mod_act
+
+    with pytest.raises(RuntimeError, match="boom"):
+        mod_experts(x, fail=True)
+    assert mod_experts.seen_act_fns[-1] is nemotron_h._FUSED_RELU2_MODULE
+    assert mod_experts.act_fn is orig_mod_act
+
+    # Plain callable act_fn (not nn.Module) swaps to fused_relu2 and restores cleanly.
+    def _relu2_fn(tensor: torch.Tensor) -> torch.Tensor:
+        return F.relu(tensor).square()
+
+    fn_experts = _DummyExperts(_relu2_fn)
+    out_fn = fn_experts(x)
+    torch.testing.assert_close(out_fn, F.relu(x).square())
+    assert fn_experts.seen_act_fns[-1] is fused_relu2
+    assert fn_experts.act_fn is _relu2_fn
+
+    # Changing act_fn to a non-relu2 activation invalidates the latch.
+    fn_experts.act_fn = F.silu
+    out_silu = fn_experts(x)
+    torch.testing.assert_close(out_silu, F.silu(x))
+    assert fn_experts.seen_act_fns[-1] is F.silu
+
+    # Disabling HALO_FUSED_RELU2 skips swapping.
+    monkeypatch.setenv("HALO_FUSED_RELU2", "0")
+    mod_experts(x)
+    assert mod_experts.seen_act_fns[-1] is orig_mod_act
+
