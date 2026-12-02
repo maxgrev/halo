@@ -1,0 +1,1563 @@
+"""Fused Triton kernels for Nemotron-H's Mamba-2 mixer:
+1. Grouped gated RMSNorm (``NemotronHRMSNormGated``, ``norm_before_gate=False``) reading strided ``gate`` slices zero-copy.
+2. Mamba-2 SSD chunk scan (``chunk_size`` 64) with native GPU ``seq_idx`` packed-document isolation, eliminating
+   ``_scan_documents`` host syncs, pad/split/stack copies, and FP32 ``segment_sum`` / ``einsum`` traffic.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import triton
+import triton.language as tl
+
+from halo.env import env_flag
+
+_BT = 64
+_DEFAULT_SM_COUNT = 132
+
+_KERNEL_HITS = {
+    "ssd": 0,
+    "gated_norm": 0,
+}
+
+
+def nemotron_ssd_enabled() -> bool:
+    return env_flag("HALO_NEMOTRON_SSD", True) and env_flag("HALO_NEMOTRON_KERNELS", True)
+
+
+def nemotron_gated_norm_enabled() -> bool:
+    return env_flag("HALO_NEMOTRON_GATED_NORM", True) and env_flag("HALO_NEMOTRON_KERNELS", True)
+
+
+def nemotron_ssd_bf16_dot_enabled() -> bool:
+    return env_flag("HALO_NEMOTRON_SSD_BF16_DOT", True)
+
+
+def get_nemotron_kernel_hits() -> dict[str, int]:
+    return dict(_KERNEL_HITS)
+
+
+def reset_nemotron_kernel_hits() -> None:
+    for key in _KERNEL_HITS:
+        _KERNEL_HITS[key] = 0
+
+
+def can_use_nemotron_ssd(
+    hidden_states: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor,
+    dt_bias: torch.Tensor | None,
+) -> bool:
+    """True when CUDA Triton SSD supports these tensor devices, shapes, and env flags."""
+    if not hidden_states.is_cuda or not nemotron_ssd_enabled():
+        return False
+    if hidden_states.ndim != 4 or dt.ndim != 3 or B.ndim != 4 or C.ndim != 4:
+        return False
+    _, seq_len, heads, head_dim = hidden_states.shape
+    groups, state_size = B.shape[2], B.shape[3]
+    if seq_len < 1 or heads < 1 or groups < 1 or heads % groups != 0:
+        return False
+    if head_dim < 16 or state_size < 16:
+        return False
+    if A.shape != (heads,) or D.shape != (heads,):
+        return False
+    return dt_bias is None or dt_bias.shape == (heads,)
+
+
+# ---------------------------------------------------------------------------
+# Kernel 1: Zero-copy strided grouped gated RMSNorm (norm_before_gate=False)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit(do_not_specialize=["B", "S"])
+def _norm_gated_fwd_kernel(
+    x_ptr,
+    g_ptr,
+    w_ptr,
+    y_ptr,
+    rstd_ptr,
+    stride_x_b,
+    stride_x_s,
+    stride_g_b,
+    stride_g_s,
+    stride_y_b,
+    stride_y_s,
+    B,
+    S,
+    G: tl.constexpr,
+    D_G: tl.constexpr,
+    eps,
+    BD: tl.constexpr,
+    HAS_GATE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    ig = tl.program_id(1).to(tl.int64)
+    ib = row // S
+    is_ = row % S
+
+    cols = tl.arange(0, BD)
+    mask = cols < D_G
+    x_off = ib * stride_x_b + is_ * stride_x_s + ig * D_G + cols
+    u = tl.load(x_ptr + x_off, mask=mask, other=0.0).to(tl.float32)
+    if HAS_GATE:
+        g_off = ib * stride_g_b + is_ * stride_g_s + ig * D_G + cols
+        g = tl.load(g_ptr + g_off, mask=mask, other=0.0).to(tl.float32)
+        u = u * (g * tl.sigmoid(g))
+
+    var = tl.sum(u * u, axis=0) / D_G
+    rstd = tl.rsqrt(var + eps)
+    tl.store(rstd_ptr + row * G + ig, rstd)
+
+    w = tl.load(w_ptr + ig * D_G + cols, mask=mask, other=0.0).to(tl.float32)
+    y = (u * rstd) * w
+    y_off = ib * stride_y_b + is_ * stride_y_s + ig * D_G + cols
+    tl.store(y_ptr + y_off, y, mask=mask)
+
+
+@triton.jit(do_not_specialize=["B", "S", "T_TOTAL", "BS"])
+def _norm_gated_bwd_kernel(
+    x_ptr,
+    g_ptr,
+    w_ptr,
+    rstd_ptr,
+    dy_ptr,
+    dx_ptr,
+    dg_ptr,
+    dw_ptr,
+    stride_x_b,
+    stride_x_s,
+    stride_g_b,
+    stride_g_s,
+    stride_dy_b,
+    stride_dy_s,
+    stride_dx_b,
+    stride_dx_s,
+    stride_dg_b,
+    stride_dg_s,
+    stride_dw_row,
+    B,
+    S,
+    T_TOTAL,
+    BS,
+    G: tl.constexpr,
+    D_G: tl.constexpr,
+    BD: tl.constexpr,
+    HAS_GATE: tl.constexpr,
+):
+    i_s = tl.program_id(0).to(tl.int64)
+    ig = tl.program_id(1).to(tl.int64)
+
+    cols = tl.arange(0, BD)
+    mask = cols < D_G
+    w = tl.load(w_ptr + ig * D_G + cols, mask=mask, other=0.0).to(tl.float32)
+    dw_acc = tl.zeros([BD], dtype=tl.float32)
+
+    row_start = i_s * BS
+    row_end = tl.minimum(row_start + BS, T_TOTAL)
+    for row in range(row_start, row_end):
+        ib = row // S
+        is_ = row % S
+        x_val = tl.load(x_ptr + ib * stride_x_b + is_ * stride_x_s + ig * D_G + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        rstd = tl.load(rstd_ptr + row * G + ig)
+        dy_val = tl.load(dy_ptr + ib * stride_dy_b + is_ * stride_dy_s + ig * D_G + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        if HAS_GATE:
+            g_val = tl.load(g_ptr + ib * stride_g_b + is_ * stride_g_s + ig * D_G + cols, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            sig = tl.sigmoid(g_val)
+            silu_g = g_val * sig
+            u = x_val * silu_g
+        else:
+            sig = 0.0
+            silu_g = 1.0
+            u = x_val
+
+        xhat = u * rstd
+        wdy = w * dy_val
+        c1 = tl.sum(xhat * wdy, axis=0) / D_G
+        du = (wdy - xhat * c1) * rstd
+        dw_acc += dy_val * xhat
+
+        if HAS_GATE:
+            dsilu = sig * (1.0 + g_val * (1.0 - sig))
+            dx_val = du * silu_g
+            dg_val = du * x_val * dsilu
+            tl.store(dg_ptr + ib * stride_dg_b + is_ * stride_dg_s + ig * D_G + cols, dg_val, mask=mask)
+        else:
+            dx_val = du
+        tl.store(dx_ptr + ib * stride_dx_b + is_ * stride_dx_s + ig * D_G + cols, dx_val, mask=mask)
+
+    tl.store(dw_ptr + i_s * stride_dw_row + ig * D_G + cols, dw_acc, mask=mask)
+
+
+def _as_3d_strided(tensor: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...]]:
+    orig_shape = tensor.shape
+    if tensor.stride(-1) != 1:
+        tensor = tensor.contiguous()
+    if tensor.ndim == 3:
+        return tensor, orig_shape
+    if tensor.ndim == 2:
+        return tensor.unsqueeze(0), orig_shape
+    if tensor.ndim == 1:
+        return tensor.view(1, 1, -1), orig_shape
+    return tensor.reshape(-1, 1, orig_shape[-1]), orig_shape
+
+
+def _to_3d_matching(tensor: torch.Tensor, B: int, S: int, D: int) -> torch.Tensor:
+    if tensor.stride(-1) != 1:
+        tensor = tensor.contiguous()
+    if tensor.ndim == 3:
+        return tensor
+    if tensor.ndim == 2:
+        return tensor.unsqueeze(0)
+    if tensor.ndim == 1:
+        return tensor.view(1, 1, D)
+    return tensor.reshape(B, S, D)
+
+
+class _FusedNemotronRMSNormGated(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        gate: torch.Tensor | None,
+        group_size: int,
+        eps: float,
+    ) -> torch.Tensor:
+        x3, orig_shape = _as_3d_strided(hidden_states)
+        B, S, D = x3.shape
+        G = D // group_size
+        if gate is not None:
+            if gate.shape != orig_shape:
+                raise ValueError(f"gate shape {gate.shape} != hidden_states shape {orig_shape}")
+            g3 = _to_3d_matching(gate, B, S, D)
+        else:
+            g3 = None
+
+        weight_c = weight.contiguous()
+        out_dtype = torch.promote_types(weight_c.dtype, x3.dtype)
+        y = torch.empty((B, S, D), device=x3.device, dtype=out_dtype)
+        rstd = torch.empty((B * S, G), device=x3.device, dtype=torch.float32)
+
+        if B * S > 0 and D > 0:
+            BD = triton.next_power_of_2(group_size)
+            num_warps = min(max(BD // 128, 2), 8)
+            _norm_gated_fwd_kernel[(B * S, G)](
+                x3,
+                g3 if g3 is not None else x3,
+                weight_c,
+                y,
+                rstd,
+                x3.stride(0),
+                x3.stride(1),
+                g3.stride(0) if g3 is not None else 0,
+                g3.stride(1) if g3 is not None else 0,
+                y.stride(0),
+                y.stride(1),
+                B,
+                S,
+                G=G,
+                D_G=group_size,
+                eps=float(eps),
+                BD=BD,
+                HAS_GATE=g3 is not None,
+                num_warps=num_warps,
+            )
+
+        ctx.save_for_backward(x3, weight_c, g3, rstd)
+        ctx.orig_shape = orig_shape
+        ctx.group_size = group_size
+        return y.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x3, weight_c, g3, rstd = ctx.saved_tensors
+        B, S, D = x3.shape
+        G = D // ctx.group_size
+        T_total = B * S
+        dy3 = _to_3d_matching(grad_out, B, S, D)
+
+        dx = torch.empty((B, S, D), device=x3.device, dtype=x3.dtype)
+        dg = torch.empty((B, S, D), device=x3.device, dtype=g3.dtype) if g3 is not None else None
+        if T_total > 0 and D > 0:
+            BD = triton.next_power_of_2(ctx.group_size)
+            num_warps = min(max(BD // 128, 2), 8)
+            sm_count = torch.cuda.get_device_properties(x3.device).multi_processor_count or _DEFAULT_SM_COUNT
+            ns = max(1, min(T_total, math.ceil(sm_count * 2 / G)))
+            bs = triton.cdiv(T_total, ns)
+            dw_partial = torch.empty((ns, D), device=x3.device, dtype=torch.float32)
+            _norm_gated_bwd_kernel[(ns, G)](
+                x3,
+                g3 if g3 is not None else x3,
+                weight_c,
+                rstd,
+                dy3,
+                dx,
+                dg if dg is not None else dx,
+                dw_partial,
+                x3.stride(0),
+                x3.stride(1),
+                g3.stride(0) if g3 is not None else 0,
+                g3.stride(1) if g3 is not None else 0,
+                dy3.stride(0),
+                dy3.stride(1),
+                dx.stride(0),
+                dx.stride(1),
+                dg.stride(0) if dg is not None else 0,
+                dg.stride(1) if dg is not None else 0,
+                dw_partial.stride(0),
+                B,
+                S,
+                T_total,
+                bs,
+                G=G,
+                D_G=ctx.group_size,
+                BD=BD,
+                HAS_GATE=g3 is not None,
+                num_warps=num_warps,
+            )
+            dw = dw_partial.sum(dim=0).to(weight_c.dtype)
+        else:
+            dw = torch.zeros_like(weight_c)
+
+        return (
+            dx.view(ctx.orig_shape),
+            dw,
+            dg.view(ctx.orig_shape) if dg is not None else None,
+            None,
+            None,
+        )
+
+
+def nemotron_rms_norm_gated(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    gate: torch.Tensor | None,
+    group_size: int,
+    eps: float,
+) -> torch.Tensor:
+    """Fused grouped gated RMSNorm matching ``NemotronHRMSNormGated`` with zero-copy strided gate reads."""
+    _KERNEL_HITS["gated_norm"] += 1
+    return _FusedNemotronRMSNormGated.apply(hidden_states, weight, gate, group_size, eps)
+
+
+# ---------------------------------------------------------------------------
+# Kernel 2: Mamba-2 SSD Chunk Scan with native GPU seq_idx document isolation
+# ---------------------------------------------------------------------------
+
+
+@triton.jit(do_not_specialize=["T", "NT"])
+def _ssd_prep_fwd_kernel(
+    dt_ptr,
+    A_ptr,
+    dt_bias_ptr,
+    seq_idx_ptr,
+    dt_out_ptr,
+    g_cs_ptr,
+    stride_dt_b,
+    stride_dt_t,
+    stride_seq_b,
+    stride_seq_t,
+    T,
+    NT,
+    H: tl.constexpr,
+    BT: tl.constexpr,
+    dt_min,
+    dt_max,
+    DT_SOFTPLUS: tl.constexpr,
+    HAS_DT_BIAS: tl.constexpr,
+    HAS_DT_MAX: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+):
+    i_bc = tl.program_id(0).to(tl.int64)
+    i_h = tl.program_id(1).to(tl.int64)
+    i_b = i_bc // NT
+    i_c = i_bc % NT
+
+    offs = tl.arange(0, BT)
+    t = i_c * BT + offs
+    valid = t < T
+
+    dt_raw = tl.load(dt_ptr + i_b * stride_dt_b + t * stride_dt_t + i_h, mask=valid, other=0.0).to(tl.float32)
+    if HAS_DT_BIAS:
+        bias = tl.load(dt_bias_ptr + i_h).to(tl.float32)
+        dt_raw = dt_raw + bias
+    dt_sp = tl.where(dt_raw > 20.0, dt_raw, tl.log(1.0 + tl.exp(dt_raw))) if DT_SOFTPLUS else dt_raw
+    dt_clamped = tl.maximum(dt_sp, dt_min)
+    if HAS_DT_MAX:
+        dt_clamped = tl.minimum(dt_clamped, dt_max)
+    dt_clamped = tl.where(valid, dt_clamped, 0.0)
+
+    a_h = tl.load(A_ptr + i_h).to(tl.float32)
+    g_val = tl.where(valid, a_h * dt_clamped, 0.0)
+
+    if HAS_SEQ_IDX:
+        s_id = tl.load(seq_idx_ptr + i_b * stride_seq_b + t * stride_seq_t, mask=valid, other=-1)
+        same_doc_inc = (s_id[:, None] == s_id[None, :]) & (offs[:, None] >= offs[None, :]) & valid[:, None]
+        g_cs = tl.sum(tl.where(same_doc_inc, g_val[None, :], 0.0), axis=1)
+    else:
+        g_cs = tl.cumsum(g_val, axis=0)
+
+    tl.store(dt_out_ptr + ((i_b * T + t) * H + i_h), dt_clamped, mask=valid)
+    tl.store(g_cs_ptr + ((i_b * NT + i_c) * H + i_h) * BT + offs, g_cs)
+
+
+@triton.jit(do_not_specialize=["T", "NT"])
+def _ssd_state_fwd_kernel(
+    x_ptr,
+    dt_out_ptr,
+    B_ptr,
+    g_cs_ptr,
+    seq_idx_ptr,
+    init_state_ptr,
+    h_starts_ptr,
+    final_state_ptr,
+    stride_x_b,
+    stride_x_t,
+    stride_x_h,
+    stride_B_b,
+    stride_B_t,
+    stride_B_g,
+    stride_seq_b,
+    stride_seq_t,
+    stride_init_b,
+    stride_init_h,
+    stride_init_p,
+    T,
+    NT,
+    H: tl.constexpr,
+    G: tl.constexpr,
+    P: tl.constexpr,
+    N: tl.constexpr,
+    BT: tl.constexpr,
+    BP: tl.constexpr,
+    BN: tl.constexpr,
+    NP: tl.constexpr,
+    NN: tl.constexpr,
+    Q: tl.constexpr,
+    HAS_INIT_STATE: tl.constexpr,
+    RETURN_FINAL_STATE: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+    USE_BF16_DOT: tl.constexpr,
+):
+    i_bh = tl.program_id(0).to(tl.int64)
+    i_pn = tl.program_id(1).to(tl.int64)
+    i_b = i_bh // H
+    i_h = i_bh % H
+    i_g = i_h // Q
+    i_p = i_pn // NN
+    i_n = i_pn % NN
+
+    offs_l = tl.arange(0, BT)
+    offs_p = i_p * BP + tl.arange(0, BP)
+    offs_n = i_n * BN + tl.arange(0, BN)
+    mask_p = offs_p < P
+    mask_n = offs_n < N
+
+    if HAS_INIT_STATE:
+        p_init = init_state_ptr + i_b * stride_init_b + i_h * stride_init_h + offs_p[:, None] * stride_init_p + offs_n[None, :]
+        b_h = tl.load(p_init, mask=mask_p[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
+    else:
+        b_h = tl.zeros([BP, BN], dtype=tl.float32)
+
+    for i_c in range(0, NT):
+        if HAS_SEQ_IDX and i_c > 0:
+            t_cur = i_c * BT
+            s_prev = tl.load(seq_idx_ptr + i_b * stride_seq_b + (t_cur - 1) * stride_seq_t)
+            s_cur = tl.load(seq_idx_ptr + i_b * stride_seq_b + t_cur * stride_seq_t)
+            b_h = tl.where(s_prev == s_cur, b_h, 0.0)
+
+        p_hs = h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_n[None, :]
+        tl.store(p_hs, b_h, mask=mask_p[:, None] & mask_n[None, :])
+
+        t = i_c * BT + offs_l
+        valid = t < T
+        last_idx = tl.minimum(BT, T - i_c * BT) - 1
+
+        p_gcs = g_cs_ptr + ((i_b * NT + i_c) * H + i_h) * BT
+        g_cs = tl.load(p_gcs + offs_l)
+        g_last = tl.load(p_gcs + last_idx)
+
+        if HAS_SEQ_IDX:
+            s_id = tl.load(seq_idx_ptr + i_b * stride_seq_b + t * stride_seq_t, mask=valid, other=-1)
+            s_start = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT) * stride_seq_t)
+            s_end = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT + last_idx) * stride_seq_t)
+            span_all = s_start == s_end
+            in_end_doc = (s_id == s_end) & valid
+        else:
+            span_all = True
+            in_end_doc = valid
+
+        chunk_decay = tl.where(span_all, tl.exp(g_last), 0.0)
+        decay_end = tl.where(in_end_doc, tl.exp(g_last - g_cs), 0.0)
+
+        dt_c = tl.load(dt_out_ptr + ((i_b * T + t) * H + i_h), mask=valid, other=0.0)
+        x_raw = tl.load(
+            x_ptr + i_b * stride_x_b + t[:, None] * stride_x_t + i_h * stride_x_h + offs_p[None, :],
+            mask=valid[:, None] & mask_p[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        b_tile = tl.load(
+            B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g + offs_n[None, :],
+            mask=valid[:, None] & mask_n[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+        x_dec = x_raw * (dt_c * decay_end)[:, None]
+        if USE_BF16_DOT:
+            b_h = b_h * chunk_decay + tl.dot(tl.trans(x_dec.to(tl.bfloat16)), b_tile.to(tl.bfloat16))
+        else:
+            b_h = b_h * chunk_decay + tl.dot(tl.trans(x_dec), b_tile, input_precision="ieee")
+
+    if RETURN_FINAL_STATE:
+        p_fs = final_state_ptr + ((i_b * H + i_h) * P + offs_p[:, None]) * N + offs_n[None, :]
+        tl.store(p_fs, b_h, mask=mask_p[:, None] & mask_n[None, :])
+
+
+@triton.jit(do_not_specialize=["T", "NT"])
+def _ssd_out_fwd_kernel(
+    x_ptr,
+    dt_out_ptr,
+    B_ptr,
+    C_ptr,
+    D_ptr,
+    g_cs_ptr,
+    seq_idx_ptr,
+    h_starts_ptr,
+    out_ptr,
+    stride_x_b,
+    stride_x_t,
+    stride_x_h,
+    stride_B_b,
+    stride_B_t,
+    stride_B_g,
+    stride_C_b,
+    stride_C_t,
+    stride_C_g,
+    stride_seq_b,
+    stride_seq_t,
+    T,
+    NT,
+    H: tl.constexpr,
+    P: tl.constexpr,
+    N: tl.constexpr,
+    BT: tl.constexpr,
+    BP: tl.constexpr,
+    BK: tl.constexpr,
+    Q: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+    USE_BF16_DOT: tl.constexpr,
+):
+    i_c = tl.program_id(0).to(tl.int64)
+    i_bh = tl.program_id(1).to(tl.int64)
+    i_b = i_bh // H
+    i_h = i_bh % H
+    i_g = i_h // Q
+
+    offs_l = tl.arange(0, BT)
+    t = i_c * BT + offs_l
+    valid = t < T
+
+    g_cs = tl.load(g_cs_ptr + ((i_b * NT + i_c) * H + i_h) * BT + offs_l)
+    dt_c = tl.load(dt_out_ptr + ((i_b * T + t) * H + i_h), mask=valid, other=0.0)
+    D_h = tl.load(D_ptr + i_h).to(tl.float32)
+
+    if HAS_SEQ_IDX:
+        s_id = tl.load(seq_idx_ptr + i_b * stride_seq_b + t * stride_seq_t, mask=valid, other=-1)
+        s_start = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT) * stride_seq_t)
+        m_intra = (offs_l[:, None] >= offs_l[None, :]) & valid[:, None] & valid[None, :] & (
+            s_id[:, None] == s_id[None, :]
+        )
+        m_off = valid & (s_id == s_start)
+    else:
+        m_intra = (offs_l[:, None] >= offs_l[None, :]) & valid[:, None] & valid[None, :]
+        m_off = valid
+
+    b_cb = tl.zeros([BT, BT], dtype=tl.float32)
+    for ik in range(0, tl.cdiv(N, BK)):
+        offs_k = ik * BK + tl.arange(0, BK)
+        mask_k = offs_k < N
+        c_tile = tl.load(
+            C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
+            mask=valid[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        b_tile = tl.load(
+            B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g + offs_k[None, :],
+            mask=valid[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        if USE_BF16_DOT:
+            b_cb += tl.dot(c_tile.to(tl.bfloat16), tl.trans(b_tile.to(tl.bfloat16)))
+        else:
+            b_cb += tl.dot(c_tile, tl.trans(b_tile), input_precision="ieee")
+
+    b_M = tl.where(m_intra, b_cb * tl.exp(g_cs[:, None] - g_cs[None, :]), 0.0)
+    exp_gcs = tl.where(m_off, tl.exp(g_cs), 0.0)
+
+    for ip in range(0, tl.cdiv(P, BP)):
+        offs_p = ip * BP + tl.arange(0, BP)
+        mask_p = offs_p < P
+
+        x_raw = tl.load(
+            x_ptr + i_b * stride_x_b + t[:, None] * stride_x_t + i_h * stride_x_h + offs_p[None, :],
+            mask=valid[:, None] & mask_p[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        x_scaled = x_raw * dt_c[:, None]
+        if USE_BF16_DOT:
+            b_diag = tl.dot(b_M.to(tl.bfloat16), x_scaled.to(tl.bfloat16))
+        else:
+            b_diag = tl.dot(b_M, x_scaled, input_precision="ieee")
+
+        b_off = tl.zeros([BT, BP], dtype=tl.float32)
+        for ik in range(0, tl.cdiv(N, BK)):
+            offs_k = ik * BK + tl.arange(0, BK)
+            mask_k = offs_k < N
+            c_tile = tl.load(
+                C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
+                mask=valid[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            h_tile = tl.load(
+                h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
+                mask=mask_p[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            if USE_BF16_DOT:
+                b_off += tl.dot(c_tile.to(tl.bfloat16), tl.trans(h_tile.to(tl.bfloat16)))
+            else:
+                b_off += tl.dot(c_tile, tl.trans(h_tile), input_precision="ieee")
+
+        b_out = b_diag + b_off * exp_gcs[:, None] + D_h * x_raw
+        tl.store(
+            out_ptr + ((i_b * T + t[:, None]) * H + i_h) * P + offs_p[None, :],
+            b_out,
+            mask=valid[:, None] & mask_p[None, :],
+        )
+
+
+@triton.jit(do_not_specialize=["T", "NT"])
+def _ssd_state_bwd_kernel(
+    dout_ptr,
+    C_ptr,
+    g_cs_ptr,
+    seq_idx_ptr,
+    d_final_state_ptr,
+    dh_ends_ptr,
+    d_init_state_ptr,
+    stride_dout_b,
+    stride_dout_t,
+    stride_dout_h,
+    stride_C_b,
+    stride_C_t,
+    stride_C_g,
+    stride_seq_b,
+    stride_seq_t,
+    T,
+    NT,
+    H: tl.constexpr,
+    P: tl.constexpr,
+    N: tl.constexpr,
+    BT: tl.constexpr,
+    BP: tl.constexpr,
+    BN: tl.constexpr,
+    NN: tl.constexpr,
+    Q: tl.constexpr,
+    HAS_INIT_STATE: tl.constexpr,
+    HAS_D_FINAL_STATE: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+    USE_BF16_DOT: tl.constexpr,
+):
+    i_bh = tl.program_id(0).to(tl.int64)
+    i_pn = tl.program_id(1).to(tl.int64)
+    i_b = i_bh // H
+    i_h = i_bh % H
+    i_g = i_h // Q
+    i_p = i_pn // NN
+    i_n = i_pn % NN
+
+    offs_l = tl.arange(0, BT)
+    offs_p = i_p * BP + tl.arange(0, BP)
+    offs_n = i_n * BN + tl.arange(0, BN)
+    mask_p = offs_p < P
+    mask_n = offs_n < N
+
+    if HAS_D_FINAL_STATE:
+        p_dfs = d_final_state_ptr + ((i_b * H + i_h) * P + offs_p[:, None]) * N + offs_n[None, :]
+        b_dh_next = tl.load(p_dfs, mask=mask_p[:, None] & mask_n[None, :], other=0.0).to(tl.float32)
+    else:
+        b_dh_next = tl.zeros([BP, BN], dtype=tl.float32)
+
+    for i_c in range(NT - 1, -1, -1):
+        if HAS_SEQ_IDX and i_c < NT - 1:
+            t_boundary = (i_c + 1) * BT
+            s_prev = tl.load(seq_idx_ptr + i_b * stride_seq_b + (t_boundary - 1) * stride_seq_t)
+            s_cur = tl.load(seq_idx_ptr + i_b * stride_seq_b + t_boundary * stride_seq_t)
+            b_dh_end = tl.where(s_prev == s_cur, b_dh_next, 0.0)
+        else:
+            b_dh_end = b_dh_next
+
+        p_dhe = dh_ends_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_n[None, :]
+        tl.store(p_dhe, b_dh_end, mask=mask_p[:, None] & mask_n[None, :])
+
+        t = i_c * BT + offs_l
+        valid = t < T
+        last_idx = tl.minimum(BT, T - i_c * BT) - 1
+
+        p_gcs = g_cs_ptr + ((i_b * NT + i_c) * H + i_h) * BT
+        g_cs = tl.load(p_gcs + offs_l)
+        g_last = tl.load(p_gcs + last_idx)
+
+        if HAS_SEQ_IDX:
+            s_id = tl.load(seq_idx_ptr + i_b * stride_seq_b + t * stride_seq_t, mask=valid, other=-1)
+            s_start = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT) * stride_seq_t)
+            s_end = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT + last_idx) * stride_seq_t)
+            span_all = s_start == s_end
+            in_start_doc = (s_id == s_start) & valid
+        else:
+            span_all = True
+            in_start_doc = valid
+
+        chunk_decay = tl.where(span_all, tl.exp(g_last), 0.0)
+        exp_off = tl.where(in_start_doc, tl.exp(g_cs), 0.0)
+
+        dout_tile = tl.load(
+            dout_ptr + i_b * stride_dout_b + t[:, None] * stride_dout_t + i_h * stride_dout_h + offs_p[None, :],
+            mask=valid[:, None] & mask_p[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        c_tile = tl.load(
+            C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_n[None, :],
+            mask=valid[:, None] & mask_n[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+        dout_off = dout_tile * exp_off[:, None]
+        if USE_BF16_DOT:
+            b_dh_next = b_dh_end * chunk_decay + tl.dot(tl.trans(dout_off.to(tl.bfloat16)), c_tile.to(tl.bfloat16))
+        else:
+            b_dh_next = b_dh_end * chunk_decay + tl.dot(tl.trans(dout_off), c_tile, input_precision="ieee")
+
+    if HAS_INIT_STATE:
+        p_dis = d_init_state_ptr + ((i_b * H + i_h) * P + offs_p[:, None]) * N + offs_n[None, :]
+        tl.store(p_dis, b_dh_next, mask=mask_p[:, None] & mask_n[None, :])
+
+
+@triton.jit(do_not_specialize=["T", "NT"])
+def _ssd_dx_dg_bwd_kernel(
+    x_ptr,
+    dt_raw_ptr,
+    dt_out_ptr,
+    A_ptr,
+    B_ptr,
+    C_ptr,
+    D_ptr,
+    dt_bias_ptr,
+    g_cs_ptr,
+    seq_idx_ptr,
+    h_starts_ptr,
+    dh_ends_ptr,
+    dout_ptr,
+    dx_ptr,
+    d_dt_ptr,
+    d_A_part_ptr,
+    d_D_part_ptr,
+    d_dt_bias_part_ptr,
+    stride_x_b,
+    stride_x_t,
+    stride_x_h,
+    stride_dt_b,
+    stride_dt_t,
+    stride_B_b,
+    stride_B_t,
+    stride_B_g,
+    stride_C_b,
+    stride_C_t,
+    stride_C_g,
+    stride_seq_b,
+    stride_seq_t,
+    stride_dout_b,
+    stride_dout_t,
+    stride_dout_h,
+    T,
+    NT,
+    H: tl.constexpr,
+    P: tl.constexpr,
+    N: tl.constexpr,
+    BT: tl.constexpr,
+    BP: tl.constexpr,
+    BK: tl.constexpr,
+    Q: tl.constexpr,
+    dt_min,
+    dt_max,
+    DT_SOFTPLUS: tl.constexpr,
+    HAS_DT_BIAS: tl.constexpr,
+    HAS_DT_MAX: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+    USE_BF16_DOT: tl.constexpr,
+):
+    i_c = tl.program_id(0).to(tl.int64)
+    i_bh = tl.program_id(1).to(tl.int64)
+    i_b = i_bh // H
+    i_h = i_bh % H
+    i_g = i_h // Q
+
+    offs_l = tl.arange(0, BT)
+    t = i_c * BT + offs_l
+    valid = t < T
+    last_idx = tl.minimum(BT, T - i_c * BT) - 1
+
+    p_gcs = g_cs_ptr + ((i_b * NT + i_c) * H + i_h) * BT
+    g_cs = tl.load(p_gcs + offs_l)
+    g_last = tl.load(p_gcs + last_idx)
+    dt_c = tl.load(dt_out_ptr + ((i_b * T + t) * H + i_h), mask=valid, other=0.0)
+    a_h = tl.load(A_ptr + i_h).to(tl.float32)
+    d_h = tl.load(D_ptr + i_h).to(tl.float32)
+
+    if HAS_SEQ_IDX:
+        s_id = tl.load(seq_idx_ptr + i_b * stride_seq_b + t * stride_seq_t, mask=valid, other=-1)
+        s_start = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT) * stride_seq_t)
+        s_end = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT + last_idx) * stride_seq_t)
+        span_all = s_start == s_end
+        m_intra = (offs_l[:, None] >= offs_l[None, :]) & valid[:, None] & valid[None, :] & (
+            s_id[:, None] == s_id[None, :]
+        )
+        m_off = valid & (s_id == s_start)
+        m_end = valid & (s_id == s_end)
+        same_doc_inc = (s_id[:, None] == s_id[None, :]) & (offs_l[:, None] >= offs_l[None, :]) & valid[:, None]
+    else:
+        span_all = True
+        m_intra = (offs_l[:, None] >= offs_l[None, :]) & valid[:, None] & valid[None, :]
+        m_off = valid
+        m_end = valid
+        same_doc_inc = (offs_l[:, None] >= offs_l[None, :]) & valid[:, None] & valid[None, :]
+
+    b_cb = tl.zeros([BT, BT], dtype=tl.float32)
+    for ik in range(0, tl.cdiv(N, BK)):
+        offs_k = ik * BK + tl.arange(0, BK)
+        mask_k = offs_k < N
+        c_tile = tl.load(
+            C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
+            mask=valid[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        b_tile = tl.load(
+            B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g + offs_k[None, :],
+            mask=valid[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        if USE_BF16_DOT:
+            b_cb += tl.dot(c_tile.to(tl.bfloat16), tl.trans(b_tile.to(tl.bfloat16)))
+        else:
+            b_cb += tl.dot(c_tile, tl.trans(b_tile), input_precision="ieee")
+
+    decay_mat = tl.where(m_intra, tl.exp(g_cs[:, None] - g_cs[None, :]), 0.0)
+    b_M = tl.where(m_intra, b_cb * decay_mat, 0.0)
+    decay_end = tl.where(m_end, tl.exp(g_last - g_cs), 0.0)
+    exp_off = tl.where(m_off, tl.exp(g_cs), 0.0)
+
+    ddt_from_x = tl.zeros([BT], dtype=tl.float32)
+    dD_acc = 0.0
+    dL_M_acc = tl.zeros([BT, BT], dtype=tl.float32)
+    dg_off = tl.zeros([BT], dtype=tl.float32)
+    u_end = tl.zeros([BT], dtype=tl.float32)
+
+    for ip in range(0, tl.cdiv(P, BP)):
+        offs_p = ip * BP + tl.arange(0, BP)
+        mask_p = offs_p < P
+
+        x_raw = tl.load(
+            x_ptr + i_b * stride_x_b + t[:, None] * stride_x_t + i_h * stride_x_h + offs_p[None, :],
+            mask=valid[:, None] & mask_p[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        dout_tile = tl.load(
+            dout_ptr + i_b * stride_dout_b + t[:, None] * stride_dout_t + i_h * stride_dout_h + offs_p[None, :],
+            mask=valid[:, None] & mask_p[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        x_scaled = x_raw * dt_c[:, None]
+        if USE_BF16_DOT:
+            dout_dot = dout_tile.to(tl.bfloat16)
+            dx_diag = tl.dot(tl.trans(b_M).to(tl.bfloat16), dout_dot)
+            dL_M_acc += b_M * tl.dot(dout_dot, tl.trans(x_scaled.to(tl.bfloat16)))
+        else:
+            dx_diag = tl.dot(tl.trans(b_M), dout_tile, input_precision="ieee")
+            dL_M_acc += b_M * tl.dot(dout_tile, tl.trans(x_scaled), input_precision="ieee")
+
+        b_off = tl.zeros([BT, BP], dtype=tl.float32)
+        b_Bdh = tl.zeros([BT, BP], dtype=tl.float32)
+        for ik in range(0, tl.cdiv(N, BK)):
+            offs_k = ik * BK + tl.arange(0, BK)
+            mask_k = offs_k < N
+            c_tile = tl.load(
+                C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
+                mask=valid[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            b_tile = tl.load(
+                B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g + offs_k[None, :],
+                mask=valid[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            hs_tile = tl.load(
+                h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
+                mask=mask_p[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            dhe_tile = tl.load(
+                dh_ends_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
+                mask=mask_p[:, None] & mask_k[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            if USE_BF16_DOT:
+                b_off += tl.dot(c_tile.to(tl.bfloat16), tl.trans(hs_tile.to(tl.bfloat16)))
+                b_Bdh += tl.dot(b_tile.to(tl.bfloat16), tl.trans(dhe_tile.to(tl.bfloat16)))
+            else:
+                b_off += tl.dot(c_tile, tl.trans(hs_tile), input_precision="ieee")
+                b_Bdh += tl.dot(b_tile, tl.trans(dhe_tile), input_precision="ieee")
+
+        dx_scaled = dx_diag + b_Bdh * decay_end[:, None]
+        d_x_tile = dx_scaled * dt_c[:, None] + d_h * dout_tile
+        tl.store(
+            dx_ptr + ((i_b * T + t[:, None]) * H + i_h) * P + offs_p[None, :],
+            d_x_tile,
+            mask=valid[:, None] & mask_p[None, :],
+        )
+
+        ddt_from_x += tl.sum(dx_scaled * x_raw, axis=1)
+        dD_acc += tl.sum(dout_tile * x_raw)
+        dg_off += tl.sum(dout_tile * b_off, axis=1) * exp_off
+        u_end += tl.sum(x_scaled * b_Bdh, axis=1) * decay_end
+
+    d_chunk_decay = 0.0
+    if span_all:
+        dot_hh = 0.0
+        for ip in range(0, tl.cdiv(P, BP)):
+            offs_p = ip * BP + tl.arange(0, BP)
+            mask_p = offs_p < P
+            for ik in range(0, tl.cdiv(N, BK)):
+                offs_k = ik * BK + tl.arange(0, BK)
+                mask_k = offs_k < N
+                hs_tile = tl.load(
+                    h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
+                    mask=mask_p[:, None] & mask_k[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                dhe_tile = tl.load(
+                    dh_ends_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
+                    mask=mask_p[:, None] & mask_k[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                dot_hh += tl.sum(hs_tile * dhe_tile)
+        d_chunk_decay = tl.exp(g_last) * dot_hh
+
+    dg_cs = dg_off + tl.sum(dL_M_acc, axis=1) - tl.sum(dL_M_acc, axis=0) - u_end
+    add_last = tl.sum(u_end, axis=0) + d_chunk_decay
+    dg_cs = tl.where(offs_l == last_idx, dg_cs + add_last, dg_cs)
+
+    # Exact transpose of `g_cs[l] = sum_k same_doc_inc[l, k] * g[k]`.
+    dg = tl.sum(tl.where(same_doc_inc, dg_cs[:, None], 0.0), axis=0)
+
+    dA_chunk = tl.sum(dg * dt_c)
+    ddt_clamped = ddt_from_x + dg * a_h
+
+    dt_raw = tl.load(dt_raw_ptr + i_b * stride_dt_b + t * stride_dt_t + i_h, mask=valid, other=0.0).to(tl.float32)
+    if HAS_DT_BIAS:
+        dt_raw = dt_raw + tl.load(dt_bias_ptr + i_h).to(tl.float32)
+    if DT_SOFTPLUS:
+        dt_sp = tl.where(dt_raw > 20.0, dt_raw, tl.log(1.0 + tl.exp(dt_raw)))
+        sp_grad = tl.sigmoid(dt_raw)
+    else:
+        dt_sp = dt_raw
+        sp_grad = 1.0
+    in_clamp = (dt_sp >= dt_min) & valid
+    if HAS_DT_MAX:
+        in_clamp = in_clamp & (dt_sp <= dt_max)
+    ddt_pre = tl.where(in_clamp, ddt_clamped * sp_grad, 0.0)
+
+    tl.store(d_dt_ptr + ((i_b * T + t) * H + i_h), ddt_pre, mask=valid)
+    tl.store(d_A_part_ptr + (i_b * NT + i_c) * H + i_h, dA_chunk)
+    tl.store(d_D_part_ptr + (i_b * NT + i_c) * H + i_h, dD_acc)
+    if HAS_DT_BIAS:
+        tl.store(d_dt_bias_part_ptr + (i_b * NT + i_c) * H + i_h, tl.sum(ddt_pre))
+
+
+@triton.jit(do_not_specialize=["T", "NT"])
+def _ssd_dBC_bwd_kernel(
+    x_ptr,
+    dt_out_ptr,
+    B_ptr,
+    C_ptr,
+    g_cs_ptr,
+    seq_idx_ptr,
+    h_starts_ptr,
+    dh_ends_ptr,
+    dout_ptr,
+    dB_ptr,
+    dC_ptr,
+    stride_x_b,
+    stride_x_t,
+    stride_x_h,
+    stride_B_b,
+    stride_B_t,
+    stride_B_g,
+    stride_C_b,
+    stride_C_t,
+    stride_C_g,
+    stride_seq_b,
+    stride_seq_t,
+    stride_dout_b,
+    stride_dout_t,
+    stride_dout_h,
+    T,
+    NT,
+    H: tl.constexpr,
+    G: tl.constexpr,
+    P: tl.constexpr,
+    N: tl.constexpr,
+    BT: tl.constexpr,
+    BP: tl.constexpr,
+    BK: tl.constexpr,
+    Q: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+    USE_BF16_DOT: tl.constexpr,
+):
+    i_c = tl.program_id(0).to(tl.int64)
+    i_bg = tl.program_id(1).to(tl.int64)
+    i_b = i_bg // G
+    i_g = i_bg % G
+
+    offs_l = tl.arange(0, BT)
+    t = i_c * BT + offs_l
+    valid = t < T
+    last_idx = tl.minimum(BT, T - i_c * BT) - 1
+
+    if HAS_SEQ_IDX:
+        s_id = tl.load(seq_idx_ptr + i_b * stride_seq_b + t * stride_seq_t, mask=valid, other=-1)
+        s_start = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT) * stride_seq_t)
+        s_end = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT + last_idx) * stride_seq_t)
+        m_intra = (offs_l[:, None] >= offs_l[None, :]) & valid[:, None] & valid[None, :] & (
+            s_id[:, None] == s_id[None, :]
+        )
+        m_off = valid & (s_id == s_start)
+        m_end = valid & (s_id == s_end)
+    else:
+        m_intra = (offs_l[:, None] >= offs_l[None, :]) & valid[:, None] & valid[None, :]
+        m_off = valid
+        m_end = valid
+
+    for ik in range(0, tl.cdiv(N, BK)):
+        offs_k = ik * BK + tl.arange(0, BK)
+        mask_k = offs_k < N
+        b_tile = tl.load(
+            B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g + offs_k[None, :],
+            mask=valid[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        c_tile = tl.load(
+            C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
+            mask=valid[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+
+        dB_acc = tl.zeros([BT, BK], dtype=tl.float32)
+        dC_acc = tl.zeros([BT, BK], dtype=tl.float32)
+
+        for q in range(0, Q):
+            i_h = i_g * Q + q
+            p_gcs = g_cs_ptr + ((i_b * NT + i_c) * H + i_h) * BT
+            g_cs = tl.load(p_gcs + offs_l)
+            g_last = tl.load(p_gcs + last_idx)
+            dt_c = tl.load(dt_out_ptr + ((i_b * T + t) * H + i_h), mask=valid, other=0.0)
+            decay_end = tl.where(m_end, tl.exp(g_last - g_cs), 0.0)
+            exp_off = tl.where(m_off, tl.exp(g_cs), 0.0)
+            decay_mat = tl.where(m_intra, tl.exp(g_cs[:, None] - g_cs[None, :]), 0.0)
+
+            dM_sum = tl.zeros([BT, BT], dtype=tl.float32)
+            for ip in range(0, tl.cdiv(P, BP)):
+                offs_p = ip * BP + tl.arange(0, BP)
+                mask_p = offs_p < P
+
+                x_raw = tl.load(
+                    x_ptr + i_b * stride_x_b + t[:, None] * stride_x_t + i_h * stride_x_h + offs_p[None, :],
+                    mask=valid[:, None] & mask_p[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                dout_tile = tl.load(
+                    dout_ptr + i_b * stride_dout_b + t[:, None] * stride_dout_t + i_h * stride_dout_h + offs_p[None, :],
+                    mask=valid[:, None] & mask_p[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+
+                x_scaled = x_raw * dt_c[:, None]
+                x_dec = x_scaled * decay_end[:, None]
+                dout_off = dout_tile * exp_off[:, None]
+
+                hs_tile = tl.load(
+                    h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
+                    mask=mask_p[:, None] & mask_k[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                dhe_tile = tl.load(
+                    dh_ends_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
+                    mask=mask_p[:, None] & mask_k[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+
+                if USE_BF16_DOT:
+                    dM_sum += tl.dot(dout_tile.to(tl.bfloat16), tl.trans(x_scaled.to(tl.bfloat16)))
+                    dC_acc += tl.dot(dout_off.to(tl.bfloat16), hs_tile.to(tl.bfloat16))
+                    dB_acc += tl.dot(x_dec.to(tl.bfloat16), dhe_tile.to(tl.bfloat16))
+                else:
+                    dM_sum += tl.dot(dout_tile, tl.trans(x_scaled), input_precision="ieee")
+                    dC_acc += tl.dot(dout_off, hs_tile, input_precision="ieee")
+                    dB_acc += tl.dot(x_dec, dhe_tile, input_precision="ieee")
+
+            dM_masked = tl.where(m_intra, dM_sum * decay_mat, 0.0)
+            if USE_BF16_DOT:
+                dC_acc += tl.dot(dM_masked.to(tl.bfloat16), b_tile.to(tl.bfloat16))
+                dB_acc += tl.dot(tl.trans(dM_masked).to(tl.bfloat16), c_tile.to(tl.bfloat16))
+            else:
+                dC_acc += tl.dot(dM_masked, b_tile, input_precision="ieee")
+                dB_acc += tl.dot(tl.trans(dM_masked), c_tile, input_precision="ieee")
+
+        tl.store(
+            dB_ptr + ((i_b * T + t[:, None]) * G + i_g) * N + offs_k[None, :],
+            dB_acc,
+            mask=valid[:, None] & mask_k[None, :],
+        )
+        tl.store(
+            dC_ptr + ((i_b * T + t[:, None]) * G + i_g) * N + offs_k[None, :],
+            dC_acc,
+            mask=valid[:, None] & mask_k[None, :],
+        )
+
+
+def _ensure_last_dim_contiguous(t: torch.Tensor) -> torch.Tensor:
+    return t if t.stride(-1) == 1 else t.contiguous()
+
+
+def _run_ssd_prep_and_states(
+    hidden_states: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    dt_bias: torch.Tensor | None,
+    initial_states: torch.Tensor | None,
+    seq_idx: torch.Tensor | None,
+    dt_softplus: bool,
+    dt_limit: tuple[float, float],
+    return_final_states: bool,
+    use_bf16_dot: bool,
+):
+    batch, seq_len, heads, head_dim = hidden_states.shape
+    groups, state_size = B.shape[2], B.shape[3]
+    q_per_group = heads // groups
+    nt = triton.cdiv(seq_len, _BT)
+
+    dt_out = torch.empty((batch, seq_len, heads), device=hidden_states.device, dtype=torch.float32)
+    g_cs = torch.empty((batch, nt, heads, _BT), device=hidden_states.device, dtype=torch.float32)
+    h_starts = torch.empty((batch, nt, heads, head_dim, state_size), device=hidden_states.device, dtype=torch.float32)
+    final_state = (
+        torch.empty((batch, heads, head_dim, state_size), device=hidden_states.device, dtype=torch.float32)
+        if return_final_states
+        else None
+    )
+
+    dt_min = float(dt_limit[0])
+    has_dt_max = math.isfinite(float(dt_limit[1]))
+    dt_max = float(dt_limit[1]) if has_dt_max else 0.0
+    _ssd_prep_fwd_kernel[(batch * nt, heads)](
+        dt,
+        A,
+        dt_bias if dt_bias is not None else A,
+        seq_idx if seq_idx is not None else dt,
+        dt_out,
+        g_cs,
+        dt.stride(0),
+        dt.stride(1),
+        seq_idx.stride(0) if seq_idx is not None else 0,
+        seq_idx.stride(1) if seq_idx is not None else 0,
+        seq_len,
+        nt,
+        H=heads,
+        BT=_BT,
+        dt_min=dt_min,
+        dt_max=dt_max,
+        DT_SOFTPLUS=dt_softplus,
+        HAS_DT_BIAS=dt_bias is not None,
+        HAS_DT_MAX=has_dt_max,
+        HAS_SEQ_IDX=seq_idx is not None,
+        num_warps=4,
+    )
+
+    bp = min(64, max(16, triton.next_power_of_2(head_dim)))
+    bn = min(64, max(16, triton.next_power_of_2(state_size)))
+    np_tiles = triton.cdiv(head_dim, bp)
+    nn_tiles = triton.cdiv(state_size, bn)
+    _ssd_state_fwd_kernel[(batch * heads, np_tiles * nn_tiles)](
+        hidden_states,
+        dt_out,
+        B,
+        g_cs,
+        seq_idx if seq_idx is not None else dt,
+        initial_states if initial_states is not None else hidden_states,
+        h_starts,
+        final_state if final_state is not None else hidden_states,
+        hidden_states.stride(0),
+        hidden_states.stride(1),
+        hidden_states.stride(2),
+        B.stride(0),
+        B.stride(1),
+        B.stride(2),
+        seq_idx.stride(0) if seq_idx is not None else 0,
+        seq_idx.stride(1) if seq_idx is not None else 0,
+        initial_states.stride(0) if initial_states is not None else 0,
+        initial_states.stride(1) if initial_states is not None else 0,
+        initial_states.stride(2) if initial_states is not None else 0,
+        seq_len,
+        nt,
+        H=heads,
+        G=groups,
+        P=head_dim,
+        N=state_size,
+        BT=_BT,
+        BP=bp,
+        BN=bn,
+        NP=np_tiles,
+        NN=nn_tiles,
+        Q=q_per_group,
+        HAS_INIT_STATE=initial_states is not None,
+        RETURN_FINAL_STATE=return_final_states,
+        HAS_SEQ_IDX=seq_idx is not None,
+        USE_BF16_DOT=use_bf16_dot,
+        num_warps=4,
+    )
+    return dt_out, g_cs, h_starts, final_state
+
+
+class _NemotronSSDChunkScan(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        dt: torch.Tensor,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        D: torch.Tensor,
+        dt_bias: torch.Tensor | None,
+        initial_states: torch.Tensor | None,
+        seq_idx: torch.Tensor | None,
+        dt_softplus: bool,
+        dt_limit: tuple[float, float],
+        return_final_states: bool,
+    ):
+        hidden_states = _ensure_last_dim_contiguous(hidden_states)
+        dt = _ensure_last_dim_contiguous(dt)
+        B = _ensure_last_dim_contiguous(B)
+        C = _ensure_last_dim_contiguous(C)
+        A = A.contiguous()
+        D = D.contiguous()
+        dt_bias_c = dt_bias.contiguous() if dt_bias is not None else None
+        init_c = _ensure_last_dim_contiguous(initial_states) if initial_states is not None else None
+        seq_c = seq_idx.contiguous() if seq_idx is not None else None
+
+        use_bf16_dot = hidden_states.dtype == torch.bfloat16 and nemotron_ssd_bf16_dot_enabled()
+        batch, seq_len, heads, head_dim = hidden_states.shape
+        groups, state_size = B.shape[2], B.shape[3]
+        nt = triton.cdiv(seq_len, _BT)
+
+        dt_out, g_cs, h_starts, final_state = _run_ssd_prep_and_states(
+            hidden_states,
+            dt,
+            A,
+            B,
+            dt_bias_c,
+            init_c,
+            seq_c,
+            dt_softplus,
+            dt_limit,
+            return_final_states,
+            use_bf16_dot,
+        )
+
+        out = torch.empty((batch, seq_len, heads, head_dim), device=hidden_states.device, dtype=torch.float32)
+        bp = min(64, max(16, triton.next_power_of_2(head_dim)))
+        bk = min(64, max(16, triton.next_power_of_2(state_size)))
+        _ssd_out_fwd_kernel[(nt, batch * heads)](
+            hidden_states,
+            dt_out,
+            B,
+            C,
+            D,
+            g_cs,
+            seq_c if seq_c is not None else dt,
+            h_starts,
+            out,
+            hidden_states.stride(0),
+            hidden_states.stride(1),
+            hidden_states.stride(2),
+            B.stride(0),
+            B.stride(1),
+            B.stride(2),
+            C.stride(0),
+            C.stride(1),
+            C.stride(2),
+            seq_c.stride(0) if seq_c is not None else 0,
+            seq_c.stride(1) if seq_c is not None else 0,
+            seq_len,
+            nt,
+            H=heads,
+            P=head_dim,
+            N=state_size,
+            BT=_BT,
+            BP=bp,
+            BK=bk,
+            Q=heads // groups,
+            HAS_SEQ_IDX=seq_c is not None,
+            USE_BF16_DOT=use_bf16_dot,
+            num_warps=4,
+        )
+
+        # Save inputs + dt_out/g_cs/h_starts when inside checkpoint recompute or directly for backward.
+        ctx.save_for_backward(hidden_states, dt, A, B, C, D, dt_bias_c, init_c, seq_c)
+        ctx.dt_softplus = dt_softplus
+        ctx.dt_limit = dt_limit
+        ctx.use_bf16_dot = use_bf16_dot
+        ctx.return_final_states = return_final_states
+        return (out, final_state) if return_final_states else out
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        dout = _ensure_last_dim_contiguous(grad_outputs[0])
+        d_final_state = (
+            _ensure_last_dim_contiguous(grad_outputs[1])
+            if ctx.return_final_states and grad_outputs[1] is not None
+            else None
+        )
+        hidden_states, dt, A, B, C, D, dt_bias_c, init_c, seq_c = ctx.saved_tensors
+        batch, seq_len, heads, head_dim = hidden_states.shape
+        groups, state_size = B.shape[2], B.shape[3]
+        q_per_group = heads // groups
+        nt = triton.cdiv(seq_len, _BT)
+        use_bf16_dot = ctx.use_bf16_dot
+
+        dt_out, g_cs, h_starts, _ = _run_ssd_prep_and_states(
+            hidden_states,
+            dt,
+            A,
+            B,
+            dt_bias_c,
+            init_c,
+            seq_c,
+            ctx.dt_softplus,
+            ctx.dt_limit,
+            False,
+            use_bf16_dot,
+        )
+
+        dh_ends = torch.empty(
+            (batch, nt, heads, head_dim, state_size), device=hidden_states.device, dtype=torch.float32
+        )
+        d_init = (
+            torch.empty((batch, heads, head_dim, state_size), device=hidden_states.device, dtype=init_c.dtype)
+            if init_c is not None
+            else None
+        )
+
+        bp = min(64, max(16, triton.next_power_of_2(head_dim)))
+        bn = min(64, max(16, triton.next_power_of_2(state_size)))
+        np_tiles = triton.cdiv(head_dim, bp)
+        nn_tiles = triton.cdiv(state_size, bn)
+        _ssd_state_bwd_kernel[(batch * heads, np_tiles * nn_tiles)](
+            dout,
+            C,
+            g_cs,
+            seq_c if seq_c is not None else dt,
+            d_final_state if d_final_state is not None else hidden_states,
+            dh_ends,
+            d_init if d_init is not None else hidden_states,
+            dout.stride(0),
+            dout.stride(1),
+            dout.stride(2),
+            C.stride(0),
+            C.stride(1),
+            C.stride(2),
+            seq_c.stride(0) if seq_c is not None else 0,
+            seq_c.stride(1) if seq_c is not None else 0,
+            seq_len,
+            nt,
+            H=heads,
+            P=head_dim,
+            N=state_size,
+            BT=_BT,
+            BP=bp,
+            BN=bn,
+            NN=nn_tiles,
+            Q=q_per_group,
+            HAS_INIT_STATE=init_c is not None,
+            HAS_D_FINAL_STATE=d_final_state is not None,
+            HAS_SEQ_IDX=seq_c is not None,
+            USE_BF16_DOT=use_bf16_dot,
+            num_warps=4,
+        )
+
+        dx = torch.empty((batch, seq_len, heads, head_dim), device=hidden_states.device, dtype=hidden_states.dtype)
+        d_dt = torch.empty((batch, seq_len, heads), device=hidden_states.device, dtype=dt.dtype)
+        dA_part = torch.empty((batch * nt, heads), device=hidden_states.device, dtype=torch.float32)
+        dD_part = torch.empty((batch * nt, heads), device=hidden_states.device, dtype=torch.float32)
+        d_dt_bias_part = (
+            torch.empty((batch * nt, heads), device=hidden_states.device, dtype=torch.float32)
+            if dt_bias_c is not None
+            else dA_part
+        )
+
+        bk = min(64, max(16, triton.next_power_of_2(state_size)))
+        has_dt_max = math.isfinite(float(ctx.dt_limit[1]))
+        dt_max = float(ctx.dt_limit[1]) if has_dt_max else 0.0
+        _ssd_dx_dg_bwd_kernel[(nt, batch * heads)](
+            hidden_states,
+            dt,
+            dt_out,
+            A,
+            B,
+            C,
+            D,
+            dt_bias_c if dt_bias_c is not None else A,
+            g_cs,
+            seq_c if seq_c is not None else dt,
+            h_starts,
+            dh_ends,
+            dout,
+            dx,
+            d_dt,
+            dA_part,
+            dD_part,
+            d_dt_bias_part,
+            hidden_states.stride(0),
+            hidden_states.stride(1),
+            hidden_states.stride(2),
+            dt.stride(0),
+            dt.stride(1),
+            B.stride(0),
+            B.stride(1),
+            B.stride(2),
+            C.stride(0),
+            C.stride(1),
+            C.stride(2),
+            seq_c.stride(0) if seq_c is not None else 0,
+            seq_c.stride(1) if seq_c is not None else 0,
+            dout.stride(0),
+            dout.stride(1),
+            dout.stride(2),
+            seq_len,
+            nt,
+            H=heads,
+            P=head_dim,
+            N=state_size,
+            BT=_BT,
+            BP=bp,
+            BK=bk,
+            Q=q_per_group,
+            dt_min=float(ctx.dt_limit[0]),
+            dt_max=dt_max,
+            DT_SOFTPLUS=ctx.dt_softplus,
+            HAS_DT_BIAS=dt_bias_c is not None,
+            HAS_DT_MAX=has_dt_max,
+            HAS_SEQ_IDX=seq_c is not None,
+            USE_BF16_DOT=use_bf16_dot,
+            num_warps=4,
+        )
+
+        dB = torch.empty((batch, seq_len, groups, state_size), device=hidden_states.device, dtype=B.dtype)
+        dC = torch.empty((batch, seq_len, groups, state_size), device=hidden_states.device, dtype=C.dtype)
+        _ssd_dBC_bwd_kernel[(nt, batch * groups)](
+            hidden_states,
+            dt_out,
+            B,
+            C,
+            g_cs,
+            seq_c if seq_c is not None else dt,
+            h_starts,
+            dh_ends,
+            dout,
+            dB,
+            dC,
+            hidden_states.stride(0),
+            hidden_states.stride(1),
+            hidden_states.stride(2),
+            B.stride(0),
+            B.stride(1),
+            B.stride(2),
+            C.stride(0),
+            C.stride(1),
+            C.stride(2),
+            seq_c.stride(0) if seq_c is not None else 0,
+            seq_c.stride(1) if seq_c is not None else 0,
+            dout.stride(0),
+            dout.stride(1),
+            dout.stride(2),
+            seq_len,
+            nt,
+            H=heads,
+            G=groups,
+            P=head_dim,
+            N=state_size,
+            BT=_BT,
+            BP=bp,
+            BK=bk,
+            Q=q_per_group,
+            HAS_SEQ_IDX=seq_c is not None,
+            USE_BF16_DOT=use_bf16_dot,
+            num_warps=4,
+        )
+
+        dA = dA_part.sum(dim=0).to(A.dtype)
+        dD = dD_part.sum(dim=0).to(D.dtype)
+        d_dt_bias = d_dt_bias_part.sum(dim=0).to(dt_bias_c.dtype) if dt_bias_c is not None else None
+        return dx, d_dt, dA, dB, dC, dD, d_dt_bias, d_init, None, None, None, None
+
+
+def nemotron_ssd_chunk_scan(
+    hidden_states: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor,
+    dt_bias: torch.Tensor | None,
+    initial_states: torch.Tensor | None,
+    dt_softplus: bool,
+    dt_limit: tuple[float, float],
+    return_final_states: bool,
+    seq_idx: torch.Tensor | None = None,
+):
+    """Fused Triton SSD chunk scan returning ``output`` (or ``(output, final_state)``) in float32."""
+    _KERNEL_HITS["ssd"] += 1
+    return _NemotronSSDChunkScan.apply(
+        hidden_states,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        dt_bias,
+        initial_states,
+        seq_idx,
+        dt_softplus,
+        dt_limit,
+        return_final_states,
+    )

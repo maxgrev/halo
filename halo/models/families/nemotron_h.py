@@ -15,6 +15,14 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation
+from halo.kernels.nemotron_ssd import (
+    can_use_nemotron_ssd,
+    nemotron_gated_norm_enabled,
+    nemotron_rms_norm_gated,
+    nemotron_ssd_chunk_scan,
+)
+from halo.models.attention.backend_setup import POSIDS_PACKED_MEMO_ATTR, flash_posids_memo_enabled
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -182,6 +190,28 @@ def _document_chunk_scan(
         "dt_limit": dt_limit,
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
+        if can_use_nemotron_ssd(hidden_states, dt, A, B, C, D, dt_bias):
+            if seq_idx is not None and (initial_states is not None or return_final_states):
+                layout = _row_layout(seq_idx)
+                if sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
+                    raise ValueError(
+                        "A row holding several documents has no one state to carry through a cache; seq_idx marks "
+                        "training rows, which take none."
+                    )
+            return nemotron_ssd_chunk_scan(
+                hidden_states,
+                dt,
+                A,
+                B,
+                C,
+                D,
+                dt_bias,
+                initial_states,
+                dt_softplus,
+                dt_limit,
+                return_final_states,
+                seq_idx=seq_idx,
+            )
         layout = None if seq_idx is None else _row_layout(seq_idx)
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
             if initial_states is not None or return_final_states:
@@ -285,6 +315,102 @@ def set_composite_head_accessors(module: ModuleType) -> None:
 set_composite_head_accessors(omni_modeling)
 
 
+_STOCK_GATED_NORM_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
+_STOCK_MLP_FORWARD = nemotron_modeling.NemotronHMLP.forward
+_STOCK_MODEL_FORWARD = nemotron_modeling.NemotronHModel.forward
+
+
+def _patch_gated_norm() -> None:
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    if getattr(norm_cls.forward, "_halo_nemotron_patched", False):
+        return
+    original_forward = _STOCK_GATED_NORM_FORWARD
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor | None = None):
+        if hidden_states.is_cuda and nemotron_gated_norm_enabled():
+            return nemotron_rms_norm_gated(
+                hidden_states, self.weight, gate, self.group_size, self.variance_epsilon
+            )
+        return original_forward(self, hidden_states, gate=gate)
+
+    forward._halo_nemotron_patched = True
+    forward._halo_original = original_forward
+    patch_layer_forward(norm_cls, forward)
+
+
+def _patch_mlp() -> None:
+    mlp_cls = nemotron_modeling.NemotronHMLP
+    if getattr(mlp_cls.forward, "_halo_nemotron_patched", False):
+        return
+    original_forward = _STOCK_MLP_FORWARD
+
+    @functools.wraps(original_forward)
+    def forward(self, x: torch.Tensor):
+        if x.is_cuda and fused_relu2_enabled():
+            uses_relu2 = getattr(self, "_halo_uses_relu2", None)
+            if uses_relu2 is None or getattr(self, "_halo_latched_act_fn", None) is not self.act_fn:
+                uses_relu2 = is_relu2_activation(self.act_fn)
+                self._halo_uses_relu2 = uses_relu2
+                self._halo_latched_act_fn = self.act_fn
+            if uses_relu2:
+                return self.down_proj(fused_relu2(self.up_proj(x)))
+        return original_forward(self, x)
+
+    forward._halo_nemotron_patched = True
+    forward._halo_original = original_forward
+    patch_layer_forward(mlp_cls, forward)
+
+
+def _patch_model_forward() -> None:
+    model_cls = nemotron_modeling.NemotronHModel
+    if getattr(model_cls.forward, "_halo_nemotron_patched", False):
+        return
+    original_forward = _STOCK_MODEL_FORWARD
+
+    @functools.wraps(original_forward)
+    def forward(
+        self,
+        input_ids=None,
+        inputs_embeds=None,
+        position_ids=None,
+        cache=None,
+        use_cache=None,
+        attention_mask=None,
+        **kwargs,
+    ):
+        if (
+            position_ids is None
+            and "past_key_values" not in kwargs
+            and flash_posids_memo_enabled()
+            and ((input_ids is not None) ^ (inputs_embeds is not None))
+        ):
+            hidden_source = inputs_embeds if inputs_embeds is not None else input_ids
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+            position_ids = torch.arange(hidden_source.shape[1], device=hidden_source.device) + past_seen_tokens
+            position_ids = position_ids.unsqueeze(0)
+            if not position_ids.is_inference():
+                setattr(
+                    position_ids,
+                    POSIDS_PACKED_MEMO_ATTR,
+                    (position_ids.data_ptr(), position_ids._version, 1, False),
+                )
+        return original_forward(
+            self,
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
+
+    forward._halo_nemotron_patched = True
+    forward._halo_original = original_forward
+    patch_layer_forward(model_cls, forward)
+
+
 def apply_nemotron_h_patches() -> None:
     if nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan:
         return
@@ -313,16 +439,31 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    verify_upstream_parameters(
+        getattr(norm_cls.forward, "_halo_original", norm_cls.forward), ("self", "hidden_states", "gate"), patch
+    )
+    mlp_cls = nemotron_modeling.NemotronHMLP
+    verify_upstream_parameters(getattr(mlp_cls.forward, "_halo_original", mlp_cls.forward), ("self", "x"), patch)
+    model_cls = nemotron_modeling.NemotronHModel
+    verify_upstream_parameters(
+        getattr(model_cls.forward, "_halo_original", model_cls.forward),
+        ("self", "input_ids", "inputs_embeds", "position_ids", "cache", "use_cache", "attention_mask", "kwargs"),
+        patch,
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_gated_norm()
+    _patch_mlp()
+    _patch_model_forward()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan (SSD kernel + doc isolation), gated RMSNorm, relu2 MLP, position_ids "
+            "memo, time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )

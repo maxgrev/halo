@@ -1,0 +1,235 @@
+#!/usr/bin/env python
+"""Tests for Nemotron-H Phase 2 kernels and Flash Attention position_ids memoization:
+- Fused relu2 probe and CPU fallback equivalence.
+- Flash _is_packed_sequence and prepare_fa_kwargs_from_position_ids memoization under GC.
+- CUDA forward+backward parity for fused_relu2, nemotron_rms_norm_gated, and nemotron_ssd_chunk_scan
+  (single-document, non-chunk-multiple, cached states, and packed multi-document seq_idx rows in FP32 and BF16).
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.nn.functional as F
+from transformers import NemotronHConfig, NemotronHForCausalLM
+from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMLP, NemotronHRMSNormGated
+
+from halo.kernels.fused_relu2 import fused_relu2, is_relu2_activation
+from halo.kernels.nemotron_ssd import can_use_nemotron_ssd, nemotron_rms_norm_gated, nemotron_ssd_chunk_scan
+from halo.models.attention.backend_setup import POSIDS_PACKED_MEMO_ATTR, patch_transformers_flash_posids_memo
+from halo.models.families import nemotron_h
+from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from tests.common.models import TINY_NEMOTRON_H_CONFIG
+from tests.common.packed_flash_varlen import AttentionHostReads, install_reference_flash
+
+_SEED = 2026
+
+
+def _rel_err(actual: torch.Tensor, ref: torch.Tensor) -> float:
+    denom = ref.detach().float().abs().max().clamp_min(1e-8)
+    return float((actual.detach().float() - ref.detach().float()).abs().max() / denom)
+
+
+def test_relu2_activation_probe_and_cpu_fallback():
+    mlp = NemotronHMLP(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG))
+    assert is_relu2_activation(mlp.act_fn)
+    assert not is_relu2_activation(F.silu)
+    x = torch.randn(4, 16, requires_grad=True)
+    y = fused_relu2(x)
+    x_ref = x.detach().clone().requires_grad_(True)
+    ref = F.relu(x_ref).square()
+    torch.testing.assert_close(y, ref)
+    gx = torch.autograd.grad(y.pow(2).sum(), x)[0]
+    gref = torch.autograd.grad(ref.pow(2).sum(), x_ref)[0]
+    torch.testing.assert_close(gx, gref)
+    assert torch.all(gx[x <= 0] == 0)
+
+
+def test_flash_posids_memo_eliminates_host_syncs_under_gc(monkeypatch):
+    """Under GC, NemotronHModel without position_ids should trigger 0 _is_packed_sequence host syncs."""
+    for attr in ("_is_packed_sequence", "prepare_fa_kwargs_from_position_ids"):
+        monkeypatch.setattr(flash_utils, attr, getattr(flash_utils, attr))
+    patch_transformers_flash_posids_memo()
+    apply_nemotron_h_patches()
+
+    torch.manual_seed(_SEED)
+    cfg = NemotronHConfig(
+        **{
+            **TINY_NEMOTRON_H_CONFIG,
+            "num_hidden_layers": 4,
+            "layers_block_type": ["mamba", "full_attention", "moe", "full_attention"],
+        }
+    )
+    cfg._attn_implementation = "flash_attention_2"
+    model = NemotronHForCausalLM(cfg).train()
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    reads = AttentionHostReads()
+    install_reference_flash(reads, attn_implementation="flash_attention_2")
+    reads.attending("flash_attention_2")
+
+    ids = torch.randint(4, cfg.vocab_size, (1, 16))
+    with reads:
+        loss = model(input_ids=ids, labels=ids, use_cache=False).loss
+    fwd_reads = list(reads.reads)
+    loss.backward()
+    bwd_reads = list(reads.reads[len(fwd_reads) :])
+    assert fwd_reads == [], f"expected 0 host sync reads in forward, got {fwd_reads}"
+    assert bwd_reads == [], f"expected 0 host sync reads in recompute, got {bwd_reads}"
+
+    # Verify packed position_ids (single row, multi-doc) memoizes to 1 check + 1 derivation for all layers.
+    pos = torch.cat([torch.arange(7), torch.arange(9)]).unsqueeze(0)
+    reads.reads.clear()
+    with reads:
+        loss2 = model(input_ids=ids, position_ids=pos, labels=ids, use_cache=False).loss
+        loss2.backward()
+    assert getattr(pos, POSIDS_PACKED_MEMO_ATTR)[-1] is True
+    # Only the first layer's __bool__ + first derivation's item()/tolist() should run, not 4x across fwd+bwd!
+    assert reads.reads.count("__bool__") == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel parity tests")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_cuda_fused_relu2_parity(dtype):
+    torch.manual_seed(_SEED)
+    x = torch.randn(3, 129, 512, device="cuda", dtype=dtype, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+    y = fused_relu2(x)
+    with torch.amp.autocast("cuda", enabled=False):
+        y_ref = F.relu(x_ref).square()
+    assert y.dtype == y_ref.dtype == dtype
+    tol = 1e-5 if dtype == torch.float32 else 2e-3
+    assert _rel_err(y, y_ref) <= tol
+    grad_out = torch.randn_like(y)
+    (gx,) = torch.autograd.grad(y, (x,), grad_out)
+    (gx_ref,) = torch.autograd.grad(y_ref, (x_ref,), grad_out)
+    assert _rel_err(gx, gx_ref) <= tol
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel parity tests")
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("x_dtype", [torch.float32, torch.bfloat16])
+def test_cuda_strided_gated_rmsnorm_parity(batch_size, x_dtype):
+    torch.manual_seed(_SEED)
+    seq_len, dim, group_size = 131, 4096, 512
+    norm = NemotronHRMSNormGated(dim, group_size=group_size, eps=1e-5).cuda().to(torch.bfloat16)
+    norm_ref = NemotronHRMSNormGated(dim, group_size=group_size, eps=1e-5).cuda().to(torch.bfloat16)
+    norm_ref.load_state_dict(norm.state_dict())
+
+    proj = torch.randn(batch_size, seq_len, 10304, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    proj_ref = proj.detach().clone().requires_grad_(True)
+    x = torch.randn(batch_size, seq_len, dim, device="cuda", dtype=x_dtype, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_(True)
+
+    gate = proj[..., :dim]
+    gate_ref = proj_ref[..., :dim]
+    assert gate.stride() != gate_ref.contiguous().stride() or batch_size == 1
+
+    y = nemotron_rms_norm_gated(x, norm.weight, gate, group_size, norm.variance_epsilon)
+    y_ref = norm_ref(x_ref, gate=gate_ref)
+    assert y.dtype == y_ref.dtype
+
+    tol = 2e-4 if x_dtype == torch.float32 else 5e-3
+    assert _rel_err(y, y_ref) <= tol
+    dy = torch.randn_like(y)
+    gx, gw, gp = torch.autograd.grad(y, (x, norm.weight, proj), dy)
+    gx_r, gw_r, gp_r = torch.autograd.grad(y_ref, (x_ref, norm_ref.weight, proj_ref), dy)
+    assert _rel_err(gx, gx_r) <= tol
+    assert _rel_err(gw, gw_r) <= tol
+    assert _rel_err(gp, gp_r) <= tol
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel parity tests")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("packed", [False, True], ids=["single_doc", "packed_docs"])
+def test_cuda_ssd_chunk_scan_parity(dtype, packed):
+    torch.manual_seed(_SEED)
+    batch, seq_len, heads, head_dim, groups, state_size = (1 if packed else 2), 135, 16, 64, 2, 64
+    x = torch.randn(batch, seq_len, heads, head_dim, device="cuda", dtype=dtype, requires_grad=True)
+    dt = (torch.randn(batch, seq_len, heads, device="cuda", dtype=dtype) - 2.0).detach().requires_grad_(True)
+    A = (-0.1 * torch.arange(1, heads + 1, device="cuda", dtype=torch.float32)).detach().requires_grad_(True)
+    B = torch.randn(batch, seq_len, groups, state_size, device="cuda", dtype=dtype, requires_grad=True)
+    C = torch.randn(batch, seq_len, groups, state_size, device="cuda", dtype=dtype, requires_grad=True)
+    D = torch.linspace(0.5, 1.5, heads, device="cuda", dtype=dtype).detach().requires_grad_(True)
+    dt_bias = torch.linspace(-0.5, 0.5, heads, device="cuda", dtype=dtype).detach().requires_grad_(True)
+
+    seq_idx = (
+        torch.cat([torch.full((25,), 0), torch.full((42,), 1), torch.full((68,), 2)]).int().unsqueeze(0).cuda()
+        if packed
+        else None
+    )
+
+    assert can_use_nemotron_ssd(x, dt, A, B, C, D, dt_bias)
+    y = nemotron_ssd_chunk_scan(
+        x, dt, A, B, C, D, dt_bias, None, True, (0.0, float("inf")), False, seq_idx=seq_idx
+    )
+
+    xr, dtr, Ar, Br, Cr, Dr, dt_bias_r = (t.detach().clone().requires_grad_(True) for t in (x, dt, A, B, C, D, dt_bias))
+    if packed:
+        splits = (25, 42, 68)
+        y_parts = []
+        off = 0
+        for ln in splits:
+            out_i, _ = nemotron_h._grouped_chunk_scan(
+                xr[:, off : off + ln],
+                dtr[:, off : off + ln],
+                Ar,
+                Br[:, off : off + ln],
+                Cr[:, off : off + ln],
+                128,
+                Dr,
+                dt_bias_r,
+                None,
+                True,
+                (0.0, float("inf")),
+            )
+            y_parts.append(out_i)
+            off += ln
+        y_ref = torch.cat(y_parts, dim=1)
+    else:
+        y_ref, _ = nemotron_h._grouped_chunk_scan(
+            xr, dtr, Ar, Br, Cr, 128, Dr, dt_bias_r, None, True, (0.0, float("inf"))
+        )
+
+    tol = 5e-5 if dtype == torch.float32 else 5e-3
+    assert _rel_err(y, y_ref) <= tol
+
+    dy = torch.randn_like(y)
+    grads = torch.autograd.grad(y, (x, dt, A, B, C, D, dt_bias), dy)
+    grads_ref = torch.autograd.grad(y_ref, (xr, dtr, Ar, Br, Cr, Dr, dt_bias_r), dy)
+    for name, g, gr in zip(("x", "dt", "A", "B", "C", "D", "dt_bias"), grads, grads_ref, strict=True):
+        assert _rel_err(g, gr) <= tol * 2, f"grad mismatch for {name}: {_rel_err(g, gr)}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel parity tests")
+def test_cuda_ssd_initial_and_final_state_parity():
+    torch.manual_seed(_SEED)
+    batch, seq_len, heads, head_dim, groups, state_size = 2, 130, 16, 64, 2, 64
+    x = torch.randn(batch, seq_len, heads, head_dim, device="cuda", dtype=torch.float32, requires_grad=True)
+    dt = (torch.randn(batch, seq_len, heads, device="cuda", dtype=torch.float32) - 2.0).requires_grad_(True)
+    A = (-0.1 * torch.arange(1, heads + 1, device="cuda", dtype=torch.float32)).requires_grad_(True)
+    B = torch.randn(batch, seq_len, groups, state_size, device="cuda", dtype=torch.float32, requires_grad=True)
+    C = torch.randn(batch, seq_len, groups, state_size, device="cuda", dtype=torch.float32, requires_grad=True)
+    D = torch.ones(heads, device="cuda", dtype=torch.float32, requires_grad=True)
+    dt_bias = torch.linspace(-0.2, 0.2, heads, device="cuda", dtype=torch.float32).detach().requires_grad_(True)
+    init = torch.randn(batch, heads, head_dim, state_size, device="cuda", dtype=torch.float32, requires_grad=True)
+
+    y, fs = nemotron_ssd_chunk_scan(x, dt, A, B, C, D, dt_bias, init, True, (0.0, float("inf")), True, seq_idx=None)
+
+    xr, dtr, Ar, Br, Cr, Dr, dt_bias_r, init_r = (
+        t.detach().clone().requires_grad_(True) for t in (x, dt, A, B, C, D, dt_bias, init)
+    )
+    y_ref, fs_ref = nemotron_h._grouped_chunk_scan(
+        xr, dtr, Ar, Br, Cr, 128, Dr, dt_bias_r, init_r, True, (0.0, float("inf"))
+    )
+    assert _rel_err(y, y_ref) <= 5e-5
+    assert _rel_err(fs, fs_ref) <= 5e-5
+
+    dy = torch.randn_like(y)
+    dfs = torch.randn_like(fs)
+    g = torch.autograd.grad((y, fs), (x, dt, A, B, C, D, dt_bias, init), (dy, dfs))
+    gr = torch.autograd.grad((y_ref, fs_ref), (xr, dtr, Ar, Br, Cr, Dr, dt_bias_r, init_r), (dy, dfs))
+    for name, ga, gb in zip(("x", "dt", "A", "B", "C", "D", "dt_bias", "init"), g, gr, strict=True):
+        assert _rel_err(ga, gb) <= 1e-4, f"{name}: {_rel_err(ga, gb)}"

@@ -14,7 +14,7 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import sdpa_attention as _sdpa_mod
 from transformers.integrations.flex_attention import WrappedFlexAttention, flex_attention
 
-from halo.env import env_pinned
+from halo.env import env_flag, env_pinned
 from halo.hardware import is_hopper_gpu
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -43,6 +43,9 @@ FA4_BWD_PACK_GQA_ENV = "FLASH_ATTENTION_BWD_PACK_GQA"
 _FA4_VARLEN_SOFTCAP_ATTR = "_halo_fa4_varlen_softcap_refusal"
 # On the padding mask, as ``(version, set)``.
 _UNPAD_MEMO_ATTR = "_halo_unpad_data"
+# On ``position_ids``, as ``(data_ptr, version, batch_size, bool)`` and ``(data_ptr, version, ((cu_q, cu_k), (max_q, max_k)))``.
+POSIDS_PACKED_MEMO_ATTR = "_halo_posids_packed"
+POSIDS_FA_KWARGS_MEMO_ATTR = "_halo_posids_fa_kwargs"
 CUDNN_SDPA_HOPPER_ISSUE = "pytorch/pytorch#196678"
 # The cuDNN whose SM90 SDPA backward is fixed, as ``torch.backends.cudnn.version()`` spells 9.26.0.
 CUDNN_SDPA_HOPPER_FIXED_VERSION = 92600
@@ -100,6 +103,58 @@ def patch_transformers_flash_unpad_memo() -> None:
 
     memoized._halo_unpad_memo = True
     flash_utils._get_unpad_data = memoized
+
+
+def flash_posids_memo_enabled() -> bool:
+    return env_flag("HALO_FLASH_POSIDS_MEMO", True)
+
+
+def patch_transformers_flash_posids_memo() -> None:
+    """Memoize ``_is_packed_sequence`` and ``prepare_fa_kwargs_from_position_ids`` on ``position_ids`` keyed by
+    tensor version, eliminating per-layer ``aten::is_nonzero`` / ``cudaStreamSynchronize`` stalls across forward and
+    checkpoint recompute."""
+    packed_fn = flash_utils._is_packed_sequence
+    if not getattr(packed_fn, "_halo_posids_memo", False):
+
+        @torch.compiler.disable
+        @functools.wraps(packed_fn)
+        def memoized_is_packed(position_ids, batch_size):
+            if not flash_posids_memo_enabled():
+                return packed_fn(position_ids, batch_size)
+            if position_ids is None or batch_size != 1 or position_ids.shape[-1] == 1:
+                return False
+            if position_ids.is_inference():
+                return packed_fn(position_ids, batch_size)
+            memo = getattr(position_ids, POSIDS_PACKED_MEMO_ATTR, None)
+            ptr = position_ids.data_ptr()
+            version = position_ids._version
+            if memo is None or memo[0] != ptr or memo[1] != version or memo[2] != batch_size:
+                result = bool(packed_fn(position_ids, batch_size))
+                memo = (ptr, version, batch_size, result)
+                setattr(position_ids, POSIDS_PACKED_MEMO_ATTR, memo)
+            return memo[3]
+
+        memoized_is_packed._halo_posids_memo = True
+        flash_utils._is_packed_sequence = memoized_is_packed
+
+    kwargs_fn = flash_utils.prepare_fa_kwargs_from_position_ids
+    if not getattr(kwargs_fn, "_halo_posids_memo", False):
+
+        @torch.compiler.disable
+        @functools.wraps(kwargs_fn)
+        def memoized_fa_kwargs(position_ids):
+            if not flash_posids_memo_enabled() or position_ids.is_inference():
+                return kwargs_fn(position_ids)
+            memo = getattr(position_ids, POSIDS_FA_KWARGS_MEMO_ATTR, None)
+            ptr = position_ids.data_ptr()
+            version = position_ids._version
+            if memo is None or memo[0] != ptr or memo[1] != version:
+                memo = (ptr, version, kwargs_fn(position_ids))
+                setattr(position_ids, POSIDS_FA_KWARGS_MEMO_ATTR, memo)
+            return memo[2]
+
+        memoized_fa_kwargs._halo_posids_memo = True
+        flash_utils.prepare_fa_kwargs_from_position_ids = memoized_fa_kwargs
 
 
 def _with_varlen_softcap_refusal(fn, varlen: bool):
