@@ -20,6 +20,23 @@ logger = logging.getLogger(__name__)
 
 _local = threading.local()
 
+_GC_HITS: dict[str, int] = {
+    "direct_hits": 0,
+    "selective_direct_hits": 0,
+    "checkpoint_hits": 0,
+}
+
+
+def get_checkpoint_scope_hits() -> dict[str, int]:
+    """Snapshot of direct, selective-direct, and checkpointed layer dispatch counts."""
+    return dict(_GC_HITS)
+
+
+def reset_checkpoint_scope_hits() -> None:
+    """Zero the checkpoint scope dispatch counters."""
+    for key in _GC_HITS:
+        _GC_HITS[key] = 0
+
 
 def _stack() -> list[RecomputeScope]:
     """Per thread, as the recompute pass runs on an autograd engine thread."""
@@ -118,21 +135,50 @@ def _extract_hidden_tensor(function: Callable, args: tuple, kwargs: dict) -> tor
     return None
 
 
-def scoped_checkpoint_func(inner: Callable, *, direct_max_tokens: int = 0) -> Callable:
+def _is_heavy_checkpoint_layer(module: nn.Module) -> bool:
+    """True for activation-heavy Mamba-2 blocks whose ``in_proj`` + ``conv1d`` + SSD intermediates stay checkpointed
+    in the selective token regime."""
+    if getattr(module, "block_type", None) == "mamba":
+        return True
+    mixer = getattr(module, "mixer", None)
+    return mixer is not None and "mamba" in type(mixer).__name__.lower()
+
+
+def _is_direct_eligible_tensor(hs: torch.Tensor) -> bool:
+    """Direct-grad bypass is gated to CUDA hidden states so CPU tests keep 2-pass checkpoint coverage."""
+    return hs.is_cuda
+
+
+def scoped_checkpoint_func(
+    inner: Callable, *, direct_max_tokens: int = 0, selective_max_tokens: int = 0
+) -> Callable:
     """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all.
-    When ``direct_max_tokens > 0`` and a CUDA hidden-state tensor has at most that many tokens during forward, bypass
-    recomputation and execute ``function`` directly with autograd enabled."""
+    When ``direct_max_tokens > 0`` (all layers) or ``selective_max_tokens > 0`` (non-heavy layers in hybrid models)
+    and a CUDA hidden-state tensor is within budget during forward, bypass recomputation and execute ``function``
+    directly with autograd enabled."""
     if getattr(inner, "_ep_scoped", False):
-        if getattr(inner, "_direct_max_tokens", 0) == direct_max_tokens:
+        if (
+            getattr(inner, "_direct_max_tokens", 0) == direct_max_tokens
+            and getattr(inner, "_selective_max_tokens", 0) == selective_max_tokens
+        ):
             return inner
         inner = inner.__wrapped__
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
-        if direct_max_tokens > 0 and torch.is_grad_enabled() and not in_backward_pass():
+        training_forward = torch.is_grad_enabled() and not in_backward_pass()
+        if (direct_max_tokens > 0 or selective_max_tokens > 0) and training_forward:
             hs = _extract_hidden_tensor(function, args, kwargs)
-            if hs is not None and hs.is_cuda and hs.shape[-1] > 0 and (hs.numel() // hs.shape[-1]) <= direct_max_tokens:
-                return function(*args, **kwargs)
+            if hs is not None and _is_direct_eligible_tensor(hs) and hs.shape[-1] > 0:
+                num_tokens = hs.numel() // hs.shape[-1]
+                if direct_max_tokens > 0 and num_tokens <= direct_max_tokens:
+                    _GC_HITS["direct_hits"] += 1
+                    return function(*args, **kwargs)
+                if selective_max_tokens > 0 and num_tokens <= selective_max_tokens:
+                    _GC_HITS["selective_direct_hits"] += 1
+                    return function(*args, **kwargs)
+        if training_forward:
+            _GC_HITS["checkpoint_hits"] += 1
         scope = RecomputeScope()
 
         def in_scope(*call_args, **call_kwargs):
@@ -143,20 +189,28 @@ def scoped_checkpoint_func(inner: Callable, *, direct_max_tokens: int = 0) -> Ca
 
     scoped._ep_scoped = True
     scoped._direct_max_tokens = direct_max_tokens
+    scoped._selective_max_tokens = selective_max_tokens
     return scoped
 
 
-def install_recompute_scopes(model, *, direct_max_tokens: int = 0) -> int:
+def install_recompute_scopes(model, *, direct_max_tokens: int = 0, selective_max_tokens: int = 0) -> int:
     """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
     already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function."""
-    installed = 0
-    for module in model.modules():
-        inner = getattr(module, "_gradient_checkpointing_func", None)
-        if inner is None:
-            continue
-        module._gradient_checkpointing_func = scoped_checkpoint_func(inner, direct_max_tokens=direct_max_tokens)
-        installed += 1
-    return installed
+    checkpointed = [
+        module for module in model.modules() if getattr(module, "_gradient_checkpointing_func", None) is not None
+    ]
+    # Selective checkpointing only applies to hybrid models that have heavy Mamba-2 layers to keep checkpointed;
+    # pure-Transformer models have no heavy subset to separate and must not silently bypass GC on every layer.
+    apply_selective = selective_max_tokens > 0 and any(_is_heavy_checkpoint_layer(m) for m in checkpointed)
+    for module in checkpointed:
+        inner = module._gradient_checkpointing_func
+        layer_selective = (
+            selective_max_tokens if (apply_selective and not _is_heavy_checkpoint_layer(module)) else 0
+        )
+        module._gradient_checkpointing_func = scoped_checkpoint_func(
+            inner, direct_max_tokens=direct_max_tokens, selective_max_tokens=layer_selective
+        )
+    return len(checkpointed)
 
 
 def _split_enable_kwargs(
@@ -170,7 +224,14 @@ def _split_enable_kwargs(
     return kwargs or None, every_n_layers, offload
 
 
-def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str, *, direct_max_tokens: int = 0) -> Callable:
+def _scoped_enable(
+    model: nn.Module,
+    enable: Callable,
+    kwargs_name: str,
+    *,
+    direct_max_tokens: int = 0,
+    selective_max_tokens: int = 0,
+) -> Callable:
     """``enable`` followed by the scope install, taking the checkpoint kwargs first or as ``kwargs_name``."""
 
     @functools.wraps(enable)
@@ -178,14 +239,20 @@ def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str, *, dire
         checkpointing_kwargs = named.pop(kwargs_name, checkpointing_kwargs)
         kwargs, every_n_layers, offload = _split_enable_kwargs(checkpointing_kwargs, every_n_layers, offload)
         result = enable(**{kwargs_name: kwargs}, every_n_layers=every_n_layers, offload=offload, **named)
-        install_recompute_scopes(model, direct_max_tokens=direct_max_tokens)
+        install_recompute_scopes(
+            model, direct_max_tokens=direct_max_tokens, selective_max_tokens=selective_max_tokens
+        )
         return result
 
     enable_with_scopes._ep_scoped = True
+    enable_with_scopes._direct_max_tokens = direct_max_tokens
+    enable_with_scopes._selective_max_tokens = selective_max_tokens
     return enable_with_scopes
 
 
-def _rescope_on_reenable(model: nn.Module, *, direct_max_tokens: int = 0) -> None:
+def _rescope_on_reenable(
+    model: nn.Module, *, direct_max_tokens: int = 0, selective_max_tokens: int = 0
+) -> None:
     """A re-enable installs HF's bare checkpoint function, and online GRPO re-enables every step. Both spellings are
     wrapped: TRL calls ``gradient_checkpointing_enable``, transformers' Trainer ``activation_checkpointing_enable``."""
     for method, kwargs_name in (
@@ -193,16 +260,34 @@ def _rescope_on_reenable(model: nn.Module, *, direct_max_tokens: int = 0) -> Non
         ("activation_checkpointing_enable", "activation_checkpointing_kwargs"),
     ):
         enable = getattr(model, method, None)
-        if enable is not None and not getattr(enable, "_ep_scoped", False):
-            setattr(
+        if enable is None:
+            continue
+        if getattr(enable, "_ep_scoped", False):
+            if (
+                getattr(enable, "_direct_max_tokens", 0) == direct_max_tokens
+                and getattr(enable, "_selective_max_tokens", 0) == selective_max_tokens
+            ):
+                continue
+            enable = enable.__wrapped__
+        setattr(
+            model,
+            method,
+            _scoped_enable(
                 model,
-                method,
-                _scoped_enable(model, enable, kwargs_name, direct_max_tokens=direct_max_tokens),
-            )
+                enable,
+                kwargs_name,
+                direct_max_tokens=direct_max_tokens,
+                selective_max_tokens=selective_max_tokens,
+            ),
+        )
 
 
 def enable_scoped_gradient_checkpointing(
-    model: nn.Module, *, gradient_checkpointing_kwargs: dict, direct_max_tokens: int = 0
+    model: nn.Module,
+    *,
+    gradient_checkpointing_kwargs: dict,
+    direct_max_tokens: int = 0,
+    selective_max_tokens: int = 0,
 ) -> None:
     """An EP layer replays its DeepEP dispatch/combine from the scope, as a fresh all-to-all in the recompute would
     invalidate the handle the first pass's backward still holds."""
@@ -218,18 +303,29 @@ def enable_scoped_gradient_checkpointing(
     model.gradient_checkpointing_enable(
         gradient_checkpointing_kwargs=kwargs, every_n_layers=every_n_layers, offload=offload
     )
-    scoped = install_recompute_scopes(model, direct_max_tokens=direct_max_tokens)
+    scoped = install_recompute_scopes(
+        model, direct_max_tokens=direct_max_tokens, selective_max_tokens=selective_max_tokens
+    )
     if scoped == 0:
         raise RuntimeError(
             f"gradient_checkpointing=True but {type(model).__name__}.gradient_checkpointing_enable() "
             f"installed no checkpoint function: EP's dispatch replay hangs off that function, so the "
             f"run would issue a second DeepEP dispatch inside backward and corrupt every gradient."
         )
-    _rescope_on_reenable(model, direct_max_tokens=direct_max_tokens)
-    direct_info = f", direct_max_tokens={direct_max_tokens}" if direct_max_tokens > 0 else ""
+    _rescope_on_reenable(model, direct_max_tokens=direct_max_tokens, selective_max_tokens=selective_max_tokens)
+    selective_layers = sum(
+        1
+        for module in model.modules()
+        if getattr(getattr(module, "_gradient_checkpointing_func", None), "_selective_max_tokens", 0) > 0
+    )
+    extras = ""
+    if direct_max_tokens > 0:
+        extras += f", direct_max_tokens={direct_max_tokens}"
+    if selective_max_tokens > 0 and selective_layers > 0:
+        extras += f", selective_max_tokens={selective_max_tokens} ({selective_layers}/{scoped} layers)"
     logger.info(
         f"Gradient checkpointing enabled on {scoped} modules "
-        f"(kwargs={kwargs}, every_n_layers={every_n_layers}{direct_info})"
+        f"(kwargs={kwargs}, every_n_layers={every_n_layers}{extras})"
     )
 
 

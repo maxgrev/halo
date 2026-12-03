@@ -15,6 +15,11 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.kernels.fused_linear_ce import (
+    can_use_sync_free_flce,
+    record_sync_free_flce_fallback,
+    sync_free_causal_lm_loss,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -144,6 +149,18 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    if can_use_sync_free_flce(fused_hidden_states, model.lm_head.weight, labels, shift_labels, kwargs):
+        ignore_index = kwargs.get("ignore_index")
+        return sync_free_causal_lm_loss(
+            fused_hidden_states,
+            model.lm_head.weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            ignore_index=LABEL_IGNORE_INDEX if ignore_index is None else ignore_index,
+            num_items_in_batch=kwargs.get("num_items_in_batch"),
+            return_token_accuracy=bool(kwargs.get("return_token_accuracy", False)),
+        )
+    record_sync_free_flce_fallback()
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,

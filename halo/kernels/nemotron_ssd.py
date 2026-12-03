@@ -16,10 +16,14 @@ from halo.env import env_flag
 
 _BT = 64
 _DEFAULT_SM_COUNT = 132
+_SM_COUNT_CACHE: dict[int, int] = {}
 
 _KERNEL_HITS = {
     "ssd": 0,
     "gated_norm": 0,
+    "ssd_cast_free_out": 0,
+    "ssd_fused_param_reduce": 0,
+    "gated_norm_fused_dw_reduce": 0,
 }
 
 
@@ -37,6 +41,19 @@ def nemotron_ssd_bf16_dot_enabled() -> bool:
 
 def nemotron_ssd_save_states_enabled() -> bool:
     return env_flag("HALO_NEMOTRON_SSD_SAVE_STATES", True)
+
+
+def nemotron_ssd_cast_free_enabled() -> bool:
+    return env_flag("HALO_NEMOTRON_SSD_CAST_FREE", True) and env_flag("HALO_NEMOTRON_KERNELS", True)
+
+
+def _get_sm_count(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    sm_count = _SM_COUNT_CACHE.get(idx)
+    if sm_count is None:
+        sm_count = torch.cuda.get_device_properties(idx).multi_processor_count or _DEFAULT_SM_COUNT
+        _SM_COUNT_CACHE[idx] = sm_count
+    return sm_count
 
 
 def get_nemotron_kernel_hits() -> dict[str, int]:
@@ -203,6 +220,28 @@ def _norm_gated_bwd_kernel(
     tl.store(dw_ptr + i_s * stride_dw_row + ig * D_G + cols, dw_acc, mask=mask)
 
 
+@triton.jit(do_not_specialize=["N_ROWS", "stride_row"])
+def _reduce_rows_to_dtype_kernel(
+    part_ptr,
+    out_ptr,
+    stride_row,
+    N_ROWS,
+    D: tl.constexpr,
+    BD: tl.constexpr,
+    BR: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offs_d = pid * BD + tl.arange(0, BD)
+    mask_d = offs_d < D
+    acc = tl.zeros([BD], dtype=tl.float32)
+    for ir in range(0, tl.cdiv(N_ROWS, BR)):
+        offs_r = (ir * BR + tl.arange(0, BR)).to(tl.int64)
+        mask = (offs_r[:, None] < N_ROWS) & mask_d[None, :]
+        vals = tl.load(part_ptr + offs_r[:, None] * stride_row + offs_d[None, :], mask=mask, other=0.0)
+        acc += tl.sum(vals, axis=0)
+    tl.store(out_ptr + offs_d, acc, mask=mask_d)
+
+
 def _as_3d_strided(tensor: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...]]:
     orig_shape = tensor.shape
     if tensor.stride(-1) != 1:
@@ -248,8 +287,8 @@ class _FusedNemotronRMSNormGated(torch.autograd.Function):
         else:
             g3 = None
 
-        weight_c = weight.contiguous()
-        out_dtype = torch.promote_types(weight_c.dtype, x3.dtype)
+        weight_c = weight if weight.is_contiguous() else weight.contiguous()
+        out_dtype = weight_c.dtype if weight_c.dtype == x3.dtype else torch.promote_types(weight_c.dtype, x3.dtype)
         y = torch.empty((B, S, D), device=x3.device, dtype=out_dtype)
         rstd = torch.empty((B * S, G), device=x3.device, dtype=torch.float32)
 
@@ -281,6 +320,7 @@ class _FusedNemotronRMSNormGated(torch.autograd.Function):
         ctx.save_for_backward(x3, weight_c, g3, rstd)
         ctx.orig_shape = orig_shape
         ctx.group_size = group_size
+        ctx.cast_free = nemotron_ssd_cast_free_enabled()
         return y.view(orig_shape)
 
     @staticmethod
@@ -296,7 +336,7 @@ class _FusedNemotronRMSNormGated(torch.autograd.Function):
         if T_total > 0 and D > 0:
             BD = triton.next_power_of_2(ctx.group_size)
             num_warps = min(max(BD // 128, 2), 8)
-            sm_count = torch.cuda.get_device_properties(x3.device).multi_processor_count or _DEFAULT_SM_COUNT
+            sm_count = _get_sm_count(x3.device)
             ns = max(1, min(T_total, math.ceil(sm_count * 2 / G)))
             bs = triton.cdiv(T_total, ns)
             dw_partial = torch.empty((ns, D), device=x3.device, dtype=torch.float32)
@@ -330,7 +370,22 @@ class _FusedNemotronRMSNormGated(torch.autograd.Function):
                 HAS_GATE=g3 is not None,
                 num_warps=num_warps,
             )
-            dw = dw_partial.sum(dim=0).to(weight_c.dtype)
+            if ctx.cast_free:
+                _KERNEL_HITS["gated_norm_fused_dw_reduce"] += 1
+                dw = torch.empty((D,), device=x3.device, dtype=weight_c.dtype)
+                bd_red = min(256, max(16, triton.next_power_of_2(D)))
+                _reduce_rows_to_dtype_kernel[(triton.cdiv(D, bd_red),)](
+                    dw_partial,
+                    dw,
+                    dw_partial.stride(0),
+                    ns,
+                    D=D,
+                    BD=bd_red,
+                    BR=16,
+                    num_warps=4,
+                )
+            else:
+                dw = dw_partial.sum(dim=0).to(weight_c.dtype)
         else:
             dw = torch.zeros_like(weight_c)
 
@@ -1156,6 +1211,42 @@ def _ssd_dBC_bwd_kernel(
     )
 
 
+@triton.jit(do_not_specialize=["N_PART"])
+def _ssd_reduce_param_grads_kernel(
+    dA_part_ptr,
+    dD_part_ptr,
+    d_dt_bias_part_ptr,
+    dA_ptr,
+    dD_ptr,
+    d_dt_bias_ptr,
+    N_PART,
+    H: tl.constexpr,
+    BH: tl.constexpr,
+    BR: tl.constexpr,
+    HAS_DT_BIAS: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offs_h = pid * BH + tl.arange(0, BH)
+    mask_h = offs_h < H
+    acc_a = tl.zeros([BH], dtype=tl.float32)
+    acc_d = tl.zeros([BH], dtype=tl.float32)
+    acc_b = tl.zeros([BH], dtype=tl.float32)
+
+    for ir in range(0, tl.cdiv(N_PART, BR)):
+        offs_r = (ir * BR + tl.arange(0, BR)).to(tl.int64)
+        mask = (offs_r[:, None] < N_PART) & mask_h[None, :]
+        offs = offs_r[:, None] * H + offs_h[None, :]
+        acc_a += tl.sum(tl.load(dA_part_ptr + offs, mask=mask, other=0.0), axis=0)
+        acc_d += tl.sum(tl.load(dD_part_ptr + offs, mask=mask, other=0.0), axis=0)
+        if HAS_DT_BIAS:
+            acc_b += tl.sum(tl.load(d_dt_bias_part_ptr + offs, mask=mask, other=0.0), axis=0)
+
+    tl.store(dA_ptr + offs_h, acc_a, mask=mask_h)
+    tl.store(dD_ptr + offs_h, acc_d, mask=mask_h)
+    if HAS_DT_BIAS:
+        tl.store(d_dt_bias_ptr + offs_h, acc_b, mask=mask_h)
+
+
 def _ensure_last_dim_contiguous(t: torch.Tensor) -> torch.Tensor:
     return t if t.stride(-1) == 1 else t.contiguous()
 
@@ -1315,12 +1406,13 @@ class _NemotronSSDChunkScan(torch.autograd.Function):
         dt = _ensure_last_dim_contiguous(dt)
         B = _ensure_last_dim_contiguous(B)
         C = _ensure_last_dim_contiguous(C)
-        A = A.contiguous()
-        D = D.contiguous()
-        dt_bias_c = dt_bias.contiguous() if dt_bias is not None else None
+        A = A if A.is_contiguous() else A.contiguous()
+        D = D if D.is_contiguous() else D.contiguous()
+        dt_bias_c = (dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()) if dt_bias is not None else None
         init_c = _ensure_last_dim_contiguous(initial_states) if initial_states is not None else None
-        seq_c = seq_idx.contiguous() if seq_idx is not None else None
+        seq_c = (seq_idx if seq_idx.is_contiguous() else seq_idx.contiguous()) if seq_idx is not None else None
 
+        cast_free = nemotron_ssd_cast_free_enabled()
         use_bf16_dot = hidden_states.dtype == torch.bfloat16 and nemotron_ssd_bf16_dot_enabled()
         batch, seq_len, heads, head_dim = hidden_states.shape
         groups, state_size = B.shape[2], B.shape[3]
@@ -1340,7 +1432,10 @@ class _NemotronSSDChunkScan(torch.autograd.Function):
             use_bf16_dot,
         )
 
-        out = torch.empty((batch, seq_len, heads, head_dim), device=hidden_states.device, dtype=torch.float32)
+        out_dtype = hidden_states.dtype if cast_free else torch.float32
+        if cast_free:
+            _KERNEL_HITS["ssd_cast_free_out"] += 1
+        out = torch.empty((batch, seq_len, heads, head_dim), device=hidden_states.device, dtype=out_dtype)
         bp = min(64, max(16, triton.next_power_of_2(head_dim)))
         bk = min(64, max(16, triton.next_power_of_2(state_size)))
         num_warps = 8 if (_BT >= 64 and bp >= 64) else 4
@@ -1405,6 +1500,7 @@ class _NemotronSSDChunkScan(torch.autograd.Function):
         ctx.dt_limit = dt_limit
         ctx.use_bf16_dot = use_bf16_dot
         ctx.return_final_states = return_final_states
+        ctx.cast_free = cast_free
         return (out, final_state) if return_final_states else out
 
     @staticmethod
@@ -1506,13 +1602,21 @@ class _NemotronSSDChunkScan(torch.autograd.Function):
 
         dx = torch.empty((batch, seq_len, heads, head_dim), device=hidden_states.device, dtype=hidden_states.dtype)
         d_dt = torch.empty((batch, seq_len, heads), device=hidden_states.device, dtype=dt.dtype)
-        dA_part = torch.empty((batch * nt, heads), device=hidden_states.device, dtype=torch.float32)
-        dD_part = torch.empty((batch * nt, heads), device=hidden_states.device, dtype=torch.float32)
-        d_dt_bias_part = (
-            torch.empty((batch * nt, heads), device=hidden_states.device, dtype=torch.float32)
-            if dt_bias_c is not None
-            else dA_part
-        )
+        n_part = batch * nt
+        if ctx.cast_free:
+            n_kinds = 3 if dt_bias_c is not None else 2
+            param_parts = torch.empty((n_kinds, n_part, heads), device=hidden_states.device, dtype=torch.float32)
+            dA_part = param_parts[0]
+            dD_part = param_parts[1]
+            d_dt_bias_part = param_parts[2] if dt_bias_c is not None else dA_part
+        else:
+            dA_part = torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32)
+            dD_part = torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32)
+            d_dt_bias_part = (
+                torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32)
+                if dt_bias_c is not None
+                else dA_part
+            )
 
         has_dt_max = math.isfinite(float(ctx.dt_limit[1]))
         dt_max = float(ctx.dt_limit[1]) if has_dt_max else 0.0
@@ -1617,9 +1721,34 @@ class _NemotronSSDChunkScan(torch.autograd.Function):
             num_warps=num_warps_block,
         )
 
-        dA = dA_part.sum(dim=0).to(A.dtype)
-        dD = dD_part.sum(dim=0).to(D.dtype)
-        d_dt_bias = d_dt_bias_part.sum(dim=0).to(dt_bias_c.dtype) if dt_bias_c is not None else None
+        if ctx.cast_free:
+            _KERNEL_HITS["ssd_fused_param_reduce"] += 1
+            dA = torch.empty((heads,), device=hidden_states.device, dtype=A.dtype)
+            dD = torch.empty((heads,), device=hidden_states.device, dtype=D.dtype)
+            d_dt_bias = (
+                torch.empty((heads,), device=hidden_states.device, dtype=dt_bias_c.dtype)
+                if dt_bias_c is not None
+                else None
+            )
+            bh = min(128, max(16, triton.next_power_of_2(heads)))
+            _ssd_reduce_param_grads_kernel[(triton.cdiv(heads, bh),)](
+                dA_part,
+                dD_part,
+                d_dt_bias_part,
+                dA,
+                dD,
+                d_dt_bias if d_dt_bias is not None else dA,
+                n_part,
+                H=heads,
+                BH=bh,
+                BR=32,
+                HAS_DT_BIAS=dt_bias_c is not None,
+                num_warps=4,
+            )
+        else:
+            dA = dA_part.sum(dim=0).to(A.dtype)
+            dD = dD_part.sum(dim=0).to(D.dtype)
+            d_dt_bias = d_dt_bias_part.sum(dim=0).to(dt_bias_c.dtype) if dt_bias_c is not None else None
         return dx, d_dt, dA, dB, dC, dD, d_dt_bias, d_init, None, None, None, None, None
 
 
@@ -1637,7 +1766,8 @@ def nemotron_ssd_chunk_scan(
     return_final_states: bool,
     seq_idx: torch.Tensor | None = None,
 ):
-    """Fused Triton SSD chunk scan returning ``output`` (or ``(output, final_state)``) in float32."""
+    """Fused Triton SSD chunk scan returning ``output`` (in ``hidden_states.dtype`` when cast-free is enabled, else
+    float32) or ``(output, final_state)``."""
     _KERNEL_HITS["ssd"] += 1
     grad_enabled = torch.is_grad_enabled()
     return _NemotronSSDChunkScan.apply(

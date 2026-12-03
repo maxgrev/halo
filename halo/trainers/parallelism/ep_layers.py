@@ -9,7 +9,7 @@ from collections.abc import Callable
 import torch
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag, env_int
 from halo.hardware import current_device
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.moe.config_fields import has_routed_experts
@@ -63,6 +63,29 @@ def require_ep_config(ep_config):
             "must capture it from a model carrying EP layers first."
         )
     return ep_config
+
+
+def _resolve_ep_adaptive_gc_thresholds(ep_config, parallelism_config) -> tuple[int, int]:
+    """Return ``(direct_max_tokens, selective_max_tokens)`` for ZeRO-2 EP on >=120 GiB GPUs, else ``(0, 0)``."""
+    if not (
+        env_flag("HALO_EP_ADAPTIVE_GC", True)
+        and ep_config is not None
+        and getattr(ep_config, "ep_size", 0) > 1
+        and not parallelism_config.is_pp_mode
+        and not parallelism_config.fsdp_reshard_after_forward
+        and torch.cuda.is_available()
+    ):
+        return 0, 0
+    total_gib = torch.cuda.get_device_properties(current_device()).total_memory / (1024**3)
+    default_direct = 8192 if total_gib >= 120.0 else 0
+    direct_max_tokens = max(0, env_int("HALO_EP_DIRECT_GC_MAX_TOKENS", default_direct))
+    if direct_max_tokens <= 0:
+        return 0, 0
+    default_selective = 24576 if total_gib >= 170.0 else (16384 if total_gib >= 120.0 else 0)
+    selective_max_tokens = max(0, env_int("HALO_EP_SELECTIVE_GC_MAX_TOKENS", default_selective))
+    if selective_max_tokens <= direct_max_tokens:
+        selective_max_tokens = 0
+    return direct_max_tokens, selective_max_tokens
 
 
 class EPLayersMixin:
@@ -130,21 +153,13 @@ class EPLayersMixin:
         use_reentrant = resolve_use_reentrant(config, model_config, gc_kwargs.get("use_reentrant"))
         # Explicit where nothing forces reentrancy too: the PP stage's checkpoint takes the value as given.
         gc_kwargs = {**gc_kwargs, "use_reentrant": bool(use_reentrant)}
-        direct_max_tokens = 0
-        if (
-            env_flag("HALO_EP_ADAPTIVE_GC", True)
-            and self._ep_config is not None
-            and self._ep_config.ep_size > 1
-            and not config.is_pp_mode
-            and not config.fsdp_reshard_after_forward
-            and torch.cuda.is_available()
-        ):
-            total_gib = torch.cuda.get_device_properties(current_device()).total_memory / (1024**3)
-            default_tokens = 8192 if total_gib >= 120.0 else 0
-            direct_max_tokens = env_non_negative_int("HALO_EP_DIRECT_GC_MAX_TOKENS", default_tokens)
-        enable_scoped_gradient_checkpointing(
-            self.model, gradient_checkpointing_kwargs=gc_kwargs, direct_max_tokens=direct_max_tokens
-        )
+        direct_max_tokens, selective_max_tokens = _resolve_ep_adaptive_gc_thresholds(self._ep_config, config)
+        gc_extra: dict[str, int] = {}
+        if direct_max_tokens > 0:
+            gc_extra["direct_max_tokens"] = direct_max_tokens
+        if selective_max_tokens > 0:
+            gc_extra["selective_max_tokens"] = selective_max_tokens
+        enable_scoped_gradient_checkpointing(self.model, gradient_checkpointing_kwargs=gc_kwargs, **gc_extra)
         # TRL's disable_gradient_checkpointing context manager re-enables GC from these kwargs on exit. Left on,
         # transformers' Trainer re-installs a bare checkpoint in train().
         apply_checkpointing_args(self.args, gc_kwargs, enabled=False)

@@ -15,7 +15,13 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
-from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation
+from halo.env import env_flag
+from halo.kernels.fused_relu2 import (
+    fused_relu2,
+    fused_relu2_enabled,
+    fused_relu2_op,
+    is_relu2_activation,
+)
 from halo.kernels.nemotron_ssd import (
     can_use_nemotron_ssd,
     nemotron_gated_norm_enabled,
@@ -181,7 +187,29 @@ def _document_chunk_scan(
     seq_idx=None,
     **_kwargs,
 ):
-    """Autocast off, as it would run the state contractions of this fp32 body in bf16."""
+    """Autocast off on the fp32 fallback, as it would run the state contractions in bf16."""
+    if can_use_nemotron_ssd(hidden_states, dt, A, B, C, D, dt_bias):
+        if seq_idx is not None and (initial_states is not None or return_final_states):
+            layout = _row_layout(seq_idx)
+            if sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
+                raise ValueError(
+                    "A row holding several documents has no one state to carry through a cache; seq_idx marks "
+                    "training rows, which take none."
+                )
+        return nemotron_ssd_chunk_scan(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            dt_bias,
+            initial_states,
+            dt_softplus,
+            dt_limit,
+            return_final_states,
+            seq_idx=seq_idx,
+        )
     scan_arguments = {
         "chunk_size": chunk_size,
         "D": D,
@@ -190,28 +218,6 @@ def _document_chunk_scan(
         "dt_limit": dt_limit,
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
-        if can_use_nemotron_ssd(hidden_states, dt, A, B, C, D, dt_bias):
-            if seq_idx is not None and (initial_states is not None or return_final_states):
-                layout = _row_layout(seq_idx)
-                if sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
-                    raise ValueError(
-                        "A row holding several documents has no one state to carry through a cache; seq_idx marks "
-                        "training rows, which take none."
-                    )
-            return nemotron_ssd_chunk_scan(
-                hidden_states,
-                dt,
-                A,
-                B,
-                C,
-                D,
-                dt_bias,
-                initial_states,
-                dt_softplus,
-                dt_limit,
-                return_final_states,
-                seq_idx=seq_idx,
-            )
         layout = None if seq_idx is None else _row_layout(seq_idx)
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
             if initial_states is not None or return_final_states:
@@ -244,9 +250,10 @@ def _patch_mamba_mixer() -> None:
 
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
-        if not isinstance(self.conv1d, nn.Conv1d):
+        conv = self.conv1d
+        if type(conv) is not nn.Conv1d and not isinstance(conv, nn.Conv1d):
             raise TypeError(
-                f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
+                f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(conv).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
         return original_forward(self, *args, **kwargs)
@@ -339,6 +346,59 @@ def _patch_gated_norm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
+_COMPILE_MLP_HITS = 0
+_COMPILED_RELU2_MLP = None
+
+
+def nemotron_compile_mlp_enabled() -> bool:
+    """Opt-in ``dynamic=False`` regional ``torch.compile`` on ``NemotronHMLP`` (default False)."""
+    return env_flag("HALO_NEMOTRON_COMPILE_MLP", False) and env_flag("HALO_NEMOTRON_KERNELS", True)
+
+
+def get_nemotron_compile_mlp_hits() -> int:
+    return _COMPILE_MLP_HITS
+
+
+def reset_nemotron_compile_mlp_hits() -> None:
+    global _COMPILE_MLP_HITS
+    _COMPILE_MLP_HITS = 0
+
+
+def _relu2_mlp_functional(
+    x: torch.Tensor,
+    up_weight: torch.Tensor,
+    up_bias: torch.Tensor | None,
+    down_weight: torch.Tensor,
+    down_bias: torch.Tensor | None,
+) -> torch.Tensor:
+    return F.linear(fused_relu2_op(F.linear(x, up_weight, up_bias)), down_weight, down_bias)
+
+
+def _get_compiled_relu2_mlp():
+    global _COMPILED_RELU2_MLP
+    if _COMPILED_RELU2_MLP is None:
+        _COMPILED_RELU2_MLP = torch.compile(_relu2_mlp_functional, dynamic=False, fullgraph=True)
+    return _COMPILED_RELU2_MLP
+
+
+def _is_plain_cuda_linear(proj: object) -> bool:
+    if type(proj) is not nn.Linear:
+        return False
+    if proj._forward_hooks or proj._forward_pre_hooks or proj._backward_hooks or proj._backward_pre_hooks:
+        return False
+    w = proj.weight
+    if type(w) not in (torch.Tensor, nn.Parameter) or not w.is_cuda:
+        return False
+    b = proj.bias
+    return b is None or (type(b) in (torch.Tensor, nn.Parameter) and b.is_cuda)
+
+
+def _can_use_compiled_mlp(mlp: nn.Module) -> bool:
+    return _is_plain_cuda_linear(getattr(mlp, "up_proj", None)) and _is_plain_cuda_linear(
+        getattr(mlp, "down_proj", None)
+    )
+
+
 def _patch_mlp() -> None:
     mlp_cls = nemotron_modeling.NemotronHMLP
     if getattr(mlp_cls.forward, "_halo_nemotron_patched", False):
@@ -354,6 +414,21 @@ def _patch_mlp() -> None:
                 self._halo_uses_relu2 = uses_relu2
                 self._halo_latched_act_fn = self.act_fn
             if uses_relu2:
+                if (
+                    not torch.compiler.is_compiling()
+                    and nemotron_compile_mlp_enabled()
+                    and type(x) in (torch.Tensor, nn.Parameter)
+                    and _can_use_compiled_mlp(self)
+                ):
+                    global _COMPILE_MLP_HITS
+                    _COMPILE_MLP_HITS += 1
+                    return _get_compiled_relu2_mlp()(
+                        x,
+                        self.up_proj.weight,
+                        self.up_proj.bias,
+                        self.down_proj.weight,
+                        self.down_proj.bias,
+                    )
                 return self.down_proj(fused_relu2(self.up_proj(x)))
         return original_forward(self, x)
 

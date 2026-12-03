@@ -20,7 +20,13 @@ from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMLP, Nem
 
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.kernels import nemotron_ssd as nemotron_ssd_mod
-from halo.kernels.fused_relu2 import fused_relu2, is_relu2_activation
+from halo.kernels.fused_relu2 import (
+    fused_relu2,
+    fused_relu2_op,
+    get_fused_relu2_hits,
+    is_relu2_activation,
+    reset_fused_relu2_hits,
+)
 from halo.kernels.nemotron_router import (
     can_use_nemotron_router,
     get_nemotron_router_hits,
@@ -30,13 +36,21 @@ from halo.kernels.nemotron_router import (
 )
 from halo.kernels.nemotron_ssd import (
     can_use_nemotron_ssd,
+    get_nemotron_kernel_hits,
     nemotron_rms_norm_gated,
+    nemotron_ssd_cast_free_enabled,
     nemotron_ssd_chunk_scan,
     nemotron_ssd_save_states_enabled,
+    reset_nemotron_kernel_hits,
 )
 from halo.models.attention.backend_setup import POSIDS_PACKED_MEMO_ATTR, patch_transformers_flash_posids_memo
 from halo.models.families import nemotron_h
-from halo.models.families.nemotron_h import apply_nemotron_h_patches
+from halo.models.families.nemotron_h import (
+    apply_nemotron_h_patches,
+    get_nemotron_compile_mlp_hits,
+    nemotron_compile_mlp_enabled,
+    reset_nemotron_compile_mlp_hits,
+)
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.models import TINY_NEMOTRON_H_CONFIG
 from tests.common.packed_flash_varlen import AttentionHostReads, install_reference_flash
@@ -53,6 +67,8 @@ def _rel_err(actual: torch.Tensor, ref: torch.Tensor) -> float:
 def test_nemotron_kernel_env_flag_defaults_and_cpu_router_fallback(monkeypatch):
     for var in (
         "HALO_NEMOTRON_SSD_SAVE_STATES",
+        "HALO_NEMOTRON_SSD_CAST_FREE",
+        "HALO_NEMOTRON_COMPILE_MLP",
         "HALO_NEMOTRON_FUSED_ROUTER",
         "HALO_NEMOTRON_ROUTER",
         "HALO_NEMOTRON_KERNELS",
@@ -64,6 +80,24 @@ def test_nemotron_kernel_env_flag_defaults_and_cpu_router_fallback(monkeypatch):
     assert nemotron_ssd_save_states_enabled() is False
     monkeypatch.setenv("HALO_NEMOTRON_SSD_SAVE_STATES", "1")
     assert nemotron_ssd_save_states_enabled() is True
+
+    assert nemotron_ssd_cast_free_enabled() is True
+    monkeypatch.setenv("HALO_NEMOTRON_SSD_CAST_FREE", "0")
+    assert nemotron_ssd_cast_free_enabled() is False
+    monkeypatch.setenv("HALO_NEMOTRON_SSD_CAST_FREE", "1")
+    assert nemotron_ssd_cast_free_enabled() is True
+    monkeypatch.setenv("HALO_NEMOTRON_KERNELS", "0")
+    assert nemotron_ssd_cast_free_enabled() is False
+    monkeypatch.delenv("HALO_NEMOTRON_KERNELS", raising=False)
+
+    assert nemotron_compile_mlp_enabled() is False
+    monkeypatch.setenv("HALO_NEMOTRON_COMPILE_MLP", "1")
+    assert nemotron_compile_mlp_enabled() is True
+    monkeypatch.setenv("HALO_NEMOTRON_KERNELS", "0")
+    assert nemotron_compile_mlp_enabled() is False
+    monkeypatch.delenv("HALO_NEMOTRON_KERNELS", raising=False)
+    monkeypatch.setenv("HALO_NEMOTRON_COMPILE_MLP", "0")
+    assert nemotron_compile_mlp_enabled() is False
 
     assert nemotron_router_enabled() is True
     monkeypatch.setenv("HALO_NEMOTRON_ROUTER", "0")
@@ -123,6 +157,14 @@ def test_relu2_activation_probe_and_cpu_fallback():
     gref = torch.autograd.grad(ref.pow(2).sum(), x_ref)[0]
     torch.testing.assert_close(gx, gref)
     assert torch.all(gx[x <= 0] == 0)
+
+    # Custom op registration supports CPU forward+backward parity and fullgraph tracing.
+    x_op = x.detach().clone().requires_grad_(True)
+    y_op = fused_relu2_op(x_op)
+    torch.testing.assert_close(y_op, ref)
+    gx_op = torch.autograd.grad(y_op.pow(2).sum(), x_op)[0]
+    torch.testing.assert_close(gx_op, gref)
+    assert torch.all(gx_op[x_op <= 0] == 0)
 
 
 def test_flash_posids_memo_eliminates_host_syncs_under_gc(monkeypatch):
@@ -276,7 +318,7 @@ def test_cuda_ssd_chunk_scan_parity(dtype, packed):
 
     dy = torch.randn_like(y)
     grads = torch.autograd.grad(y, (x, dt, A, B, C, D, dt_bias), dy)
-    grads_ref = torch.autograd.grad(y_ref, (xr, dtr, Ar, Br, Cr, Dr, dt_bias_r), dy)
+    grads_ref = torch.autograd.grad(y_ref, (xr, dtr, Ar, Br, Cr, Dr, dt_bias_r), dy.to(y_ref.dtype))
     for name, g, gr in zip(("x", "dt", "A", "B", "C", "D", "dt_bias"), grads, grads_ref, strict=True):
         assert _rel_err(g, gr) <= tol * 2, f"grad mismatch for {name}: {_rel_err(g, gr)}"
 
@@ -429,9 +471,140 @@ def test_cuda_ssd_v2_nemotron_lightning_dims_parity(dtype, seq_len, packed):
 
     dy = torch.randn_like(y)
     grads = torch.autograd.grad(y, (x, dt, A, B, C, D, dt_bias), dy)
-    grads_ref = torch.autograd.grad(y_ref, (xr, dtr, Ar, Br, Cr, Dr, dt_bias_r), dy)
+    grads_ref = torch.autograd.grad(y_ref, (xr, dtr, Ar, Br, Cr, Dr, dt_bias_r), dy.to(y_ref.dtype))
     for name, g, gr in zip(("x", "dt", "A", "B", "C", "D", "dt_bias"), grads, grads_ref, strict=True):
         assert _rel_err(g, gr) <= tol * 2, f"Lightning-dim grad mismatch for {name}: {_rel_err(g, gr)}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel parity tests")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("use_dt_bias", [True, False], ids=["with_dt_bias", "no_dt_bias"])
+def test_cuda_ssd_cast_free_toggle_parity(dtype, use_dt_bias, monkeypatch):
+    """HALO_NEMOTRON_SSD_CAST_FREE=1 keeps native output dtype and fuses param-grad reductions with exact parity."""
+    torch.manual_seed(_SEED)
+    batch, seq_len, heads, head_dim, groups, state_size = 1, 135, 16, 64, 2, 64
+    dim = heads * head_dim
+    group_size = dim // groups
+
+    x_base = torch.randn(batch, seq_len, heads, head_dim, device="cuda", dtype=dtype)
+    dt_base = torch.randn(batch, seq_len, heads, device="cuda", dtype=dtype) - 2.0
+    A_base = -0.1 * torch.arange(1, heads + 1, device="cuda", dtype=torch.float32)
+    B_base = torch.randn(batch, seq_len, groups, state_size, device="cuda", dtype=dtype)
+    C_base = torch.randn(batch, seq_len, groups, state_size, device="cuda", dtype=dtype)
+    D_base = torch.linspace(0.5, 1.5, heads, device="cuda", dtype=dtype)
+    dt_bias_base = torch.linspace(-0.5, 0.5, heads, device="cuda", dtype=dtype) if use_dt_bias else None
+    norm_w_base = torch.randn(dim, device="cuda", dtype=dtype) * 0.1 + 1.0
+    gate_base = torch.randn(batch, seq_len, dim, device="cuda", dtype=dtype)
+    dy = torch.randn(batch, seq_len, dim, device="cuda", dtype=dtype)
+
+    def _run(cast_free_flag: str):
+        monkeypatch.setenv("HALO_NEMOTRON_SSD_CAST_FREE", cast_free_flag)
+        reset_nemotron_kernel_hits()
+        x = x_base.clone().detach().requires_grad_(True)
+        dt = dt_base.clone().detach().requires_grad_(True)
+        A = A_base.clone().detach().requires_grad_(True)
+        B = B_base.clone().detach().requires_grad_(True)
+        C = C_base.clone().detach().requires_grad_(True)
+        D = D_base.clone().detach().requires_grad_(True)
+        dt_bias = dt_bias_base.clone().detach().requires_grad_(True) if dt_bias_base is not None else None
+        norm_w = norm_w_base.clone().detach().requires_grad_(True)
+        gate = gate_base.clone().detach().requires_grad_(True)
+
+        scan_out = nemotron_ssd_chunk_scan(
+            x, dt, A, B, C, D, dt_bias, None, True, (0.0, float("inf")), False, seq_idx=None
+        )
+        norm_out = nemotron_rms_norm_gated(scan_out.reshape(batch, seq_len, dim), norm_w, gate, group_size, 1e-5)
+        inputs = [x, dt, A, B, C, D, norm_w, gate]
+        if dt_bias is not None:
+            inputs.append(dt_bias)
+        grads = torch.autograd.grad(norm_out, tuple(inputs), dy.to(norm_out.dtype))
+        return scan_out, norm_out, grads, get_nemotron_kernel_hits()
+
+    scan_on, norm_on, grads_on, hits_on = _run("1")
+    scan_off, norm_off, grads_off, hits_off = _run("0")
+
+    assert scan_on.dtype == dtype
+    assert norm_on.dtype == dtype
+    assert scan_off.dtype == torch.float32
+    assert hits_on["ssd_cast_free_out"] == 1
+    assert hits_on["ssd_fused_param_reduce"] == 1
+    assert hits_on["gated_norm_fused_dw_reduce"] == 1
+    assert hits_off["ssd_cast_free_out"] == 0
+    assert hits_off["ssd_fused_param_reduce"] == 0
+    assert hits_off["gated_norm_fused_dw_reduce"] == 0
+
+    tol = 1e-5 if dtype == torch.float32 else 5e-3
+    grad_tol = 2e-5 if dtype == torch.float32 else 2e-2
+    assert _rel_err(scan_on, scan_off) <= tol
+    assert _rel_err(norm_on, norm_off) <= tol
+    names = ["x", "dt", "A", "B", "C", "D", "norm_w", "gate"] + (["dt_bias"] if use_dt_bias else [])
+    for name, ga, gb in zip(names, grads_on, grads_off, strict=True):
+        assert _rel_err(ga, gb) <= grad_tol, f"cast_free toggle grad mismatch for {name}: {_rel_err(ga, gb)}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel parity tests")
+def test_cuda_nemotron_compile_mlp_parity_and_zero_recompiles(monkeypatch):
+    """HALO_NEMOTRON_COMPILE_MLP=1 compiles NemotronHMLP with dynamic=False, 0 graph breaks, and 0 recompiles."""
+    apply_nemotron_h_patches()
+    monkeypatch.delenv("HALO_NEMOTRON_KERNELS", raising=False)
+    monkeypatch.delenv("HALO_FUSED_RELU2", raising=False)
+    torch.manual_seed(_SEED)
+
+    cfg = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    mlps_eager = [NemotronHMLP(cfg).cuda().to(torch.bfloat16) for _ in range(3)]
+    mlps_comp = [copy.deepcopy(m).cuda().to(torch.bfloat16) for m in mlps_eager]
+
+    x_base = torch.randn(1, 64, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn_like(x_base)
+
+    # OFF path: hits stay 0.
+    monkeypatch.setenv("HALO_NEMOTRON_COMPILE_MLP", "0")
+    reset_nemotron_compile_mlp_hits()
+    x_e = x_base.clone().detach().requires_grad_(True)
+    y_e = mlps_eager[0](x_e)
+    grads_e = torch.autograd.grad(y_e, (x_e, mlps_eager[0].up_proj.weight, mlps_eager[0].down_proj.weight), dy)
+    assert get_nemotron_compile_mlp_hits() == 0
+
+    # ON path: hits > 0, exact parity, and 0 recompiles across layers and steps of the same shape.
+    monkeypatch.setenv("HALO_NEMOTRON_COMPILE_MLP", "1")
+    nemotron_h._COMPILED_RELU2_MLP = None
+    reset_nemotron_compile_mlp_hits()
+    reset_fused_relu2_hits()
+
+    x_c = x_base.clone().detach().requires_grad_(True)
+    y_c = mlps_comp[0](x_c)
+    grads_c = torch.autograd.grad(y_c, (x_c, mlps_comp[0].up_proj.weight, mlps_comp[0].down_proj.weight), dy)
+    assert get_nemotron_compile_mlp_hits() == 1
+    assert get_fused_relu2_hits() == 1
+    assert _rel_err(y_c, y_e) <= 2e-3
+    for name, ga, gb in zip(("x", "up_w", "down_w"), grads_c, grads_e, strict=True):
+        assert _rel_err(ga, gb) <= 5e-3, f"compile_mlp grad mismatch for {name}: {_rel_err(ga, gb)}"
+
+    frames_after_warmup = torch._dynamo.utils.counters["frames"]["total"]
+    for mlp in mlps_comp[1:]:
+        xi = torch.randn_like(x_base, requires_grad=True)
+        yi = mlp(xi)
+        torch.autograd.grad(yi, (xi, mlp.up_proj.weight, mlp.down_proj.weight), dy)
+    assert torch._dynamo.utils.counters["frames"]["total"] == frames_after_warmup
+    assert get_nemotron_compile_mlp_hits() == 3
+
+    # Verify standalone fused_relu2 compiles with fullgraph=True, dynamic=False (0 graph breaks)
+    # and respects HALO_FUSED_RELU2=1 (hits > 0) vs HALO_FUSED_RELU2=0 (hits == 0).
+    reset_fused_relu2_hits()
+    compiled_act = torch.compile(fused_relu2, fullgraph=True, dynamic=False)
+    xa = torch.randn(2, 32, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    ya = compiled_act(xa)
+    (gxa,) = torch.autograd.grad(ya, (xa,), torch.ones_like(ya))
+    assert ya.dtype == torch.bfloat16 and gxa.dtype == torch.bfloat16
+    assert get_fused_relu2_hits() == 1
+
+    monkeypatch.setenv("HALO_FUSED_RELU2", "0")
+    torch._dynamo.reset()
+    reset_fused_relu2_hits()
+    compiled_act_off = torch.compile(fused_relu2, fullgraph=True, dynamic=False)
+    ya_off = compiled_act_off(xa)
+    assert ya_off.dtype == torch.bfloat16
+    assert get_fused_relu2_hits() == 0
 
 
 def _sort_route(indices: torch.Tensor, weights: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

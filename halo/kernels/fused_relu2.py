@@ -33,6 +33,11 @@ def reset_fused_relu2_hits() -> None:
     _RELU2_HITS = 0
 
 
+@torch._dynamo.assume_constant_result
+def _fused_relu2_enabled_const() -> bool:
+    return fused_relu2_enabled()
+
+
 def is_relu2_activation(act_fn: object) -> bool:
     """Bit-for-bit probe matching ``F.relu(x).square()``, latched at layer construction."""
     return _computes_exactly(act_fn, lambda x: F.relu(x).square(), "relu2")
@@ -84,44 +89,102 @@ def _relu2_bwd_kernel(
         tl.store(dx_ptr + row * stride_dx + cols, dx, mask=mask)
 
 
+def _launch_relu2_fwd(x2d: torch.Tensor) -> torch.Tensor:
+    n_rows, width = x2d.shape
+    out = torch.empty((n_rows, width), device=x2d.device, dtype=x2d.dtype)
+    if n_rows > 0 and width > 0:
+        grid, tile = _glu_launch(n_rows, width)
+        _relu2_fwd_kernel[grid](x2d, out, n_rows, width, x2d.stride(0), **tile)
+    return out
+
+
+def _launch_relu2_bwd(x2d: torch.Tensor, grad_out: torch.Tensor) -> torch.Tensor:
+    n_rows, width = x2d.shape
+    dx = torch.empty((n_rows, width), device=x2d.device, dtype=x2d.dtype)
+    if n_rows > 0 and width > 0:
+        dout2d = _as_rows(grad_out)
+        grid, tile = _glu_launch(n_rows, width)
+        _relu2_bwd_kernel[grid](
+            x2d,
+            dout2d,
+            dx,
+            n_rows,
+            width,
+            x2d.stride(0),
+            dout2d.stride(0),
+            dx.stride(0),
+            **tile,
+        )
+    return dx
+
+
+@torch.library.custom_op("halo::fused_relu2_fwd", mutates_args=())
+def fused_relu2_op(x: torch.Tensor) -> torch.Tensor:
+    """Opaque custom op for ``relu(x).square()`` so ``torch.compile`` traces zero graph breaks."""
+    if not x.is_cuda:
+        return F.relu(x).square().contiguous()
+    global _RELU2_HITS
+    _RELU2_HITS += 1
+    shape = x.shape
+    return _launch_relu2_fwd(_as_rows(x)).view(shape)
+
+
+@fused_relu2_op.register_fake
+def _fused_relu2_fwd_fake(x: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
+
+
+@torch.library.custom_op("halo::fused_relu2_bwd", mutates_args=())
+def _fused_relu2_bwd_op(x: torch.Tensor, grad_out: torch.Tensor) -> torch.Tensor:
+    if not x.is_cuda:
+        x_f = x.float()
+        return torch.where(x_f > 0.0, 2.0 * x_f * grad_out.float(), 0.0).to(x.dtype).contiguous()
+    shape = x.shape
+    return _launch_relu2_bwd(_as_rows(x), grad_out).view(shape)
+
+
+@_fused_relu2_bwd_op.register_fake
+def _fused_relu2_bwd_fake(x: torch.Tensor, grad_out: torch.Tensor) -> torch.Tensor:
+    return torch.empty_like(x, memory_format=torch.contiguous_format)
+
+
+def _fused_relu2_setup_context(ctx, inputs, output) -> None:
+    (x,) = inputs
+    ctx.save_for_backward(x)
+
+
+def _fused_relu2_autograd_bwd(ctx, grad_out: torch.Tensor | None):
+    if grad_out is None:
+        return None
+    (x,) = ctx.saved_tensors
+    return _fused_relu2_bwd_op(x, grad_out)
+
+
+fused_relu2_op.register_autograd(_fused_relu2_autograd_bwd, setup_context=_fused_relu2_setup_context)
+
+
 class _FusedRelu2(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor) -> torch.Tensor:
         shape = x.shape
         x2d = _as_rows(x)
-        n_rows, width = x2d.shape
         ctx.save_for_backward(x2d)
         ctx.shape = shape
-        out = torch.empty((n_rows, width), device=x2d.device, dtype=x2d.dtype)
-        if n_rows > 0 and width > 0:
-            grid, tile = _glu_launch(n_rows, width)
-            _relu2_fwd_kernel[grid](x2d, out, n_rows, width, x2d.stride(0), **tile)
-        return out.view(shape)
+        return _launch_relu2_fwd(x2d).view(shape)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         (x2d,) = ctx.saved_tensors
-        n_rows, width = x2d.shape
-        dx = torch.empty((n_rows, width), device=x2d.device, dtype=x2d.dtype)
-        if n_rows > 0 and width > 0:
-            dout2d = _as_rows(grad_out)
-            grid, tile = _glu_launch(n_rows, width)
-            _relu2_bwd_kernel[grid](
-                x2d,
-                dout2d,
-                dx,
-                n_rows,
-                width,
-                x2d.stride(0),
-                dout2d.stride(0),
-                dx.stride(0),
-                **tile,
-            )
-        return dx.view(ctx.shape)
+        return _launch_relu2_bwd(x2d, grad_out).view(ctx.shape)
 
 
 def fused_relu2(x: torch.Tensor) -> torch.Tensor:
     """Compute ``relu(x).square()`` via fused Triton on CUDA when enabled, else eager with autocast off."""
+    if torch.compiler.is_compiling():
+        if x.is_cuda and _fused_relu2_enabled_const():
+            return fused_relu2_op(x)
+        with torch.amp.autocast(x.device.type, enabled=False) if x.is_cuda else nullcontext():
+            return F.relu(x).square()
     if x.is_cuda and fused_relu2_enabled():
         global _RELU2_HITS
         _RELU2_HITS += 1
