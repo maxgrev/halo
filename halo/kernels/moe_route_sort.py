@@ -9,7 +9,21 @@ import triton
 import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
-from halo.kernels.moe_permute import build_inv_map
+from halo.kernels.moe_permute import build_inv_map, moe_fused_wire_pad_enabled
+
+_UNSORT_WEIGHTS_BWD_HITS = 0
+
+
+def get_unsort_weights_bwd_hits() -> int:
+    """Return the count of single-launch Triton unsort-weights backward launches."""
+    return _UNSORT_WEIGHTS_BWD_HITS
+
+
+def reset_unsort_weights_bwd_hits() -> None:
+    """Reset the single-launch Triton unsort-weights backward hit counter."""
+    global _UNSORT_WEIGHTS_BWD_HITS
+    _UNSORT_WEIGHTS_BWD_HITS = 0
+
 
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
 _BLOCK_SLOTS = 1024
@@ -125,6 +139,23 @@ def _place_kernel(
     tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
 
 
+@triton.jit(do_not_specialize=["n_slots", "n_valid"])
+def _unsort_weights_bwd_kernel(
+    sorted_grad_ptr,
+    dest_ptr,
+    grad_out_ptr,
+    n_slots,
+    n_valid,
+    BLOCK: tl.constexpr,
+):
+    """Gather each routing slot's weight gradient from ``sorted_grad_ptr[dest[idx]]``, zeroing sentinel slots."""
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    in_range = idx < n_slots
+    d = tl.load(dest_ptr + idx, mask=in_range, other=n_valid).to(tl.int64)
+    val = tl.load(sorted_grad_ptr + d, mask=in_range & (d >= 0) & (d < n_valid), other=0.0)
+    tl.store(grad_out_ptr + idx, val, mask=in_range)
+
+
 class _CountingSort(torch.autograd.Function):
     """Only the gate weights carry a gradient, each slot's read back at its sorted position."""
 
@@ -183,6 +214,23 @@ class _CountingSort(torch.autograd.Function):
         if sorted_weights_grad is None:
             return None, None, None, None
         (dest,) = ctx.saved_tensors
+        if sorted_weights_grad.is_cuda and moe_fused_wire_pad_enabled():
+            n_slots = dest.numel()
+            grad_out = torch.empty(n_slots, dtype=sorted_weights_grad.dtype, device=sorted_weights_grad.device)
+            if n_slots > 0:
+                sorted_grad = sorted_weights_grad.contiguous()
+                n_valid = sorted_grad.shape[0]
+                _unsort_weights_bwd_kernel[(triton.cdiv(n_slots, _BLOCK_SLOTS),)](
+                    sorted_grad,
+                    dest.contiguous(),
+                    grad_out,
+                    n_slots,
+                    n_valid,
+                    BLOCK=_BLOCK_SLOTS,
+                )
+                global _UNSORT_WEIGHTS_BWD_HITS
+                _UNSORT_WEIGHTS_BWD_HITS += 1
+            return grad_out.view(ctx.weights_shape), None, None, None
         # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
         # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
         grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)

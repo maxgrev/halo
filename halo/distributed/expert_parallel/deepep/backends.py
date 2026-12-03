@@ -57,6 +57,19 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
+_DEEPEP_PAD_BYPASS_HITS = 0
+
+
+def get_deepep_pad_bypass_hits() -> int:
+    """Return the count of zero-copy DeepEP ``_pad`` bypass hits."""
+    return _DEEPEP_PAD_BYPASS_HITS
+
+
+def reset_deepep_pad_bypass_hits() -> None:
+    """Reset the zero-copy DeepEP ``_pad`` bypass hit counter."""
+    global _DEEPEP_PAD_BYPASS_HITS
+    _DEEPEP_PAD_BYPASS_HITS = 0
+
 
 if _HAS_TRITON:
 
@@ -443,6 +456,22 @@ class _ElasticBackend(DeepEPBackend):
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
         if not self._needs_pad:
             return t
+        if (
+            getattr(t, "_halo_wire_padded_cols", 0) == self._padded_hidden
+            and t.ndim == 2
+            and t.shape[1] == self._d.hidden_dim
+            and t.stride(0) == self._padded_hidden
+            and t.stride(1) == 1
+            and t.shape[0] > 0
+            and (t.storage_offset() + t.shape[0] * self._padded_hidden) * t.element_size()
+            <= t.untyped_storage().nbytes()
+            and env_flag("HALO_MOE_FUSED_WIRE_PAD", True)
+        ):
+            global _DEEPEP_PAD_BYPASS_HITS
+            _DEEPEP_PAD_BYPASS_HITS += 1
+            return t.as_strided((t.shape[0], self._padded_hidden), (self._padded_hidden, 1))
+        if t.ndim == 2 and t.shape[0] == 0:
+            return t.new_empty((0, self._padded_hidden))
         hidden = self._d.hidden_dim
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
         if (

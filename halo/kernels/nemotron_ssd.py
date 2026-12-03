@@ -24,15 +24,21 @@ _KERNEL_HITS = {
     "ssd_cast_free_out": 0,
     "ssd_fused_param_reduce": 0,
     "gated_norm_fused_dw_reduce": 0,
+    "mamba_zero_cat_ssd": 0,
+    "mamba_zero_cat_split3": 0,
 }
 
 
+def nemotron_kernels_enabled() -> bool:
+    return env_flag("HALO_NEMOTRON_KERNELS", True)
+
+
 def nemotron_ssd_enabled() -> bool:
-    return env_flag("HALO_NEMOTRON_SSD", True) and env_flag("HALO_NEMOTRON_KERNELS", True)
+    return env_flag("HALO_NEMOTRON_SSD", True) and nemotron_kernels_enabled()
 
 
 def nemotron_gated_norm_enabled() -> bool:
-    return env_flag("HALO_NEMOTRON_GATED_NORM", True) and env_flag("HALO_NEMOTRON_KERNELS", True)
+    return env_flag("HALO_NEMOTRON_GATED_NORM", True) and nemotron_kernels_enabled()
 
 
 def nemotron_ssd_bf16_dot_enabled() -> bool:
@@ -44,7 +50,11 @@ def nemotron_ssd_save_states_enabled() -> bool:
 
 
 def nemotron_ssd_cast_free_enabled() -> bool:
-    return env_flag("HALO_NEMOTRON_SSD_CAST_FREE", True) and env_flag("HALO_NEMOTRON_KERNELS", True)
+    return env_flag("HALO_NEMOTRON_SSD_CAST_FREE", True) and nemotron_kernels_enabled()
+
+
+def nemotron_mamba_zero_cat_enabled() -> bool:
+    return env_flag("HALO_NEMOTRON_MAMBA_ZERO_CAT", True) and nemotron_kernels_enabled()
 
 
 def _get_sm_count(device: torch.device) -> int:
@@ -886,6 +896,8 @@ def _ssd_dx_dg_bwd_kernel(
     stride_dout_b,
     stride_dout_t,
     stride_dout_h,
+    stride_dx_b,
+    stride_dx_t,
     T,
     NT,
     H: tl.constexpr,
@@ -1015,7 +1027,7 @@ def _ssd_dx_dg_bwd_kernel(
         dx_scaled = dx_diag + b_Bdh * decay_end[:, None]
         d_x_tile = dx_scaled * dt_c[:, None] + d_h * dout_tile
         tl.store(
-            dx_ptr + ((i_b * T + t[:, None]) * H + i_h) * P + offs_p[None, :],
+            dx_ptr + i_b * stride_dx_b + t[:, None] * stride_dx_t + i_h * P + offs_p[None, :],
             d_x_tile,
             mask=valid[:, None] & mask_p[None, :],
         )
@@ -1085,6 +1097,10 @@ def _ssd_dBC_bwd_kernel(
     stride_dout_b,
     stride_dout_t,
     stride_dout_h,
+    stride_dB_b,
+    stride_dB_t,
+    stride_dC_b,
+    stride_dC_t,
     T,
     NT,
     H: tl.constexpr,
@@ -1200,12 +1216,12 @@ def _ssd_dBC_bwd_kernel(
             dB_acc += tl.dot(tl.trans(dM_masked), c_tile, input_precision="ieee")
 
     tl.store(
-        dB_ptr + ((i_b * T + t[:, None]) * G + i_g) * N + offs_k[None, :],
+        dB_ptr + i_b * stride_dB_b + t[:, None] * stride_dB_t + i_g * N + offs_k[None, :],
         dB_acc,
         mask=valid[:, None] & mask_k[None, :],
     )
     tl.store(
-        dC_ptr + ((i_b * T + t[:, None]) * G + i_g) * N + offs_k[None, :],
+        dC_ptr + i_b * stride_dC_b + t[:, None] * stride_dC_t + i_g * N + offs_k[None, :],
         dC_acc,
         mask=valid[:, None] & mask_k[None, :],
     )
@@ -1384,6 +1400,331 @@ def _run_ssd_cb(
     return cb
 
 
+def _ssd_forward_core(
+    hidden_states: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor,
+    dt_bias_c: torch.Tensor | None,
+    init_c: torch.Tensor | None,
+    seq_c: torch.Tensor | None,
+    dt_softplus: bool,
+    dt_limit: tuple[float, float],
+    return_final_states: bool,
+    cast_free: bool,
+    use_bf16_dot: bool,
+):
+    batch, seq_len, heads, head_dim = hidden_states.shape
+    groups, state_size = B.shape[2], B.shape[3]
+    nt = triton.cdiv(seq_len, _BT)
+
+    dt_out, g_cs, h_starts, final_state = _run_ssd_prep_and_states(
+        hidden_states,
+        dt,
+        A,
+        B,
+        dt_bias_c,
+        init_c,
+        seq_c,
+        dt_softplus,
+        dt_limit,
+        return_final_states,
+        use_bf16_dot,
+    )
+
+    out_dtype = hidden_states.dtype if cast_free else torch.float32
+    if cast_free:
+        _KERNEL_HITS["ssd_cast_free_out"] += 1
+    out = torch.empty((batch, seq_len, heads, head_dim), device=hidden_states.device, dtype=out_dtype)
+    bp = min(64, max(16, triton.next_power_of_2(head_dim)))
+    bk = min(64, max(16, triton.next_power_of_2(state_size)))
+    num_warps = 8 if (_BT >= 64 and bp >= 64) else 4
+    cb = _run_ssd_cb(B, C, seq_len, nt, use_bf16_dot, bp)
+    _ssd_out_fwd_kernel[(nt, batch * heads)](
+        hidden_states,
+        dt_out,
+        C,
+        D,
+        g_cs,
+        seq_c if seq_c is not None else dt,
+        h_starts,
+        cb,
+        out,
+        hidden_states.stride(0),
+        hidden_states.stride(1),
+        hidden_states.stride(2),
+        C.stride(0),
+        C.stride(1),
+        C.stride(2),
+        seq_c.stride(0) if seq_c is not None else 0,
+        seq_c.stride(1) if seq_c is not None else 0,
+        seq_len,
+        nt,
+        H=heads,
+        G=groups,
+        P=head_dim,
+        N=state_size,
+        BT=_BT,
+        BP=bp,
+        BK=bk,
+        Q=heads // groups,
+        HAS_SEQ_IDX=seq_c is not None,
+        USE_BF16_DOT=use_bf16_dot,
+        num_warps=num_warps,
+    )
+    return out, final_state, dt_out, g_cs, h_starts, cb
+
+
+def _ssd_backward_core(
+    hidden_states: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor,
+    dt_bias_c: torch.Tensor | None,
+    init_c: torch.Tensor | None,
+    seq_c: torch.Tensor | None,
+    dout: torch.Tensor,
+    d_final_state: torch.Tensor | None,
+    dx: torch.Tensor,
+    dB: torch.Tensor,
+    dC: torch.Tensor,
+    *,
+    dt_out: torch.Tensor | None,
+    g_cs: torch.Tensor | None,
+    h_starts: torch.Tensor | None,
+    cb: torch.Tensor | None,
+    has_saved_states: bool,
+    dt_softplus: bool,
+    dt_limit: tuple[float, float],
+    use_bf16_dot: bool,
+    cast_free: bool,
+):
+    batch, seq_len, heads, head_dim = hidden_states.shape
+    groups, state_size = B.shape[2], B.shape[3]
+    q_per_group = heads // groups
+    nt = triton.cdiv(seq_len, _BT)
+    bp = min(64, max(16, triton.next_power_of_2(head_dim)))
+    bn = min(64, max(16, triton.next_power_of_2(state_size)))
+    bk = min(64, max(16, triton.next_power_of_2(state_size)))
+    num_warps_block = 8 if (_BT >= 64 and bp >= 64) else 4
+
+    if not has_saved_states:
+        dt_out, g_cs, h_starts, _ = _run_ssd_prep_and_states(
+            hidden_states,
+            dt,
+            A,
+            B,
+            dt_bias_c,
+            init_c,
+            seq_c,
+            dt_softplus,
+            dt_limit,
+            False,
+            use_bf16_dot,
+        )
+        cb = _run_ssd_cb(B, C, seq_len, nt, use_bf16_dot, bp)
+
+    dh_ends = torch.empty((batch, nt, heads, head_dim, state_size), device=hidden_states.device, dtype=torch.float32)
+    d_init = (
+        torch.empty((batch, heads, head_dim, state_size), device=hidden_states.device, dtype=init_c.dtype)
+        if init_c is not None
+        else None
+    )
+
+    np_tiles = triton.cdiv(head_dim, bp)
+    nn_tiles = triton.cdiv(state_size, bn)
+    _ssd_state_bwd_kernel[(batch * heads, np_tiles * nn_tiles)](
+        dout,
+        C,
+        g_cs,
+        seq_c if seq_c is not None else dt,
+        d_final_state if d_final_state is not None else hidden_states,
+        dh_ends,
+        d_init if d_init is not None else hidden_states,
+        dout.stride(0),
+        dout.stride(1),
+        dout.stride(2),
+        C.stride(0),
+        C.stride(1),
+        C.stride(2),
+        seq_c.stride(0) if seq_c is not None else 0,
+        seq_c.stride(1) if seq_c is not None else 0,
+        seq_len,
+        nt,
+        H=heads,
+        P=head_dim,
+        N=state_size,
+        BT=_BT,
+        BP=bp,
+        BN=bn,
+        NN=nn_tiles,
+        Q=q_per_group,
+        HAS_INIT_STATE=init_c is not None,
+        HAS_D_FINAL_STATE=d_final_state is not None,
+        HAS_SEQ_IDX=seq_c is not None,
+        USE_BF16_DOT=use_bf16_dot,
+        num_warps=4,
+    )
+
+    d_dt = torch.empty((batch, seq_len, heads), device=hidden_states.device, dtype=dt.dtype)
+    n_part = batch * nt
+    if cast_free:
+        n_kinds = 3 if dt_bias_c is not None else 2
+        param_parts = torch.empty((n_kinds, n_part, heads), device=hidden_states.device, dtype=torch.float32)
+        dA_part = param_parts[0]
+        dD_part = param_parts[1]
+        d_dt_bias_part = param_parts[2] if dt_bias_c is not None else dA_part
+    else:
+        dA_part = torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32)
+        dD_part = torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32)
+        d_dt_bias_part = (
+            torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32)
+            if dt_bias_c is not None
+            else dA_part
+        )
+
+    has_dt_max = math.isfinite(float(dt_limit[1]))
+    dt_max = float(dt_limit[1]) if has_dt_max else 0.0
+    _ssd_dx_dg_bwd_kernel[(nt, batch * heads)](
+        hidden_states,
+        dt,
+        dt_out,
+        A,
+        B,
+        C,
+        D,
+        dt_bias_c if dt_bias_c is not None else A,
+        g_cs,
+        seq_c if seq_c is not None else dt,
+        h_starts,
+        dh_ends,
+        cb,
+        dout,
+        dx,
+        d_dt,
+        dA_part,
+        dD_part,
+        d_dt_bias_part,
+        hidden_states.stride(0),
+        hidden_states.stride(1),
+        hidden_states.stride(2),
+        dt.stride(0),
+        dt.stride(1),
+        B.stride(0),
+        B.stride(1),
+        B.stride(2),
+        C.stride(0),
+        C.stride(1),
+        C.stride(2),
+        seq_c.stride(0) if seq_c is not None else 0,
+        seq_c.stride(1) if seq_c is not None else 0,
+        dout.stride(0),
+        dout.stride(1),
+        dout.stride(2),
+        dx.stride(0),
+        dx.stride(1),
+        seq_len,
+        nt,
+        H=heads,
+        G=groups,
+        P=head_dim,
+        N=state_size,
+        BT=_BT,
+        BP=bp,
+        BK=bk,
+        Q=q_per_group,
+        dt_min=float(dt_limit[0]),
+        dt_max=dt_max,
+        DT_SOFTPLUS=dt_softplus,
+        HAS_DT_BIAS=dt_bias_c is not None,
+        HAS_DT_MAX=has_dt_max,
+        HAS_SEQ_IDX=seq_c is not None,
+        USE_BF16_DOT=use_bf16_dot,
+        num_warps=num_warps_block,
+    )
+
+    nk = triton.cdiv(state_size, bk)
+    _ssd_dBC_bwd_kernel[(nt, batch * groups * nk)](
+        hidden_states,
+        dt_out,
+        B,
+        C,
+        g_cs,
+        seq_c if seq_c is not None else dt,
+        h_starts,
+        dh_ends,
+        dout,
+        dB,
+        dC,
+        hidden_states.stride(0),
+        hidden_states.stride(1),
+        hidden_states.stride(2),
+        B.stride(0),
+        B.stride(1),
+        B.stride(2),
+        C.stride(0),
+        C.stride(1),
+        C.stride(2),
+        seq_c.stride(0) if seq_c is not None else 0,
+        seq_c.stride(1) if seq_c is not None else 0,
+        dout.stride(0),
+        dout.stride(1),
+        dout.stride(2),
+        dB.stride(0),
+        dB.stride(1),
+        dC.stride(0),
+        dC.stride(1),
+        seq_len,
+        nt,
+        H=heads,
+        G=groups,
+        P=head_dim,
+        N=state_size,
+        BT=_BT,
+        BP=bp,
+        BK=bk,
+        NK=nk,
+        Q=q_per_group,
+        HAS_SEQ_IDX=seq_c is not None,
+        USE_BF16_DOT=use_bf16_dot,
+        num_warps=num_warps_block,
+    )
+
+    if cast_free:
+        _KERNEL_HITS["ssd_fused_param_reduce"] += 1
+        dA = torch.empty((heads,), device=hidden_states.device, dtype=A.dtype)
+        dD = torch.empty((heads,), device=hidden_states.device, dtype=D.dtype)
+        d_dt_bias = (
+            torch.empty((heads,), device=hidden_states.device, dtype=dt_bias_c.dtype)
+            if dt_bias_c is not None
+            else None
+        )
+        bh = min(128, max(16, triton.next_power_of_2(heads)))
+        _ssd_reduce_param_grads_kernel[(triton.cdiv(heads, bh),)](
+            dA_part,
+            dD_part,
+            d_dt_bias_part,
+            dA,
+            dD,
+            d_dt_bias if d_dt_bias is not None else dA,
+            n_part,
+            H=heads,
+            BH=bh,
+            BR=32,
+            HAS_DT_BIAS=dt_bias_c is not None,
+            num_warps=4,
+        )
+    else:
+        dA = dA_part.sum(dim=0).to(A.dtype)
+        dD = dD_part.sum(dim=0).to(D.dtype)
+        d_dt_bias = d_dt_bias_part.sum(dim=0).to(dt_bias_c.dtype) if dt_bias_c is not None else None
+    return d_dt, dA, dD, d_dt_bias, d_init
+
+
 class _NemotronSSDChunkScan(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -1414,63 +1755,24 @@ class _NemotronSSDChunkScan(torch.autograd.Function):
 
         cast_free = nemotron_ssd_cast_free_enabled()
         use_bf16_dot = hidden_states.dtype == torch.bfloat16 and nemotron_ssd_bf16_dot_enabled()
-        batch, seq_len, heads, head_dim = hidden_states.shape
-        groups, state_size = B.shape[2], B.shape[3]
+        batch, seq_len = hidden_states.shape[0], hidden_states.shape[1]
         nt = triton.cdiv(seq_len, _BT)
 
-        dt_out, g_cs, h_starts, final_state = _run_ssd_prep_and_states(
+        out, final_state, dt_out, g_cs, h_starts, cb = _ssd_forward_core(
             hidden_states,
             dt,
             A,
             B,
+            C,
+            D,
             dt_bias_c,
             init_c,
             seq_c,
             dt_softplus,
             dt_limit,
             return_final_states,
+            cast_free,
             use_bf16_dot,
-        )
-
-        out_dtype = hidden_states.dtype if cast_free else torch.float32
-        if cast_free:
-            _KERNEL_HITS["ssd_cast_free_out"] += 1
-        out = torch.empty((batch, seq_len, heads, head_dim), device=hidden_states.device, dtype=out_dtype)
-        bp = min(64, max(16, triton.next_power_of_2(head_dim)))
-        bk = min(64, max(16, triton.next_power_of_2(state_size)))
-        num_warps = 8 if (_BT >= 64 and bp >= 64) else 4
-        cb = _run_ssd_cb(B, C, seq_len, nt, use_bf16_dot, bp)
-        _ssd_out_fwd_kernel[(nt, batch * heads)](
-            hidden_states,
-            dt_out,
-            C,
-            D,
-            g_cs,
-            seq_c if seq_c is not None else dt,
-            h_starts,
-            cb,
-            out,
-            hidden_states.stride(0),
-            hidden_states.stride(1),
-            hidden_states.stride(2),
-            C.stride(0),
-            C.stride(1),
-            C.stride(2),
-            seq_c.stride(0) if seq_c is not None else 0,
-            seq_c.stride(1) if seq_c is not None else 0,
-            seq_len,
-            nt,
-            H=heads,
-            G=groups,
-            P=head_dim,
-            N=state_size,
-            BT=_BT,
-            BP=bp,
-            BK=bk,
-            Q=heads // groups,
-            HAS_SEQ_IDX=seq_c is not None,
-            USE_BF16_DOT=use_bf16_dot,
-            num_warps=num_warps,
         )
 
         # Save dt_out/g_cs/h_starts/cb when grad is enabled so backward skips recomputing them.
@@ -1529,226 +1831,38 @@ class _NemotronSSDChunkScan(torch.autograd.Function):
             ) = ctx.saved_tensors
         else:
             hidden_states, dt, A, B, C, D, dt_bias_c, init_c, seq_c = ctx.saved_tensors
+            dt_out = g_cs = h_starts = cb = None
 
         batch, seq_len, heads, head_dim = hidden_states.shape
         groups, state_size = B.shape[2], B.shape[3]
-        q_per_group = heads // groups
-        nt = triton.cdiv(seq_len, _BT)
-        use_bf16_dot = ctx.use_bf16_dot
-        bp = min(64, max(16, triton.next_power_of_2(head_dim)))
-        bn = min(64, max(16, triton.next_power_of_2(state_size)))
-        bk = min(64, max(16, triton.next_power_of_2(state_size)))
-        num_warps_block = 8 if (_BT >= 64 and bp >= 64) else 4
-
-        if not ctx.has_saved_states:
-            dt_out, g_cs, h_starts, _ = _run_ssd_prep_and_states(
-                hidden_states,
-                dt,
-                A,
-                B,
-                dt_bias_c,
-                init_c,
-                seq_c,
-                ctx.dt_softplus,
-                ctx.dt_limit,
-                False,
-                use_bf16_dot,
-            )
-            cb = _run_ssd_cb(B, C, seq_len, nt, use_bf16_dot, bp)
-
-        dh_ends = torch.empty(
-            (batch, nt, heads, head_dim, state_size), device=hidden_states.device, dtype=torch.float32
-        )
-        d_init = (
-            torch.empty((batch, heads, head_dim, state_size), device=hidden_states.device, dtype=init_c.dtype)
-            if init_c is not None
-            else None
-        )
-
-        np_tiles = triton.cdiv(head_dim, bp)
-        nn_tiles = triton.cdiv(state_size, bn)
-        _ssd_state_bwd_kernel[(batch * heads, np_tiles * nn_tiles)](
-            dout,
-            C,
-            g_cs,
-            seq_c if seq_c is not None else dt,
-            d_final_state if d_final_state is not None else hidden_states,
-            dh_ends,
-            d_init if d_init is not None else hidden_states,
-            dout.stride(0),
-            dout.stride(1),
-            dout.stride(2),
-            C.stride(0),
-            C.stride(1),
-            C.stride(2),
-            seq_c.stride(0) if seq_c is not None else 0,
-            seq_c.stride(1) if seq_c is not None else 0,
-            seq_len,
-            nt,
-            H=heads,
-            P=head_dim,
-            N=state_size,
-            BT=_BT,
-            BP=bp,
-            BN=bn,
-            NN=nn_tiles,
-            Q=q_per_group,
-            HAS_INIT_STATE=init_c is not None,
-            HAS_D_FINAL_STATE=d_final_state is not None,
-            HAS_SEQ_IDX=seq_c is not None,
-            USE_BF16_DOT=use_bf16_dot,
-            num_warps=4,
-        )
-
         dx = torch.empty((batch, seq_len, heads, head_dim), device=hidden_states.device, dtype=hidden_states.dtype)
-        d_dt = torch.empty((batch, seq_len, heads), device=hidden_states.device, dtype=dt.dtype)
-        n_part = batch * nt
-        if ctx.cast_free:
-            n_kinds = 3 if dt_bias_c is not None else 2
-            param_parts = torch.empty((n_kinds, n_part, heads), device=hidden_states.device, dtype=torch.float32)
-            dA_part = param_parts[0]
-            dD_part = param_parts[1]
-            d_dt_bias_part = param_parts[2] if dt_bias_c is not None else dA_part
-        else:
-            dA_part = torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32)
-            dD_part = torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32)
-            d_dt_bias_part = (
-                torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32)
-                if dt_bias_c is not None
-                else dA_part
-            )
-
-        has_dt_max = math.isfinite(float(ctx.dt_limit[1]))
-        dt_max = float(ctx.dt_limit[1]) if has_dt_max else 0.0
-        _ssd_dx_dg_bwd_kernel[(nt, batch * heads)](
+        dB = torch.empty((batch, seq_len, groups, state_size), device=hidden_states.device, dtype=B.dtype)
+        dC = torch.empty((batch, seq_len, groups, state_size), device=hidden_states.device, dtype=C.dtype)
+        d_dt, dA, dD, d_dt_bias, d_init = _ssd_backward_core(
             hidden_states,
             dt,
-            dt_out,
             A,
             B,
             C,
             D,
-            dt_bias_c if dt_bias_c is not None else A,
-            g_cs,
-            seq_c if seq_c is not None else dt,
-            h_starts,
-            dh_ends,
-            cb,
+            dt_bias_c,
+            init_c,
+            seq_c,
             dout,
+            d_final_state,
             dx,
-            d_dt,
-            dA_part,
-            dD_part,
-            d_dt_bias_part,
-            hidden_states.stride(0),
-            hidden_states.stride(1),
-            hidden_states.stride(2),
-            dt.stride(0),
-            dt.stride(1),
-            B.stride(0),
-            B.stride(1),
-            B.stride(2),
-            C.stride(0),
-            C.stride(1),
-            C.stride(2),
-            seq_c.stride(0) if seq_c is not None else 0,
-            seq_c.stride(1) if seq_c is not None else 0,
-            dout.stride(0),
-            dout.stride(1),
-            dout.stride(2),
-            seq_len,
-            nt,
-            H=heads,
-            G=groups,
-            P=head_dim,
-            N=state_size,
-            BT=_BT,
-            BP=bp,
-            BK=bk,
-            Q=q_per_group,
-            dt_min=float(ctx.dt_limit[0]),
-            dt_max=dt_max,
-            DT_SOFTPLUS=ctx.dt_softplus,
-            HAS_DT_BIAS=dt_bias_c is not None,
-            HAS_DT_MAX=has_dt_max,
-            HAS_SEQ_IDX=seq_c is not None,
-            USE_BF16_DOT=use_bf16_dot,
-            num_warps=num_warps_block,
-        )
-
-        dB = torch.empty((batch, seq_len, groups, state_size), device=hidden_states.device, dtype=B.dtype)
-        dC = torch.empty((batch, seq_len, groups, state_size), device=hidden_states.device, dtype=C.dtype)
-        nk = triton.cdiv(state_size, bk)
-        _ssd_dBC_bwd_kernel[(nt, batch * groups * nk)](
-            hidden_states,
-            dt_out,
-            B,
-            C,
-            g_cs,
-            seq_c if seq_c is not None else dt,
-            h_starts,
-            dh_ends,
-            dout,
             dB,
             dC,
-            hidden_states.stride(0),
-            hidden_states.stride(1),
-            hidden_states.stride(2),
-            B.stride(0),
-            B.stride(1),
-            B.stride(2),
-            C.stride(0),
-            C.stride(1),
-            C.stride(2),
-            seq_c.stride(0) if seq_c is not None else 0,
-            seq_c.stride(1) if seq_c is not None else 0,
-            dout.stride(0),
-            dout.stride(1),
-            dout.stride(2),
-            seq_len,
-            nt,
-            H=heads,
-            G=groups,
-            P=head_dim,
-            N=state_size,
-            BT=_BT,
-            BP=bp,
-            BK=bk,
-            NK=nk,
-            Q=q_per_group,
-            HAS_SEQ_IDX=seq_c is not None,
-            USE_BF16_DOT=use_bf16_dot,
-            num_warps=num_warps_block,
+            dt_out=dt_out,
+            g_cs=g_cs,
+            h_starts=h_starts,
+            cb=cb,
+            has_saved_states=ctx.has_saved_states,
+            dt_softplus=ctx.dt_softplus,
+            dt_limit=ctx.dt_limit,
+            use_bf16_dot=ctx.use_bf16_dot,
+            cast_free=ctx.cast_free,
         )
-
-        if ctx.cast_free:
-            _KERNEL_HITS["ssd_fused_param_reduce"] += 1
-            dA = torch.empty((heads,), device=hidden_states.device, dtype=A.dtype)
-            dD = torch.empty((heads,), device=hidden_states.device, dtype=D.dtype)
-            d_dt_bias = (
-                torch.empty((heads,), device=hidden_states.device, dtype=dt_bias_c.dtype)
-                if dt_bias_c is not None
-                else None
-            )
-            bh = min(128, max(16, triton.next_power_of_2(heads)))
-            _ssd_reduce_param_grads_kernel[(triton.cdiv(heads, bh),)](
-                dA_part,
-                dD_part,
-                d_dt_bias_part,
-                dA,
-                dD,
-                d_dt_bias if d_dt_bias is not None else dA,
-                n_part,
-                H=heads,
-                BH=bh,
-                BR=32,
-                HAS_DT_BIAS=dt_bias_c is not None,
-                num_warps=4,
-            )
-        else:
-            dA = dA_part.sum(dim=0).to(A.dtype)
-            dD = dD_part.sum(dim=0).to(D.dtype)
-            d_dt_bias = d_dt_bias_part.sum(dim=0).to(dt_bias_c.dtype) if dt_bias_c is not None else None
         return dx, d_dt, dA, dB, dC, dD, d_dt_bias, d_init, None, None, None, None, None
 
 
@@ -1785,3 +1899,331 @@ def nemotron_ssd_chunk_scan(
         return_final_states,
         grad_enabled,
     )
+
+
+class _NemotronSSDSplitAndScan(torch.autograd.Function):
+    """Zero-``chunk_cat`` SSD scan operating directly on packed ``xBC = [x | B | C]`` views in forward and writing
+    ``dx``, ``dB``, ``dC`` strided directly into a single contiguous ``d_xBC`` buffer in backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        xBC: torch.Tensor,
+        dt: torch.Tensor,
+        A: torch.Tensor,
+        D: torch.Tensor,
+        dt_bias: torch.Tensor | None,
+        initial_states: torch.Tensor | None,
+        seq_idx: torch.Tensor | None,
+        heads: int,
+        head_dim: int,
+        groups: int,
+        state_size: int,
+        dt_softplus: bool,
+        dt_limit: tuple[float, float],
+        return_final_states: bool,
+        grad_enabled: bool = False,
+    ):
+        xBC = _ensure_last_dim_contiguous(xBC)
+        dt = _ensure_last_dim_contiguous(dt)
+        A = A if A.is_contiguous() else A.contiguous()
+        D = D if D.is_contiguous() else D.contiguous()
+        dt_bias_c = (dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()) if dt_bias is not None else None
+        init_c = _ensure_last_dim_contiguous(initial_states) if initial_states is not None else None
+        seq_c = (seq_idx if seq_idx.is_contiguous() else seq_idx.contiguous()) if seq_idx is not None else None
+
+        batch, seq_len, total_dim = xBC.shape
+        d_inner = heads * head_dim
+        gn = groups * state_size
+        if total_dim != d_inner + 2 * gn:
+            raise ValueError(f"xBC last dim {total_dim} != heads*head_dim + 2*groups*state_size ({d_inner + 2 * gn})")
+        hidden_states = xBC[..., :d_inner].view(batch, seq_len, heads, head_dim)
+        B = xBC[..., d_inner : d_inner + gn].view(batch, seq_len, groups, state_size)
+        C = xBC[..., d_inner + gn :].view(batch, seq_len, groups, state_size)
+
+        cast_free = nemotron_ssd_cast_free_enabled()
+        use_bf16_dot = xBC.dtype == torch.bfloat16 and nemotron_ssd_bf16_dot_enabled()
+        nt = triton.cdiv(seq_len, _BT)
+
+        out, final_state, dt_out, g_cs, h_starts, cb = _ssd_forward_core(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            dt_bias_c,
+            init_c,
+            seq_c,
+            dt_softplus,
+            dt_limit,
+            return_final_states,
+            cast_free,
+            use_bf16_dot,
+        )
+
+        save_states = grad_enabled and nemotron_ssd_save_states_enabled() and (batch * nt <= 512)
+        ctx.has_saved_states = save_states
+        if save_states:
+            ctx.save_for_backward(xBC, dt, A, D, dt_bias_c, init_c, seq_c, dt_out, g_cs, h_starts, cb)
+        else:
+            ctx.save_for_backward(xBC, dt, A, D, dt_bias_c, init_c, seq_c)
+        ctx.heads = heads
+        ctx.head_dim = head_dim
+        ctx.groups = groups
+        ctx.state_size = state_size
+        ctx.dt_softplus = dt_softplus
+        ctx.dt_limit = dt_limit
+        ctx.use_bf16_dot = use_bf16_dot
+        ctx.return_final_states = return_final_states
+        ctx.cast_free = cast_free
+        return (out, final_state) if return_final_states else out
+
+    @staticmethod
+    def backward(ctx, *grad_outputs):
+        dout = _ensure_last_dim_contiguous(grad_outputs[0])
+        d_final_state = (
+            _ensure_last_dim_contiguous(grad_outputs[1])
+            if ctx.return_final_states and grad_outputs[1] is not None
+            else None
+        )
+        if ctx.has_saved_states:
+            xBC, dt, A, D, dt_bias_c, init_c, seq_c, dt_out, g_cs, h_starts, cb = ctx.saved_tensors
+        else:
+            xBC, dt, A, D, dt_bias_c, init_c, seq_c = ctx.saved_tensors
+            dt_out = g_cs = h_starts = cb = None
+
+        batch, seq_len, total_dim = xBC.shape
+        heads, head_dim, groups, state_size = ctx.heads, ctx.head_dim, ctx.groups, ctx.state_size
+        d_inner = heads * head_dim
+        gn = groups * state_size
+        hidden_states = xBC[..., :d_inner].view(batch, seq_len, heads, head_dim)
+        B = xBC[..., d_inner : d_inner + gn].view(batch, seq_len, groups, state_size)
+        C = xBC[..., d_inner + gn :].view(batch, seq_len, groups, state_size)
+
+        d_xBC = torch.empty((batch, seq_len, total_dim), device=xBC.device, dtype=xBC.dtype)
+        dx = d_xBC[..., :d_inner].view(batch, seq_len, heads, head_dim)
+        dB = d_xBC[..., d_inner : d_inner + gn].view(batch, seq_len, groups, state_size)
+        dC = d_xBC[..., d_inner + gn :].view(batch, seq_len, groups, state_size)
+
+        d_dt, dA, dD, d_dt_bias, d_init = _ssd_backward_core(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            dt_bias_c,
+            init_c,
+            seq_c,
+            dout,
+            d_final_state,
+            dx,
+            dB,
+            dC,
+            dt_out=dt_out,
+            g_cs=g_cs,
+            h_starts=h_starts,
+            cb=cb,
+            has_saved_states=ctx.has_saved_states,
+            dt_softplus=ctx.dt_softplus,
+            dt_limit=ctx.dt_limit,
+            use_bf16_dot=ctx.use_bf16_dot,
+            cast_free=ctx.cast_free,
+        )
+        return (
+            d_xBC,
+            d_dt,
+            dA,
+            dD,
+            d_dt_bias,
+            d_init,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def nemotron_ssd_split_and_scan(
+    xBC: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    D: torch.Tensor,
+    dt_bias: torch.Tensor | None,
+    heads: int,
+    head_dim: int,
+    groups: int,
+    state_size: int,
+    initial_states: torch.Tensor | None = None,
+    dt_softplus: bool = True,
+    dt_limit: tuple[float, float] = (0.0, float("inf")),
+    return_final_states: bool = False,
+    seq_idx: torch.Tensor | None = None,
+):
+    """Fused zero-``chunk_cat`` Triton SSD scan directly over packed ``xBC = [x | B | C]``."""
+    _KERNEL_HITS["ssd"] += 1
+    _KERNEL_HITS["mamba_zero_cat_ssd"] += 1
+    grad_enabled = torch.is_grad_enabled()
+    return _NemotronSSDSplitAndScan.apply(
+        xBC,
+        dt,
+        A,
+        D,
+        dt_bias,
+        initial_states,
+        seq_idx,
+        heads,
+        head_dim,
+        groups,
+        state_size,
+        dt_softplus,
+        dt_limit,
+        return_final_states,
+        grad_enabled,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Kernel 3: Native-dtype 3-way last-dim split with single-pass Triton backward packer
+# ---------------------------------------------------------------------------
+
+
+@triton.jit(do_not_specialize=["n_rows", "s0_stride", "s1_stride", "s2_stride"])
+def _pack3_last_dim_kernel(
+    g0_ptr,
+    g1_ptr,
+    g2_ptr,
+    dx_ptr,
+    n_rows,
+    s0_stride,
+    s1_stride,
+    s2_stride,
+    S0: tl.constexpr,
+    S1: tl.constexpr,
+    TOTAL: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    HAS_G0: tl.constexpr,
+    HAS_G1: tl.constexpr,
+    HAS_G2: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    pid_c = tl.program_id(1).to(tl.int64)
+    c_start = pid_c * BLOCK_C
+    offs = c_start + tl.arange(0, BLOCK_C)
+    valid = offs < TOTAL
+    out_dtype = dx_ptr.dtype.element_ty
+    s01 = S0 + S1
+
+    if c_start + BLOCK_C <= S0:
+        if HAS_G0:
+            vals = tl.load(g0_ptr + row * s0_stride + offs, mask=valid, other=0.0).to(out_dtype)
+        else:
+            vals = tl.zeros([BLOCK_C], dtype=out_dtype)
+    elif (c_start >= S0) & (c_start + BLOCK_C <= s01):
+        if HAS_G1:
+            vals = tl.load(g1_ptr + row * s1_stride + (offs - S0), mask=valid, other=0.0).to(out_dtype)
+        else:
+            vals = tl.zeros([BLOCK_C], dtype=out_dtype)
+    elif c_start >= s01:
+        if HAS_G2:
+            vals = tl.load(g2_ptr + row * s2_stride + (offs - s01), mask=valid, other=0.0).to(out_dtype)
+        else:
+            vals = tl.zeros([BLOCK_C], dtype=out_dtype)
+    else:
+        vals = tl.zeros([BLOCK_C], dtype=out_dtype)
+        if HAS_G0:
+            m0 = valid & (offs < S0)
+            v0 = tl.load(g0_ptr + row * s0_stride + offs, mask=m0, other=0.0).to(out_dtype)
+            vals = tl.where(m0, v0, vals)
+        if HAS_G1:
+            m1 = valid & (offs >= S0) & (offs < s01)
+            v1 = tl.load(g1_ptr + row * s1_stride + (offs - S0), mask=m1, other=0.0).to(out_dtype)
+            vals = tl.where(m1, v1, vals)
+        if HAS_G2:
+            m2 = valid & (offs >= s01)
+            v2 = tl.load(g2_ptr + row * s2_stride + (offs - s01), mask=m2, other=0.0).to(out_dtype)
+            vals = tl.where(m2, v2, vals)
+
+    tl.store(dx_ptr + row * TOTAL + offs, vals, mask=valid)
+
+
+def _as_2d_grad_slice(grad: torch.Tensor | None, n_rows: int, cols: int) -> torch.Tensor | None:
+    if grad is None or cols == 0:
+        return None
+    if grad.stride(-1) != 1:
+        grad = grad.contiguous()
+    grad_2d = grad.reshape(n_rows, cols)
+    if grad_2d.stride(-1) != 1:
+        grad_2d = grad_2d.contiguous()
+    return grad_2d
+
+
+class _FastSplit3LastDim(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, s0: int, s1: int, s2: int):
+        total = s0 + s1 + s2
+        if x.shape[-1] != total:
+            raise ValueError(f"fast_split3_last_dim expected last dim {total}, got {x.shape[-1]}")
+        ctx.orig_shape = x.shape
+        ctx.dtype = x.dtype
+        ctx.device = x.device
+        ctx.s0 = s0
+        ctx.s1 = s1
+        ctx.s2 = s2
+        return x[..., :s0], x[..., s0 : s0 + s1], x[..., s0 + s1 :]
+
+    @staticmethod
+    def backward(ctx, g0: torch.Tensor | None, g1: torch.Tensor | None, g2: torch.Tensor | None):
+        if g0 is None and g1 is None and g2 is None:
+            return None, None, None, None
+        orig_shape = ctx.orig_shape
+        s0, s1, s2 = ctx.s0, ctx.s1, ctx.s2
+        total = s0 + s1 + s2
+        n_rows = math.prod(orig_shape[:-1])
+        if n_rows == 0 or total == 0:
+            return torch.empty(orig_shape, device=ctx.device, dtype=ctx.dtype), None, None, None
+
+        g0_2d = _as_2d_grad_slice(g0, n_rows, s0)
+        g1_2d = _as_2d_grad_slice(g1, n_rows, s1)
+        g2_2d = _as_2d_grad_slice(g2, n_rows, s2)
+
+        dx = torch.empty((n_rows, total), device=ctx.device, dtype=ctx.dtype)
+        block_c = 1024
+        _pack3_last_dim_kernel[(n_rows, triton.cdiv(total, block_c))](
+            g0_2d if g0_2d is not None else dx,
+            g1_2d if g1_2d is not None else dx,
+            g2_2d if g2_2d is not None else dx,
+            dx,
+            n_rows,
+            g0_2d.stride(0) if g0_2d is not None else 0,
+            g1_2d.stride(0) if g1_2d is not None else 0,
+            g2_2d.stride(0) if g2_2d is not None else 0,
+            S0=s0,
+            S1=s1,
+            TOTAL=total,
+            BLOCK_C=block_c,
+            HAS_G0=g0_2d is not None,
+            HAS_G1=g1_2d is not None,
+            HAS_G2=g2_2d is not None,
+            num_warps=8,
+        )
+        return dx.view(orig_shape), None, None, None
+
+
+def fast_split3_last_dim(
+    x: torch.Tensor,
+    s0: int,
+    s1: int,
+    s2: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Zero-copy 3-way split on the last dim with a single native-dtype Triton backward packer on CUDA."""
+    if not x.is_cuda:
+        return x.split((s0, s1, s2), dim=-1)
+    _KERNEL_HITS["mamba_zero_cat_split3"] += 1
+    return _FastSplit3LastDim.apply(x, s0, s1, s2)

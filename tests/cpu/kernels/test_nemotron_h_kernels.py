@@ -16,7 +16,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import NemotronHConfig, NemotronHForCausalLM
 from transformers import modeling_flash_attention_utils as flash_utils
-from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHMLP, NemotronHMoE, NemotronHRMSNormGated
+from transformers.models.nemotron_h.modeling_nemotron_h import (
+    NemotronHMamba2Mixer,
+    NemotronHMLP,
+    NemotronHMoE,
+    NemotronHRMSNormGated,
+)
 
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.kernels import nemotron_ssd as nemotron_ssd_mod
@@ -36,11 +41,14 @@ from halo.kernels.nemotron_router import (
 )
 from halo.kernels.nemotron_ssd import (
     can_use_nemotron_ssd,
+    fast_split3_last_dim,
     get_nemotron_kernel_hits,
+    nemotron_mamba_zero_cat_enabled,
     nemotron_rms_norm_gated,
     nemotron_ssd_cast_free_enabled,
     nemotron_ssd_chunk_scan,
     nemotron_ssd_save_states_enabled,
+    nemotron_ssd_split_and_scan,
     reset_nemotron_kernel_hits,
 )
 from halo.models.attention.backend_setup import POSIDS_PACKED_MEMO_ATTR, patch_transformers_flash_posids_memo
@@ -68,6 +76,7 @@ def test_nemotron_kernel_env_flag_defaults_and_cpu_router_fallback(monkeypatch):
     for var in (
         "HALO_NEMOTRON_SSD_SAVE_STATES",
         "HALO_NEMOTRON_SSD_CAST_FREE",
+        "HALO_NEMOTRON_MAMBA_ZERO_CAT",
         "HALO_NEMOTRON_COMPILE_MLP",
         "HALO_NEMOTRON_FUSED_ROUTER",
         "HALO_NEMOTRON_ROUTER",
@@ -89,6 +98,27 @@ def test_nemotron_kernel_env_flag_defaults_and_cpu_router_fallback(monkeypatch):
     monkeypatch.setenv("HALO_NEMOTRON_KERNELS", "0")
     assert nemotron_ssd_cast_free_enabled() is False
     monkeypatch.delenv("HALO_NEMOTRON_KERNELS", raising=False)
+
+    assert nemotron_mamba_zero_cat_enabled() is True
+    monkeypatch.setenv("HALO_NEMOTRON_MAMBA_ZERO_CAT", "0")
+    assert nemotron_mamba_zero_cat_enabled() is False
+    monkeypatch.setenv("HALO_NEMOTRON_MAMBA_ZERO_CAT", "1")
+    assert nemotron_mamba_zero_cat_enabled() is True
+    monkeypatch.setenv("HALO_NEMOTRON_KERNELS", "0")
+    assert nemotron_mamba_zero_cat_enabled() is False
+    monkeypatch.delenv("HALO_NEMOTRON_KERNELS", raising=False)
+
+    # CPU fallback of fast_split3_last_dim matches torch.split forward + backward without CUDA hits.
+    reset_nemotron_kernel_hits()
+    x_cpu = torch.randn(2, 7, 19, dtype=torch.float32, requires_grad=True)
+    a_cpu, b_cpu, c_cpu = fast_split3_last_dim(x_cpu, 6, 10, 3)
+    assert get_nemotron_kernel_hits()["mamba_zero_cat_split3"] == 0
+    a_ref, b_ref, c_ref = x_cpu.detach().split((6, 10, 3), dim=-1)
+    assert torch.equal(a_cpu, a_ref) and torch.equal(b_cpu, b_ref) and torch.equal(c_cpu, c_ref)
+    (gx_cpu,) = torch.autograd.grad(a_cpu.sum() + 2.0 * c_cpu.sum(), (x_cpu,))
+    assert torch.all(gx_cpu[..., :6] == 1.0)
+    assert torch.all(gx_cpu[..., 6:16] == 0.0)
+    assert torch.all(gx_cpu[..., 16:] == 2.0)
 
     assert nemotron_compile_mlp_enabled() is False
     monkeypatch.setenv("HALO_NEMOTRON_COMPILE_MLP", "1")
@@ -788,4 +818,207 @@ def test_patched_moe_experts_uses_fused_relu2(monkeypatch):
     monkeypatch.setenv("HALO_FUSED_RELU2", "0")
     mod_experts(x)
     assert mod_experts.seen_act_fns[-1] is orig_mod_act
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel parity tests")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "sizes",
+    [(4096, 6144, 64), (17, 1037, 29)],
+    ids=["lightning_aligned", "straddling_blocks"],
+)
+def test_cuda_fast_split3_last_dim_parity(dtype, sizes):
+    torch.manual_seed(_SEED)
+    s0, s1, s2 = sizes
+    total = s0 + s1 + s2
+    x_base = torch.randn(2, 37, total, device="cuda", dtype=dtype)
+
+    x = x_base.clone().detach().requires_grad_(True)
+    x_ref = x_base.clone().detach().requires_grad_(True)
+
+    reset_nemotron_kernel_hits()
+    o0, o1, o2 = fast_split3_last_dim(x, s0, s1, s2)
+    assert get_nemotron_kernel_hits()["mamba_zero_cat_split3"] == 1
+    r0, r1, r2 = torch.split(x_ref, (s0, s1, s2), dim=-1)
+    assert torch.equal(o0, r0) and torch.equal(o1, r1) and torch.equal(o2, r2)
+
+    g0 = torch.randn_like(o0)
+    # Exercise a non-contiguous row-strided gradient slice on g1 (e.g. from a transposed layout).
+    g1_full = torch.randn(2, 37, s1 + 16, device="cuda", dtype=dtype)
+    g1 = g1_full[..., :s1]
+    g2 = torch.randn_like(o2)
+    (gx,) = torch.autograd.grad((o0, o1, o2), (x,), (g0, g1, g2))
+    (gx_ref,) = torch.autograd.grad((r0, r1, r2), (x_ref,), (g0, g1, g2))
+    assert gx.dtype == dtype and gx.is_contiguous()
+    assert torch.equal(gx, gx_ref)
+
+    # Verify None gradient for each individual output produces exact zeros in that segment.
+    for drop_idx in (0, 1, 2):
+        xd = x_base.clone().detach().requires_grad_(True)
+        xdr = x_base.clone().detach().requires_grad_(True)
+        outs = fast_split3_last_dim(xd, s0, s1, s2)
+        refs = torch.split(xdr, (s0, s1, s2), dim=-1)
+        grads = (g0, g1, g2)
+        kept_outs = tuple(outs[i] for i in range(3) if i != drop_idx)
+        kept_refs = tuple(refs[i] for i in range(3) if i != drop_idx)
+        kept_grads = tuple(grads[i] for i in range(3) if i != drop_idx)
+        (gxd,) = torch.autograd.grad(kept_outs, (xd,), kept_grads)
+        (gxdr,) = torch.autograd.grad(kept_refs, (xdr,), kept_grads)
+        assert torch.equal(gxd, gxdr)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel parity tests")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("packed", [False, True], ids=["single_doc", "packed_docs"])
+def test_cuda_ssd_split_and_scan_parity(dtype, packed):
+    torch.manual_seed(_SEED)
+    batch, seq_len, heads, head_dim, groups, state_size = (1 if packed else 2), 135, 16, 64, 2, 64
+    d_inner = heads * head_dim
+    gn = groups * state_size
+    xbc_base = torch.randn(batch, seq_len, d_inner + 2 * gn, device="cuda", dtype=dtype)
+    dt_base = torch.randn(batch, seq_len, heads, device="cuda", dtype=dtype) - 2.0
+    A_base = -0.1 * torch.arange(1, heads + 1, device="cuda", dtype=torch.float32)
+    D_base = torch.linspace(0.5, 1.5, heads, device="cuda", dtype=dtype)
+    dt_bias_base = torch.linspace(-0.5, 0.5, heads, device="cuda", dtype=dtype)
+    seq_idx = (
+        torch.cat([torch.full((25,), 0), torch.full((42,), 1), torch.full((68,), 2)]).int().unsqueeze(0).cuda()
+        if packed
+        else None
+    )
+
+    xbc = xbc_base.clone().detach().requires_grad_(True)
+    dt = dt_base.clone().detach().requires_grad_(True)
+    A = A_base.clone().detach().requires_grad_(True)
+    D = D_base.clone().detach().requires_grad_(True)
+    dt_bias = dt_bias_base.clone().detach().requires_grad_(True)
+
+    reset_nemotron_kernel_hits()
+    y = nemotron_ssd_split_and_scan(
+        xbc,
+        dt,
+        A,
+        D,
+        dt_bias,
+        heads=heads,
+        head_dim=head_dim,
+        groups=groups,
+        state_size=state_size,
+        initial_states=None,
+        dt_softplus=True,
+        dt_limit=(0.0, float("inf")),
+        return_final_states=False,
+        seq_idx=seq_idx,
+    )
+    hits = get_nemotron_kernel_hits()
+    assert hits["mamba_zero_cat_ssd"] == 1
+    assert hits["ssd"] == 1
+
+    xbc_r = xbc_base.clone().detach().requires_grad_(True)
+    dt_r = dt_base.clone().detach().requires_grad_(True)
+    A_r = A_base.clone().detach().requires_grad_(True)
+    D_r = D_base.clone().detach().requires_grad_(True)
+    dt_bias_r = dt_bias_base.clone().detach().requires_grad_(True)
+    xr, Br, Cr = torch.split(xbc_r, (d_inner, gn, gn), dim=-1)
+    y_ref = nemotron_ssd_chunk_scan(
+        xr.view(batch, seq_len, heads, head_dim),
+        dt_r,
+        A_r,
+        Br.view(batch, seq_len, groups, state_size),
+        Cr.view(batch, seq_len, groups, state_size),
+        D_r,
+        dt_bias_r,
+        None,
+        True,
+        (0.0, float("inf")),
+        False,
+        seq_idx=seq_idx,
+    )
+
+    assert y.dtype == y_ref.dtype
+    torch.testing.assert_close(y, y_ref, atol=1e-6, rtol=1e-6)
+
+    dy = torch.randn_like(y)
+    grads = torch.autograd.grad(y, (xbc, dt, A, D, dt_bias), dy)
+    grads_ref = torch.autograd.grad(y_ref, (xbc_r, dt_r, A_r, D_r, dt_bias_r), dy)
+    for name, g, gr in zip(("xBC", "dt", "A", "D", "dt_bias"), grads, grads_ref, strict=True):
+        assert g.dtype == gr.dtype
+        torch.testing.assert_close(g, gr, atol=1e-6, rtol=1e-6, msg=f"split_and_scan grad mismatch for {name}")
+
+
+def _grad_fn_names(tensor: torch.Tensor) -> list[str]:
+    seen, stack, names = set(), [tensor.grad_fn], []
+    while stack:
+        node = stack.pop()
+        if node is None or node in seen:
+            continue
+        seen.add(node)
+        names.append(type(node).__name__)
+        stack.extend(next_node for next_node, _ in node.next_functions)
+    return names
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel parity tests")
+@pytest.mark.parametrize("packed", [False, True], ids=["single_doc", "packed_docs"])
+def test_cuda_mamba_mixer_zero_cat_parity(packed, monkeypatch):
+    """Full NemotronHMamba2Mixer forward+backward matches HALO_NEMOTRON_MAMBA_ZERO_CAT=0 with 0 split-cat nodes."""
+    apply_nemotron_h_patches()
+    monkeypatch.delenv("HALO_NEMOTRON_KERNELS", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_SSD", raising=False)
+    torch.manual_seed(_SEED)
+
+    cfg = NemotronHConfig(
+        **{
+            **TINY_NEMOTRON_H_CONFIG,
+            "hidden_size": 256,
+            "mamba_num_heads": 16,
+            "mamba_head_dim": 64,
+            "ssm_state_size": 64,
+            "n_groups": 2,
+            "chunk_size": 128,
+        }
+    )
+    mixer_on = NemotronHMamba2Mixer(cfg, layer_idx=0).cuda().to(torch.bfloat16).train()
+    mixer_off = copy.deepcopy(mixer_on).cuda().to(torch.bfloat16).train()
+
+    batch, seq_len = (1 if packed else 2), 135
+    x_base = torch.randn(batch, seq_len, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
+    dy = torch.randn_like(x_base)
+    seq_idx = (
+        torch.cat([torch.full((25,), 0), torch.full((42,), 1), torch.full((68,), 2)]).int().unsqueeze(0).cuda()
+        if packed
+        else None
+    )
+
+    def _run(mixer: NemotronHMamba2Mixer, flag: str):
+        monkeypatch.setenv("HALO_NEMOTRON_MAMBA_ZERO_CAT", flag)
+        reset_nemotron_kernel_hits()
+        x = x_base.clone().detach().requires_grad_(True)
+        out = mixer(x, seq_idx=seq_idx) if seq_idx is not None else mixer(x)
+        fn_names = _grad_fn_names(out)
+        params = list(mixer.named_parameters())
+        grads = torch.autograd.grad(out, (x, *(p for _, p in params)), dy)
+        pgrads = {n: g for (n, _), g in zip(params, grads[1:], strict=True)}
+        return out, grads[0], pgrads, fn_names, get_nemotron_kernel_hits()
+
+    out_on, dx_on, pgrads_on, fns_on, hits_on = _run(mixer_on, "1")
+    out_off, dx_off, pgrads_off, fns_off, hits_off = _run(mixer_off, "0")
+
+    assert hits_on["mamba_zero_cat_ssd"] == 1
+    assert hits_on["mamba_zero_cat_split3"] == 1
+    assert hits_on["ssd"] == 1
+    assert hits_off["mamba_zero_cat_ssd"] == 0
+    assert hits_off["mamba_zero_cat_split3"] == 0
+    assert hits_off["ssd"] == 1
+    assert fns_on.count("SplitWithSizesBackward0") == 0
+    assert fns_off.count("SplitWithSizesBackward0") >= 2
+
+    assert out_on.dtype == out_off.dtype == torch.bfloat16
+    assert _rel_err(out_on, out_off) <= 2e-3
+    assert _rel_err(dx_on, dx_off) <= 5e-3
+    for name in pgrads_on:
+        # causal_conv1d backward sums conv1d weight/bias grads with atomics; allow small BF16 atomic jitter.
+        tol = 2e-2 if "conv1d" in name else 5e-3
+        assert _rel_err(pgrads_on[name], pgrads_off[name]) <= tol, (
+            f"mixer zero_cat grad mismatch for {name}: {_rel_err(pgrads_on[name], pgrads_off[name])}"
+        )
 

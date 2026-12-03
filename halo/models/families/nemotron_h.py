@@ -24,9 +24,13 @@ from halo.kernels.fused_relu2 import (
 )
 from halo.kernels.nemotron_ssd import (
     can_use_nemotron_ssd,
+    fast_split3_last_dim,
     nemotron_gated_norm_enabled,
+    nemotron_mamba_zero_cat_enabled,
     nemotron_rms_norm_gated,
     nemotron_ssd_chunk_scan,
+    nemotron_ssd_enabled,
+    nemotron_ssd_split_and_scan,
 )
 from halo.models.attention.backend_setup import POSIDS_PACKED_MEMO_ATTR, flash_posids_memo_enabled
 from halo.models.attention.tensor_memo import TensorMemo
@@ -238,6 +242,85 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     return None
 
 
+def _can_use_mamba_zero_cat(
+    mixer: nn.Module,
+    hidden_states: torch.Tensor,
+    seq_idx: torch.Tensor | None,
+) -> bool:
+    if hidden_states.ndim != 3:
+        return False
+    if seq_idx is not None and not seq_idx.is_cuda:
+        return False
+    if getattr(mixer, "d_mlp", 0) != 0:
+        return False
+    if mixer.activation not in ("silu", "swish"):
+        return False
+    if nemotron_modeling.causal_conv1d_fn is None:
+        return False
+    _, seq_len, _ = hidden_states.shape
+    heads = mixer.num_heads
+    head_dim = mixer.head_dim
+    groups = mixer.n_groups
+    state_size = mixer.ssm_state_size
+    if seq_len < 1 or heads < 1 or groups < 1 or heads % groups != 0:
+        return False
+    if head_dim < 16 or state_size < 16:
+        return False
+    d_inner = heads * head_dim
+    if mixer.intermediate_size != d_inner or mixer.conv_dim != d_inner + 2 * groups * state_size:
+        return False
+    if mixer.A_log.shape != (heads,) or mixer.D.shape != (heads,):
+        return False
+    if not mixer.A_log.is_cuda or not mixer.D.is_cuda:
+        return False
+    dt_bias = mixer.dt_bias
+    return dt_bias is None or (dt_bias.shape == (heads,) and dt_bias.is_cuda)
+
+
+def _mamba_mixer_zero_cat_forward(mixer: nn.Module, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+    batch_size, seq_len, _ = hidden_states.shape
+    dtype = hidden_states.dtype
+
+    projected_states = mixer.in_proj(hidden_states)
+    gate, hidden_states_B_C, dt = fast_split3_last_dim(
+        projected_states,
+        mixer.intermediate_size,
+        mixer.conv_dim,
+        mixer.num_heads,
+    )
+
+    conv_out = nemotron_modeling.causal_conv1d_fn(
+        hidden_states_B_C.transpose(1, 2),
+        mixer.conv1d.weight.squeeze(1),
+        mixer.conv1d.bias,
+        activation=mixer.activation,
+        **kwargs,
+    ).transpose(1, 2)
+
+    A = -torch.exp(mixer.A_log.float())
+    scan_output = nemotron_ssd_split_and_scan(
+        conv_out,
+        dt,
+        A,
+        mixer.D,
+        mixer.dt_bias,
+        heads=mixer.num_heads,
+        head_dim=mixer.head_dim,
+        groups=mixer.n_groups,
+        state_size=mixer.ssm_state_size,
+        initial_states=None,
+        dt_softplus=True,
+        dt_limit=mixer.time_step_limit,
+        return_final_states=False,
+        seq_idx=kwargs.get("seq_idx"),
+    )
+    scan_output = scan_output.reshape(batch_size, seq_len, mixer.intermediate_size)
+    scan_output = mixer.norm(scan_output, gate)
+    if scan_output.dtype != dtype:
+        scan_output = scan_output.to(dtype)
+    return mixer.out_proj(scan_output)
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
@@ -256,6 +339,23 @@ def _patch_mamba_mixer() -> None:
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(conv).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
+        if nemotron_mamba_zero_cat_enabled() and nemotron_ssd_enabled():
+            hidden_states = args[0] if len(args) >= 1 else kwargs.get("hidden_states")
+            cache = args[1] if len(args) >= 2 else kwargs.get("cache")
+            attention_mask = args[2] if len(args) >= 3 else kwargs.get("attention_mask")
+            if (
+                isinstance(hidden_states, torch.Tensor)
+                and hidden_states.is_cuda
+                and cache is None
+                and attention_mask is None
+                and "cache_params" not in kwargs
+                and not hasattr(conv, "_hf_hook")
+                and _can_use_mamba_zero_cat(self, hidden_states, kwargs.get("seq_idx"))
+            ):
+                extra_kwargs = {
+                    k: v for k, v in kwargs.items() if k not in ("hidden_states", "cache", "attention_mask")
+                }
+                return _mamba_mixer_zero_cat_forward(self, hidden_states, **extra_kwargs)
         return original_forward(self, *args, **kwargs)
 
     mixer_cls.__init__ = __init__

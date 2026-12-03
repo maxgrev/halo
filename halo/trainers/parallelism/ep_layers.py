@@ -88,6 +88,35 @@ def _resolve_ep_adaptive_gc_thresholds(ep_config, parallelism_config) -> tuple[i
     return direct_max_tokens, selective_max_tokens
 
 
+def _resolve_ep_high_gc_budget(
+    ep_config, parallelism_config, direct_max_tokens: int, selective_max_tokens: int
+) -> tuple[int, int]:
+    """Return ``(high_max_tokens, high_max_layers)`` for budgeted Attn+MoE direct-grad up to 49k tokens on >=120 GiB
+    ZeRO-2 EP GPUs, else ``(0, 0)``."""
+    if not (
+        direct_max_tokens > 0
+        and env_flag("HALO_EP_ADAPTIVE_GC", True)
+        and ep_config is not None
+        and getattr(ep_config, "ep_size", 0) > 1
+        and not parallelism_config.is_pp_mode
+        and not parallelism_config.fsdp_reshard_after_forward
+        and torch.cuda.is_available()
+    ):
+        return 0, 0
+    total_gib = torch.cuda.get_device_properties(current_device()).total_memory / (1024**3)
+    if total_gib < 120.0:
+        return 0, 0
+    high_max_tokens = max(0, env_int("HALO_EP_HIGH_GC_MAX_TOKENS", 49152))
+    if high_max_tokens <= max(direct_max_tokens, selective_max_tokens):
+        return 0, 0
+    # Verified on 140 GiB H200 @ 49,152 tokens: 10 layers (6 Attn + 4 MoE) peaks at 97.99 GiB reserved (vs 123.13 GiB at 14).
+    default_layers = 29 if total_gib >= 170.0 else 10
+    high_max_layers = max(0, env_int("HALO_EP_HIGH_GC_MAX_LAYERS", default_layers))
+    if high_max_layers <= 0:
+        return 0, 0
+    return high_max_tokens, high_max_layers
+
+
 class EPLayersMixin:
     # ``id(param)`` sets by name. FSDP2 replaces the Parameter objects it manages, so a set taken before
     # the wrap names dead objects: the wrap clears them all.
@@ -154,11 +183,17 @@ class EPLayersMixin:
         # Explicit where nothing forces reentrancy too: the PP stage's checkpoint takes the value as given.
         gc_kwargs = {**gc_kwargs, "use_reentrant": bool(use_reentrant)}
         direct_max_tokens, selective_max_tokens = _resolve_ep_adaptive_gc_thresholds(self._ep_config, config)
+        high_max_tokens, high_max_layers = _resolve_ep_high_gc_budget(
+            self._ep_config, config, direct_max_tokens, selective_max_tokens
+        )
         gc_extra: dict[str, int] = {}
         if direct_max_tokens > 0:
             gc_extra["direct_max_tokens"] = direct_max_tokens
         if selective_max_tokens > 0:
             gc_extra["selective_max_tokens"] = selective_max_tokens
+        if high_max_tokens > 0 and high_max_layers > 0:
+            gc_extra["high_max_tokens"] = high_max_tokens
+            gc_extra["high_max_layers"] = high_max_layers
         enable_scoped_gradient_checkpointing(self.model, gradient_checkpointing_kwargs=gc_kwargs, **gc_extra)
         # TRL's disable_gradient_checkpointing context manager re-enables GC from these kwargs on exit. Left on,
         # transformers' Trainer re-installs a bare checkpoint in train().

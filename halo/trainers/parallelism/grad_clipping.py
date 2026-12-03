@@ -13,6 +13,11 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.grad_norm import (
+    fused_grad_norm_available,
+    fused_grad_norm_enabled,
+    fused_local_grad_norm_sq,
+)
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -50,6 +55,9 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    target_device = torch.device(device)
+    if target_device.type == "cuda" and fused_grad_norm_available() and fused_grad_norm_enabled():
+        return fused_local_grad_norm_sq(shards, device=target_device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 

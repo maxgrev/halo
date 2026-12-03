@@ -327,7 +327,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 expert_out = F.grouped_mm(act_out, self.down_proj.to(output_dtype), offs=offs_i32)
             expert_out_c = expert_out.to(output_dtype).contiguous()
             sorted_w_dt = sorted_weights.to(output_dtype).contiguous()
-            unpermuted = moe_permute.gather_reduce_rows(expert_out_c, inv_map, sorted_w_dt)
+            wire_padded_cols = self._wire_padded_cols(tokens.shape[-1])
+            unpermuted = moe_permute.gather_reduce_rows(
+                expert_out_c, inv_map, sorted_w_dt, wire_padded_cols=wire_padded_cols
+            )
             slot.update(
                 up_out=up_out.detach(),
                 expert_out=expert_out_c.detach(),

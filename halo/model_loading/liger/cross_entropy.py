@@ -16,7 +16,9 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers.loss import loss_utils
 
 from halo.kernels.fused_linear_ce import (
+    _AsyncFLCECompactionPlan,
     can_use_sync_free_flce,
+    prepare_async_flce_compaction,
     record_sync_free_flce_fallback,
     sync_free_causal_lm_loss,
 )
@@ -133,7 +135,13 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
 
 
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module,
+    transform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    compaction_plan: _AsyncFLCECompactionPlan | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
     if getattr(model.lm_head, "bias", None) is not None:
@@ -159,6 +167,7 @@ def _fused_causal_lm_loss(
             ignore_index=LABEL_IGNORE_INDEX if ignore_index is None else ignore_index,
             num_items_in_batch=kwargs.get("num_items_in_batch"),
             return_token_accuracy=bool(kwargs.get("return_token_accuracy", False)),
+            compaction_plan=compaction_plan,
         )
     record_sync_free_flce_fallback()
     result = LigerForCausalLMLoss(
@@ -206,6 +215,22 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
+        compaction_plan = None
+        if (
+            skip_logits
+            and isinstance(logits_to_keep, int)
+            and not isinstance(logits_to_keep, bool)
+            and logits_to_keep == 0
+            and (labels is not None or shift_labels is not None)
+        ):
+            ignore_index = kwargs.get("ignore_index")
+            compaction_plan = prepare_async_flce_compaction(
+                labels=labels,
+                shift_labels=shift_labels,
+                ignore_index=LABEL_IGNORE_INDEX if ignore_index is None else ignore_index,
+                logits_to_keep=logits_to_keep,
+            )
+
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
@@ -222,7 +247,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, kwargs, compaction_plan=compaction_plan
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)

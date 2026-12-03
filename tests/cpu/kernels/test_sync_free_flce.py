@@ -25,7 +25,9 @@ from halo.kernels import fused_linear_ce as flce
 from halo.kernels.fused_linear_ce import (
     can_use_sync_free_flce,
     choose_slab_rows,
+    flce_compact_masked_enabled,
     get_sync_free_flce_counts,
+    prepare_async_flce_compaction,
     record_sync_free_flce_fallback,
     reset_sync_free_flce_counts,
     sync_free_causal_lm_loss,
@@ -385,6 +387,213 @@ def test_fused_causal_lm_loss_wiring_kill_switch(monkeypatch):
     assert get_sync_free_flce_counts()["calls"] == 0
     assert get_sync_free_flce_counts()["fallback_calls"] == 1
     assert len(liger_calls) == 1
+
+
+def test_compaction_flag_cpu_fallback_and_counters(monkeypatch):
+    monkeypatch.delenv("HALO_FLCE_COMPACT_MASKED", raising=False)
+    monkeypatch.delenv("HALO_SYNC_FREE_FLCE", raising=False)
+    assert flce_compact_masked_enabled() is True
+
+    torch.manual_seed(_SEED + 10)
+    hidden = torch.randn(1, 300, 16, requires_grad=True)
+    weight = torch.randn(32, 16, requires_grad=True)
+    labels = torch.randint(0, 32, (1, 300), dtype=torch.long)
+    labels[:, :200] = -100
+
+    # CPU tensors and unsupported args return None from prepare_async_flce_compaction.
+    assert prepare_async_flce_compaction(labels=labels) is None
+    assert prepare_async_flce_compaction(shift_labels=labels) is None
+    assert prepare_async_flce_compaction(labels=labels, logits_to_keep=8) is None
+    assert prepare_async_flce_compaction(labels=labels, logits_to_keep=torch.tensor([0, 1])) is None
+    assert prepare_async_flce_compaction() is None
+
+    # CPU fallback with compaction_plan=None keeps compacted_calls == 0 and rows_skipped == 0.
+    reset_sync_free_flce_counts()
+    loss, acc = sync_free_causal_lm_loss(
+        hidden, weight, labels=labels, return_token_accuracy=True, compaction_plan=None
+    )
+    assert loss.ndim == 0 and acc is not None
+    counts_cpu = get_sync_free_flce_counts()
+    assert counts_cpu["calls"] == 1
+    assert counts_cpu["compacted_calls"] == 0
+    assert counts_cpu["rows_skipped"] == 0
+
+    # Explicit kill switch HALO_FLCE_COMPACT_MASKED=0 keeps compacted_calls == 0.
+    monkeypatch.setenv("HALO_FLCE_COMPACT_MASKED", "0")
+    assert flce_compact_masked_enabled() is False
+    reset_sync_free_flce_counts()
+    assert prepare_async_flce_compaction(labels=labels) is None
+    sync_free_causal_lm_loss(hidden, weight, labels=labels, return_token_accuracy=True, compaction_plan=None)
+    counts_off = get_sync_free_flce_counts()
+    assert counts_off["calls"] == 1
+    assert counts_off["compacted_calls"] == 0
+    assert counts_off["rows_skipped"] == 0
+
+
+def _make_masked_targets(
+    shape: tuple[int, ...], vocab_size: int, mask_rate: float, device: torch.device
+) -> torch.Tensor:
+    targets = torch.randint(0, vocab_size, shape, dtype=torch.long, device=device)
+    if mask_rate >= 1.0:
+        targets.fill_(-100)
+    elif mask_rate > 0.0:
+        flat = targets.reshape(-1)
+        n_mask = int(flat.numel() * mask_rate)
+        # Mix contiguous prompt-prefix masking and scattered masked positions.
+        prefix = n_mask // 2
+        flat[:prefix] = -100
+        if n_mask > prefix:
+            perm = torch.randperm(flat.numel() - prefix, device=device) + prefix
+            flat[perm[: n_mask - prefix]] = -100
+    return targets
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for async FLCE compaction tests")
+@pytest.mark.parametrize("mask_rate", [0.0, 0.40, 0.85, 1.0])
+@pytest.mark.parametrize("use_shift_labels", [False, True])
+@pytest.mark.parametrize("num_items_kind", ["none", "int", "tensor"])
+def test_cuda_async_compaction_parity_and_counters(monkeypatch, mask_rate, use_shift_labels, num_items_kind):
+    if not flce._HAS_TRITON:
+        pytest.skip("Triton required for CUDA async FLCE compaction tests")
+
+    device = torch.device("cuda")
+    torch.manual_seed(_SEED + 20)
+    B, T, H, V = 2, 257, 64, 192
+    dtype = torch.bfloat16
+
+    hidden_base = torch.randn(B, T, H, device=device, dtype=dtype)
+    weight_base = torch.randn(V, H, device=device, dtype=dtype)
+    bias_base = torch.randn(V, device=device, dtype=dtype)
+    targets = _make_masked_targets((B, T), V, mask_rate, device)
+
+    if num_items_kind == "none":
+        num_items = None
+    elif num_items_kind == "int":
+        num_items = 173
+    else:
+        num_items = torch.tensor(173, device=device, dtype=torch.long)
+
+    labels_kw = {"shift_labels": targets} if use_shift_labels else {"labels": targets}
+
+    # Reference run: compaction OFF.
+    monkeypatch.setenv("HALO_SYNC_FREE_FLCE", "1")
+    monkeypatch.setenv("HALO_FLCE_COMPACT_MASKED", "0")
+    reset_sync_free_flce_counts()
+    assert prepare_async_flce_compaction(**labels_kw) is None
+
+    h_ref = hidden_base.clone().requires_grad_(True)
+    w_ref = weight_base.clone().requires_grad_(True)
+    b_ref = bias_base.clone().requires_grad_(True)
+    loss_ref, acc_ref = sync_free_causal_lm_loss(
+        h_ref,
+        w_ref,
+        bias=b_ref,
+        num_items_in_batch=num_items,
+        return_token_accuracy=True,
+        chunk_rows=128,
+        **labels_kw,
+    )
+    loss_ref.backward()
+    counts_off = get_sync_free_flce_counts()
+    assert counts_off["compacted_calls"] == 0
+    assert counts_off["rows_skipped"] == 0
+
+    # Compacted run: compaction ON with async plan prepared and completed.
+    monkeypatch.setenv("HALO_FLCE_COMPACT_MASKED", "1")
+    reset_sync_free_flce_counts()
+    plan = prepare_async_flce_compaction(**labels_kw)
+    assert plan is not None
+    plan.done_event.synchronize()
+
+    h_opt = hidden_base.clone().requires_grad_(True)
+    w_opt = weight_base.clone().requires_grad_(True)
+    b_opt = bias_base.clone().requires_grad_(True)
+    loss_opt, acc_opt = sync_free_causal_lm_loss(
+        h_opt,
+        w_opt,
+        bias=b_opt,
+        num_items_in_batch=num_items,
+        return_token_accuracy=True,
+        chunk_rows=128,
+        compaction_plan=plan,
+        **labels_kw,
+    )
+    loss_opt.backward()
+    counts_on = get_sync_free_flce_counts()
+
+    if mask_rate > 0.0:
+        assert counts_on["compacted_calls"] == 1
+        assert counts_on["rows_skipped"] > 0
+    else:
+        assert counts_on["compacted_calls"] == 0
+        assert counts_on["rows_skipped"] == 0
+
+    atol, rtol = 2e-2, 2e-2
+    torch.testing.assert_close(loss_opt, loss_ref, atol=atol, rtol=rtol)
+    assert acc_opt is not None and acc_ref is not None
+    torch.testing.assert_close(acc_opt, acc_ref, atol=1e-5, rtol=1e-5)
+    assert h_opt.grad is not None and h_ref.grad is not None
+    assert w_opt.grad is not None and w_ref.grad is not None
+    assert b_opt.grad is not None and b_ref.grad is not None
+    torch.testing.assert_close(h_opt.grad, h_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(w_opt.grad, w_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(b_opt.grad, b_ref.grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for sync_debug_mode FLCE compaction test")
+def test_cuda_async_compaction_zero_sync_under_sync_debug_mode(monkeypatch):
+    if not flce._HAS_TRITON:
+        pytest.skip("Triton required for CUDA async FLCE compaction tests")
+
+    device = torch.device("cuda")
+    torch.manual_seed(_SEED + 30)
+    B, T, H, V = 1, 513, 64, 128
+    hidden = torch.randn(B, T, H, device=device, dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(V, H, device=device, dtype=torch.bfloat16, requires_grad=True)
+    labels = _make_masked_targets((B, T), V, 0.60, device)
+
+    monkeypatch.setenv("HALO_SYNC_FREE_FLCE", "1")
+    monkeypatch.setenv("HALO_FLCE_COMPACT_MASKED", "1")
+
+    # Warm up Triton kernels and prepare a completed plan before arming sync_debug_mode("error").
+    plan = prepare_async_flce_compaction(labels=labels)
+    assert plan is not None
+    plan.done_event.synchronize()
+    warm_loss, _ = sync_free_causal_lm_loss(
+        hidden, weight, labels=labels, return_token_accuracy=True, compaction_plan=plan
+    )
+    warm_loss.backward()
+    hidden.grad = None
+    weight.grad = None
+
+    plan2 = prepare_async_flce_compaction(labels=labels)
+    assert plan2 is not None
+    plan2.done_event.synchronize()
+
+    reset_sync_free_flce_counts()
+    prev_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        # prepare_async_flce_compaction safely returns None under sync_debug_mode("error").
+        assert prepare_async_flce_compaction(labels=labels) is None
+        # Consuming an already-ready plan inside sync_free_causal_lm_loss triggers ZERO CUDA syncs.
+        loss, acc = sync_free_causal_lm_loss(
+            hidden, weight, labels=labels, return_token_accuracy=True, compaction_plan=plan2
+        )
+        loss.backward()
+        # Uncompacted path with plan=None also triggers ZERO CUDA syncs.
+        loss2, _ = sync_free_causal_lm_loss(
+            hidden, weight, labels=labels, return_token_accuracy=True, compaction_plan=None
+        )
+        loss2.backward()
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_mode)
+
+    assert acc is not None
+    counts = get_sync_free_flce_counts()
+    assert counts["calls"] == 2
+    assert counts["compacted_calls"] == 1
+    assert counts["rows_skipped"] > 0
 
 
 if __name__ == "__main__":

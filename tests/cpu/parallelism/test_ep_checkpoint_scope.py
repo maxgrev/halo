@@ -18,6 +18,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.env import env_pinned
 from halo.models.gradient_checkpointing import (
     RecomputeScope,
+    _is_attention_layer,
     active_recompute_scope,
     enable_scoped_gradient_checkpointing,
     get_checkpoint_scope_hits,
@@ -25,7 +26,7 @@ from halo.models.gradient_checkpointing import (
     reset_checkpoint_scope_hits,
     scoped_checkpoint_func,
 )
-from halo.trainers.parallelism.ep_layers import _resolve_ep_adaptive_gc_thresholds
+from halo.trainers.parallelism.ep_layers import _resolve_ep_adaptive_gc_thresholds, _resolve_ep_high_gc_budget
 
 LAYERS, TOKENS, HIDDEN = 6, 16, 8
 
@@ -268,15 +269,36 @@ class _FakeMamba2Mixer(nn.Module):
         return self.proj(x)
 
 
+class _FakeSelfAttnMixer(nn.Module):
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.proj = nn.Linear(hidden, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.proj(x)
+
+
 class _HybridCheckpointedBlock(GradientCheckpointingLayer):
     """Lightweight GradientCheckpointingLayer stub exercising real checkpointing, RecomputeScope, and both
-    Mamba detection paths (``block_type == 'mamba'`` and Mamba mixer class name)."""
+    Mamba/Attention detection paths (``block_type`` and mixer class name)."""
 
-    def __init__(self, hidden: int, *, block_type: str | None = None, use_mamba_mixer: bool = False):
+    def __init__(
+        self,
+        hidden: int,
+        *,
+        block_type: str | None = None,
+        use_mamba_mixer: bool = False,
+        use_attn_mixer: bool = False,
+    ):
         super().__init__()
         if block_type is not None:
             self.block_type = block_type
-        self.mixer = _FakeMamba2Mixer(hidden) if use_mamba_mixer else nn.Linear(hidden, hidden, bias=False)
+        if use_mamba_mixer:
+            self.mixer = _FakeMamba2Mixer(hidden)
+        elif use_attn_mixer:
+            self.mixer = _FakeSelfAttnMixer(hidden)
+        else:
+            self.mixer = nn.Linear(hidden, hidden, bias=False)
         self.forward_calls = 0
         self.seen_scopes: list[bool | None] = []
 
@@ -342,13 +364,33 @@ def test_scoped_checkpoint_func_selective_metadata_and_idempotency():
     ("seq_len", "expected_calls", "expected_hits"),
     [
         # <= 8192: all 4 layers (2 mamba, 1 moe, 1 attention) run direct-grad (1 forward pass).
-        (8192, [1, 1, 1, 1], {"direct_hits": 4, "selective_direct_hits": 0, "checkpoint_hits": 0}),
+        (
+            8192,
+            [1, 1, 1, 1],
+            {"direct_hits": 4, "selective_direct_hits": 0, "high_direct_hits": 0, "checkpoint_hits": 0},
+        ),
         # 8192 < seq <= 24576: MoE & Attention run direct-grad (1 pass), both Mamba variants stay checkpointed (2).
-        (8193, [2, 1, 1, 2], {"direct_hits": 0, "selective_direct_hits": 2, "checkpoint_hits": 2}),
-        (16384, [2, 1, 1, 2], {"direct_hits": 0, "selective_direct_hits": 2, "checkpoint_hits": 2}),
-        (24576, [2, 1, 1, 2], {"direct_hits": 0, "selective_direct_hits": 2, "checkpoint_hits": 2}),
+        (
+            8193,
+            [2, 1, 1, 2],
+            {"direct_hits": 0, "selective_direct_hits": 2, "high_direct_hits": 0, "checkpoint_hits": 2},
+        ),
+        (
+            16384,
+            [2, 1, 1, 2],
+            {"direct_hits": 0, "selective_direct_hits": 2, "high_direct_hits": 0, "checkpoint_hits": 2},
+        ),
+        (
+            24576,
+            [2, 1, 1, 2],
+            {"direct_hits": 0, "selective_direct_hits": 2, "high_direct_hits": 0, "checkpoint_hits": 2},
+        ),
         # > 24576: all 4 layers run full 2-pass checkpointing.
-        (24577, [2, 2, 2, 2], {"direct_hits": 0, "selective_direct_hits": 0, "checkpoint_hits": 4}),
+        (
+            24577,
+            [2, 2, 2, 2],
+            {"direct_hits": 0, "selective_direct_hits": 0, "high_direct_hits": 0, "checkpoint_hits": 4},
+        ),
     ],
 )
 def test_selective_gc_three_regimes_exact_grads_and_zero_scope_leak(seq_len, expected_calls, expected_hits):
@@ -408,7 +450,12 @@ def test_selective_gc_three_regimes_exact_grads_and_zero_scope_leak(seq_len, exp
     reset_checkpoint_scope_hits()
     with torch.no_grad(), patch("halo.models.gradient_checkpointing._is_direct_eligible_tensor", return_value=True):
         sel(x_base)
-    assert get_checkpoint_scope_hits() == {"direct_hits": 0, "selective_direct_hits": 0, "checkpoint_hits": 0}
+    assert get_checkpoint_scope_hits() == {
+        "direct_hits": 0,
+        "selective_direct_hits": 0,
+        "high_direct_hits": 0,
+        "checkpoint_hits": 0,
+    }
 
 
 def test_selective_gc_on_real_nemotron_h_model_and_reenable():
@@ -463,6 +510,7 @@ def test_selective_gc_on_real_nemotron_h_model_and_reenable():
     assert get_checkpoint_scope_hits() == {
         "direct_hits": 0,
         "selective_direct_hits": 2,
+        "high_direct_hits": 0,
         "checkpoint_hits": 1,
     }
     assert active_recompute_scope() is None
@@ -484,7 +532,10 @@ def test_selective_gc_does_not_bypass_non_hybrid_models():
     ).train()
     model.gradient_checkpointing_enable({"use_reentrant": True})
     assert install_recompute_scopes(model, direct_max_tokens=8192, selective_max_tokens=24576) == 2
-    assert [getattr(layer._gradient_checkpointing_func, "_selective_max_tokens", 0) for layer in model.layers] == [0, 0]
+    assert [getattr(layer._gradient_checkpointing_func, "_selective_max_tokens", 0) for layer in model.layers] == [
+        0,
+        0,
+    ]
 
 
 def test_resolve_ep_adaptive_gc_thresholds_env_and_topology_gates():
@@ -543,6 +594,303 @@ def test_resolve_ep_adaptive_gc_thresholds_env_and_topology_gates():
         env_pinned("HALO_EP_SELECTIVE_GC_MAX_TOKENS", ""),
     ):
         assert _resolve_ep_adaptive_gc_thresholds(ep8, zero2) == (0, 0)
+
+
+def test_is_attention_layer_detection():
+    assert _is_attention_layer(_HybridCheckpointedBlock(4, block_type="attention"))
+    assert _is_attention_layer(_HybridCheckpointedBlock(4, use_attn_mixer=True))
+    assert not _is_attention_layer(_HybridCheckpointedBlock(4, block_type="moe"))
+    assert not _is_attention_layer(_HybridCheckpointedBlock(4, block_type="mamba"))
+    assert not _is_attention_layer(_HybridCheckpointedBlock(4, use_mamba_mixer=True))
+
+    # A heavy Mamba layer must never classify as attention even if it holds a self_attn attribute.
+    mamba_with_attn = _HybridCheckpointedBlock(4, block_type="mamba")
+    mamba_with_attn.self_attn = _FakeSelfAttnMixer(4)
+    assert not _is_attention_layer(mamba_with_attn)
+
+    # A non-heavy layer with self_attn naming "Attention" or "Attn" classifies as attention.
+    self_attn_block = _HybridCheckpointedBlock(4, block_type="transformer")
+    self_attn_block.self_attn = _FakeSelfAttnMixer(4)
+    assert _is_attention_layer(self_attn_block)
+
+
+def test_scoped_checkpoint_func_high_tier_metadata_and_idempotency():
+    def fake_checkpoint(function, *args, **kwargs):
+        function(*args, **kwargs)
+        return function(*args, **kwargs)
+
+    w0 = scoped_checkpoint_func(fake_checkpoint, direct_max_tokens=8192, selective_max_tokens=16384, high_max_tokens=0)
+    assert scoped_checkpoint_func(w0, direct_max_tokens=8192, selective_max_tokens=16384, high_max_tokens=0) is w0
+    assert getattr(w0, "_high_max_tokens", 0) == 0
+
+    w1 = scoped_checkpoint_func(w0, direct_max_tokens=8192, selective_max_tokens=16384, high_max_tokens=49152)
+    assert w1 is not w0
+    assert w1.__wrapped__ is fake_checkpoint
+    assert getattr(w1, "_direct_max_tokens", 0) == 8192
+    assert getattr(w1, "_selective_max_tokens", 0) == 16384
+    assert getattr(w1, "_high_max_tokens", 0) == 49152
+    assert scoped_checkpoint_func(w1, direct_max_tokens=8192, selective_max_tokens=16384, high_max_tokens=49152) is w1
+
+
+@pytest.mark.parametrize(
+    ("seq_len", "expected_calls", "expected_hits"),
+    [
+        # Layers: [0:mamba, 1:moe, 2:moe, 3:attention, 4:mamba_mixer, 5:moe, 6:attn_mixer]
+        # high_max_layers=3 prioritizes ALL attention layers (3, 6) + first MoE layer (1).
+        # <= 8192: all 7 layers run direct-grad.
+        (
+            8192,
+            [1, 1, 1, 1, 1, 1, 1],
+            {"direct_hits": 7, "selective_direct_hits": 0, "high_direct_hits": 0, "checkpoint_hits": 0},
+        ),
+        # 8193..16384: all 5 non-heavy layers (1, 2, 3, 5, 6) direct-grad; 2 Mamba layers (0, 4) checkpointed.
+        (
+            8193,
+            [2, 1, 1, 1, 2, 1, 1],
+            {"direct_hits": 0, "selective_direct_hits": 5, "high_direct_hits": 0, "checkpoint_hits": 2},
+        ),
+        (
+            16384,
+            [2, 1, 1, 1, 2, 1, 1],
+            {"direct_hits": 0, "selective_direct_hits": 5, "high_direct_hits": 0, "checkpoint_hits": 2},
+        ),
+        # 16385..49152: attention layers (3, 6) + first MoE (1) direct-grad; remaining MoE (2, 5) + Mamba (0, 4) GC'd.
+        (
+            16385,
+            [2, 1, 2, 1, 2, 2, 1],
+            {"direct_hits": 0, "selective_direct_hits": 0, "high_direct_hits": 3, "checkpoint_hits": 4},
+        ),
+        (
+            49152,
+            [2, 1, 2, 1, 2, 2, 1],
+            {"direct_hits": 0, "selective_direct_hits": 0, "high_direct_hits": 3, "checkpoint_hits": 4},
+        ),
+        # > 49152: all 7 layers run full 2-pass checkpointing.
+        (
+            49153,
+            [2, 2, 2, 2, 2, 2, 2],
+            {"direct_hits": 0, "selective_direct_hits": 0, "high_direct_hits": 0, "checkpoint_hits": 7},
+        ),
+    ],
+)
+def test_high_tier_budgeted_gc_four_regimes_exact_grads_and_zero_scope_leak(seq_len, expected_calls, expected_hits):
+    """Verify all 4 token regimes (<=8192, 8193..16384, 16385..49152 with Attn-first + MoE budget, >49152)
+    with exact 0.0 loss/grad parity and zero RecomputeScope leakage."""
+    torch.manual_seed(13)
+    base = _HybridModel(
+        [
+            _HybridCheckpointedBlock(4, block_type="mamba"),
+            _HybridCheckpointedBlock(4, block_type="moe"),
+            _HybridCheckpointedBlock(4, block_type="moe"),
+            _HybridCheckpointedBlock(4, block_type="attention"),
+            _HybridCheckpointedBlock(4, use_mamba_mixer=True),
+            _HybridCheckpointedBlock(4, block_type="moe"),
+            _HybridCheckpointedBlock(4, use_attn_mixer=True),
+        ]
+    ).train()
+
+    ref = _clone_hybrid_model(base)
+    tiered = _clone_hybrid_model(base)
+
+    enable_scoped_gradient_checkpointing(ref, gradient_checkpointing_kwargs={"use_reentrant": True})
+    enable_scoped_gradient_checkpointing(
+        tiered,
+        gradient_checkpointing_kwargs={"use_reentrant": True},
+        direct_max_tokens=8192,
+        selective_max_tokens=16384,
+        high_max_tokens=49152,
+        high_max_layers=3,
+    )
+
+    x_base = torch.randn(1, seq_len, 4)
+    x_ref = x_base.clone().requires_grad_(True)
+    x_tiered = x_base.clone().requires_grad_(True)
+
+    loss_ref = ref(x_ref).pow(2).mean()
+    loss_ref.backward()
+
+    reset_checkpoint_scope_hits()
+    with patch("halo.models.gradient_checkpointing._is_direct_eligible_tensor", return_value=True):
+        loss_tiered = tiered(x_tiered).pow(2).mean()
+        assert active_recompute_scope() is None
+        loss_tiered.backward()
+        assert active_recompute_scope() is None
+
+    assert [layer.forward_calls for layer in tiered.layers] == expected_calls
+    assert get_checkpoint_scope_hits() == expected_hits
+
+    for layer, calls in zip(tiered.layers, expected_calls, strict=True):
+        if calls == 1:
+            assert layer.seen_scopes == [None]
+        else:
+            assert layer.seen_scopes == [False, True]
+
+    torch.testing.assert_close(loss_tiered, loss_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(x_tiered.grad, x_ref.grad, atol=0.0, rtol=0.0)
+    for p_tiered, p_ref in zip(tiered.parameters(), ref.parameters(), strict=True):
+        torch.testing.assert_close(p_tiered.grad, p_ref.grad, atol=0.0, rtol=0.0)
+
+
+def test_high_tier_gc_preserved_across_reenable_on_nemotron_h():
+    """TRL's gradient_checkpointing_enable() re-enable must preserve all 3 tiers and layer budget selection."""
+    from transformers import NemotronHConfig, NemotronHForCausalLM  # noqa: PLC0415
+
+    from tests.common.models import TINY_NEMOTRON_H_CONFIG  # noqa: PLC0415
+
+    torch.manual_seed(17)
+    cfg = NemotronHConfig(
+        **{
+            **TINY_NEMOTRON_H_CONFIG,
+            "num_hidden_layers": 4,
+            "layers_block_type": ["mamba", "moe", "moe", "attention"],
+            "attn_implementation": "eager",
+        }
+    )
+    ref = NemotronHForCausalLM(cfg).train()
+    tiered = copy.deepcopy(ref).train()
+
+    enable_scoped_gradient_checkpointing(ref, gradient_checkpointing_kwargs={"use_reentrant": True})
+    enable_scoped_gradient_checkpointing(
+        tiered,
+        gradient_checkpointing_kwargs={"use_reentrant": True},
+        direct_max_tokens=8,
+        selective_max_tokens=16,
+        high_max_tokens=48,
+        high_max_layers=2,
+    )
+
+    # Simulate TRL's re-enable: direct, selective, and high-tier budgeted thresholds must survive.
+    tiered.gradient_checkpointing_enable({"use_reentrant": True})
+    assert [getattr(layer._gradient_checkpointing_func, "_direct_max_tokens", 0) for layer in tiered.model.layers] == [
+        8,
+        8,
+        8,
+        8,
+    ]
+    assert [
+        getattr(layer._gradient_checkpointing_func, "_selective_max_tokens", 0) for layer in tiered.model.layers
+    ] == [0, 16, 16, 16]
+    # Budget=2 selects Attention (layer 3) + first MoE (layer 1), leaving MoE (layer 2) and Mamba (layer 0) at 0.
+    assert [getattr(layer._gradient_checkpointing_func, "_high_max_tokens", 0) for layer in tiered.model.layers] == [
+        0,
+        48,
+        0,
+        48,
+    ]
+
+    ids = torch.randint(4, cfg.vocab_size, (1, 32))
+    loss_ref = ref(input_ids=ids, labels=ids, use_cache=False).loss
+    loss_ref.backward()
+
+    reset_checkpoint_scope_hits()
+    with patch("halo.models.gradient_checkpointing._is_direct_eligible_tensor", return_value=True):
+        loss_tiered = tiered(input_ids=ids, labels=ids, use_cache=False).loss
+        loss_tiered.backward()
+
+    assert get_checkpoint_scope_hits() == {
+        "direct_hits": 0,
+        "selective_direct_hits": 0,
+        "high_direct_hits": 2,
+        "checkpoint_hits": 2,
+    }
+    assert active_recompute_scope() is None
+    assert torch.allclose(loss_tiered, loss_ref, atol=1e-6, rtol=0.0)
+    for (name, p_tiered), (_, p_ref) in zip(tiered.named_parameters(), ref.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_tiered.grad is None, name
+        else:
+            assert torch.allclose(p_tiered.grad, p_ref.grad, atol=1e-5, rtol=1e-5), name
+
+
+def test_high_tier_gc_does_not_activate_on_non_hybrid_models():
+    """Models without heavy Mamba layers must never activate selective or high-tier budgeted direct-grad."""
+    model = _HybridModel(
+        [
+            _HybridCheckpointedBlock(4, block_type="moe"),
+            _HybridCheckpointedBlock(4, block_type="attention"),
+            _HybridCheckpointedBlock(4, block_type="moe"),
+        ]
+    ).train()
+    model.gradient_checkpointing_enable({"use_reentrant": True})
+    assert (
+        install_recompute_scopes(
+            model,
+            direct_max_tokens=8192,
+            selective_max_tokens=16384,
+            high_max_tokens=49152,
+            high_max_layers=2,
+        )
+        == 3
+    )
+    assert [getattr(layer._gradient_checkpointing_func, "_selective_max_tokens", 0) for layer in model.layers] == [
+        0,
+        0,
+        0,
+    ]
+    assert [getattr(layer._gradient_checkpointing_func, "_high_max_tokens", 0) for layer in model.layers] == [0, 0, 0]
+
+
+def test_resolve_ep_high_gc_budget_env_and_vram_gates():
+    ep8 = SimpleNamespace(ep_size=8)
+    ep1 = SimpleNamespace(ep_size=1)
+    zero2 = SimpleNamespace(is_pp_mode=False, fsdp_reshard_after_forward=False)
+    zero3 = SimpleNamespace(is_pp_mode=False, fsdp_reshard_after_forward=True)
+    pp = SimpleNamespace(is_pp_mode=True, fsdp_reshard_after_forward=False)
+    b200 = SimpleNamespace(total_memory=180 * (1024**3))
+    h200 = SimpleNamespace(total_memory=140 * (1024**3))
+    h100 = SimpleNamespace(total_memory=80 * (1024**3))
+
+    with (
+        patch("halo.trainers.parallelism.ep_layers.torch.cuda.is_available", return_value=True),
+        patch("halo.trainers.parallelism.ep_layers.current_device", return_value=0),
+        patch("halo.trainers.parallelism.ep_layers.torch.cuda.get_device_properties", return_value=h200),
+        env_pinned("HALO_EP_ADAPTIVE_GC", "1"),
+        env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", ""),
+        env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", ""),
+    ):
+        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (49152, 10)
+        assert _resolve_ep_high_gc_budget(ep1, zero2, 8192, 16384) == (0, 0)
+        assert _resolve_ep_high_gc_budget(ep8, zero3, 8192, 16384) == (0, 0)
+        assert _resolve_ep_high_gc_budget(ep8, pp, 8192, 16384) == (0, 0)
+        assert _resolve_ep_high_gc_budget(ep8, zero2, 0, 0) == (0, 0)
+
+        with env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", "0"):
+            assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (0, 0)
+
+        with env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", "16384"):
+            assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (0, 0)
+
+        with env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", "0"):
+            assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (0, 0)
+
+        with env_pinned("HALO_EP_ADAPTIVE_GC", "0"):
+            assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (0, 0)
+
+        with (
+            env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", "32768"),
+            env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", "10"),
+        ):
+            assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (32768, 10)
+
+    with (
+        patch("halo.trainers.parallelism.ep_layers.torch.cuda.is_available", return_value=True),
+        patch("halo.trainers.parallelism.ep_layers.current_device", return_value=0),
+        patch("halo.trainers.parallelism.ep_layers.torch.cuda.get_device_properties", return_value=b200),
+        env_pinned("HALO_EP_ADAPTIVE_GC", "1"),
+        env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", ""),
+        env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", ""),
+    ):
+        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 24576) == (49152, 29)
+
+    with (
+        patch("halo.trainers.parallelism.ep_layers.torch.cuda.is_available", return_value=True),
+        patch("halo.trainers.parallelism.ep_layers.current_device", return_value=0),
+        patch("halo.trainers.parallelism.ep_layers.torch.cuda.get_device_properties", return_value=h100),
+        env_pinned("HALO_EP_ADAPTIVE_GC", "1"),
+        env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", ""),
+        env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", ""),
+    ):
+        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (0, 0)
 
 
 if __name__ == "__main__":
