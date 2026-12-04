@@ -279,6 +279,8 @@ def _configure_deepep_env(spans_domains: bool) -> None:
 class DeepEPBackend(ABC):
     """A dispatcher's transport: its claim on an arena and the four dispatch/combine ops."""
 
+    _is_legacy_v1: bool = False
+
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
         self._arena: _Arena | None = None
@@ -514,6 +516,7 @@ class _LegacyBackend(DeepEPBackend):
     """DeepEP V1 ``Buffer`` (CUDA IPC over NVLink), intranode only: a token-count-independent chunked
     pipeline with no NVLink spin barrier, built once, no hidden padding."""
 
+    _is_legacy_v1: bool = True
     _arena: _LegacyArena | None
 
     def __init__(self, dispatcher: DeepEPDispatcher):

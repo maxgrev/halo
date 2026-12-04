@@ -110,9 +110,9 @@ def _resolve_ep_high_gc_budget(
     high_max_tokens = max(0, env_int("HALO_EP_HIGH_GC_MAX_TOKENS", 49152))
     if high_max_tokens <= max(direct_max_tokens, selective_max_tokens):
         return 0, 0
-    # With programmatic expandable_segments + pure-HBM memopt direct MoE FFN/shared MLP (async offload off by default
-    # on multi-rank EP), 20 non-heavy layers (6 Attn + 14 MoE) fit safely on 140 GiB H200 (all 29 on >=170 GiB B200).
-    default_layers = 29 if total_gib >= 170.0 else 20
+    # With programmatic expandable_segments + pure-HBM tiered memopt direct MoE FFN (bottom layers drop up_out on
+    # <170 GiB H200, keeping all 29 non-heavy layers direct with zero MoE checkpoint recompute spike).
+    default_layers = 29
     high_max_layers = max(0, env_int("HALO_EP_HIGH_GC_MAX_LAYERS", default_layers))
     if high_max_layers <= 0:
         return 0, 0

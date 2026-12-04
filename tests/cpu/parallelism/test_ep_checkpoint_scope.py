@@ -643,7 +643,7 @@ def test_scoped_checkpoint_func_high_tier_metadata_and_idempotency():
     ("seq_len", "expected_calls", "expected_hits"),
     [
         # Layers: [0:mamba, 1:moe, 2:moe, 3:attention, 4:mamba_mixer, 5:moe, 6:attn_mixer]
-        # high_max_layers=3 prioritizes ALL attention layers (3, 6) + first MoE layer (1).
+        # high_max_layers=3 prioritizes ALL attention layers (3, 6) + LAST MoE layer (5, back-loaded).
         # <= 8192: all 7 layers run direct-grad.
         (
             8192,
@@ -661,15 +661,15 @@ def test_scoped_checkpoint_func_high_tier_metadata_and_idempotency():
             [2, 1, 1, 1, 2, 1, 1],
             {"direct_hits": 0, "selective_direct_hits": 5, "high_direct_hits": 0, "checkpoint_hits": 2},
         ),
-        # 16385..49152: attention layers (3, 6) + first MoE (1) direct-grad; remaining MoE (2, 5) + Mamba (0, 4) GC'd.
+        # 16385..49152: attention layers (3, 6) + LAST MoE (5) direct-grad; remaining MoE (1, 2) + Mamba (0, 4) GC'd.
         (
             16385,
-            [2, 1, 2, 1, 2, 2, 1],
+            [2, 2, 2, 1, 2, 1, 1],
             {"direct_hits": 0, "selective_direct_hits": 0, "high_direct_hits": 3, "checkpoint_hits": 4},
         ),
         (
             49152,
-            [2, 1, 2, 1, 2, 2, 1],
+            [2, 2, 2, 1, 2, 1, 1],
             {"direct_hits": 0, "selective_direct_hits": 0, "high_direct_hits": 3, "checkpoint_hits": 4},
         ),
         # > 49152: all 7 layers run full 2-pass checkpointing.
@@ -777,11 +777,11 @@ def test_high_tier_gc_preserved_across_reenable_on_nemotron_h():
     assert [
         getattr(layer._gradient_checkpointing_func, "_selective_max_tokens", 0) for layer in tiered.model.layers
     ] == [0, 16, 16, 16]
-    # Budget=2 selects Attention (layer 3) + first MoE (layer 1), leaving MoE (layer 2) and Mamba (layer 0) at 0.
+    # Budget=2 selects Attention (layer 3) + LAST MoE (layer 2, back-loaded), leaving MoE (layer 1) and Mamba (layer 0).
     assert [getattr(layer._gradient_checkpointing_func, "_high_max_tokens", 0) for layer in tiered.model.layers] == [
         0,
-        48,
         0,
+        48,
         48,
     ]
 
@@ -855,7 +855,7 @@ def test_resolve_ep_high_gc_budget_env_and_vram_gates():
         env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", ""),
         env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", ""),
     ):
-        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (49152, 20)
+        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (49152, 29)
         assert _resolve_ep_high_gc_budget(ep1, zero2, 8192, 16384) == (0, 0)
         assert _resolve_ep_high_gc_budget(ep8, zero3, 8192, 16384) == (0, 0)
         assert _resolve_ep_high_gc_budget(ep8, pp, 8192, 16384) == (0, 0)

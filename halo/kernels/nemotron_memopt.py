@@ -31,6 +31,7 @@ _PINNED_HEADROOM = 1.15
 
 _MEMOPT_HITS: dict[str, int] = {
     "ffn_fwd": 0,
+    "ffn_recompute_up": 0,
     "ffn_offload": 0,
     "ffn_reload": 0,
     "ffn_prefetch": 0,
@@ -40,6 +41,7 @@ _MEMOPT_HITS: dict[str, int] = {
 }
 
 _OFFLOAD_LAYER_ORDER: dict[int, int] = {}
+_RECOMPUTE_UP_LAYER_ORDER: dict[int, int] = {}
 _D2H_STREAMS: dict[int, torch.cuda.Stream] = {}
 _H2D_STREAMS: dict[int, torch.cuda.Stream] = {}
 _ACTIVE_OFFLOADS: dict[int, list[weakref.ref[_OffloadHandle]]] = {}
@@ -57,11 +59,44 @@ def get_nemotron_memopt_hits() -> dict[str, int]:
 
 
 def reset_nemotron_memopt_hits() -> None:
-    """Zero memopt counters and clear the ordered offload-layer registry."""
+    """Zero memopt counters and clear the ordered offload and recompute-up layer registries."""
     for key in _MEMOPT_HITS:
         _MEMOPT_HITS[key] = 0
     with _STATE_LOCK:
         _OFFLOAD_LAYER_ORDER.clear()
+        _RECOMPUTE_UP_LAYER_ORDER.clear()
+
+
+def should_recompute_up_layer(layer_key: int, n_tokens: int) -> bool:
+    """Return True when ``_MemOptNemotronFFN`` should drop ``up_out`` (~1.02 GiB/layer at 49k) and recompute it
+    from ``sorted_tokens`` in backward.
+
+    Active above ``HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_MIN_TOKENS`` (default 16,384) on the first
+    ``HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS`` MoE layers (default 15 on <170 GiB H200, 0 on >=170 GiB B200),
+    keeping ``up_out`` resident on the highest-index layers that free first in backward.
+    """
+    if not nemotron_memopt_ffn_enabled():
+        return False
+    min_tokens = env_non_negative_int("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_MIN_TOKENS", 16384)
+    if n_tokens <= min_tokens:
+        return False
+    default_recompute = (
+        0
+        if (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024**3) >= 170.0
+        )
+        else 15
+    )
+    max_layers = env_non_negative_int("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", default_recompute)
+    if max_layers <= 0:
+        return False
+    with _STATE_LOCK:
+        rank = _RECOMPUTE_UP_LAYER_ORDER.get(layer_key)
+        if rank is None:
+            rank = len(_RECOMPUTE_UP_LAYER_ORDER)
+            _RECOMPUTE_UP_LAYER_ORDER[layer_key] = rank
+    return rank < max_layers
 
 
 def should_offload_layer(layer_key: int, n_tokens: int) -> bool:
@@ -380,6 +415,7 @@ class _MemOptNemotronFFN(torch.autograd.Function):
         output_dtype: torch.dtype,
         offload: bool,
         layer_key: int,
+        recompute_up: bool = False,
     ) -> torch.Tensor:
         offs = offs_i32.to(torch.int32)
         st = sorted_tokens.to(output_dtype)
@@ -399,10 +435,18 @@ class _MemOptNemotronFFN(torch.autograd.Function):
             del up_out
             ctx.save_for_backward(sorted_tokens, None, up_proj, down_proj, offs)
             ctx._offload_handle = handle
+            ctx.recompute_up = False
             _MEMOPT_HITS["ffn_offload"] += 1
+        elif recompute_up:
+            del up_out
+            ctx.save_for_backward(sorted_tokens, None, up_proj, down_proj, offs)
+            ctx._offload_handle = None
+            ctx.recompute_up = True
+            _MEMOPT_HITS["ffn_recompute_up"] += 1
         else:
             ctx.save_for_backward(sorted_tokens, up_out, up_proj, down_proj, offs)
             ctx._offload_handle = None
+            ctx.recompute_up = False
 
         _MEMOPT_HITS["ffn_fwd"] += 1
         return expert_out
@@ -426,12 +470,14 @@ class _MemOptNemotronFFN(torch.autograd.Function):
             else:
                 _pop_and_prefetch_prev(handle.dev_idx, handle, None)
                 handle.release()
-                return None, None, None, None, None, None, None
+                return None, None, None, None, None, None, None, None
 
         if not needs_any:
-            return None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None
 
         output_dtype = ctx.output_dtype
+        if ctx.recompute_up:
+            up_out = F.grouped_mm(sorted_tokens.to(output_dtype), up_proj.to(output_dtype), offs=offs)
         act_out = _relu2_fwd(up_out)
         grad_act, grad_down = grouped_mm_grads(
             act_out,
@@ -465,7 +511,7 @@ class _MemOptNemotronFFN(torch.autograd.Function):
         if grad_down is not None and grad_down.dtype != down_proj.dtype:
             grad_down = grad_down.to(down_proj.dtype)
 
-        return grad_sorted, grad_up, grad_down, None, None, None, None
+        return grad_sorted, grad_up, grad_down, None, None, None, None, None
 
 
 class _MemOptNemotronSharedMLP(torch.autograd.Function):
@@ -480,8 +526,15 @@ class _MemOptNemotronSharedMLP(torch.autograd.Function):
         down_weight: torch.Tensor,
         offload: bool,
         layer_key: int,
+        h_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        h = F.linear(hidden_states, up_weight)
+        if h_out is not None:
+            x_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+            w_up = up_weight if up_weight.dtype == x_2d.dtype else up_weight.to(x_2d.dtype)
+            torch.mm(x_2d, w_up.t(), out=h_out.view(-1, up_weight.shape[0]))
+            h = h_out
+        else:
+            h = F.linear(hidden_states, up_weight)
         a = _relu2_fwd(h)
         y = F.linear(a, down_weight)
         del a
@@ -518,10 +571,10 @@ class _MemOptNemotronSharedMLP(torch.autograd.Function):
             else:
                 _pop_and_prefetch_prev(handle.dev_idx, handle, None)
                 handle.release()
-                return None, None, None, None, None
+                return None, None, None, None, None, None
 
         if not needs_any:
-            return None, None, None, None, None
+            return None, None, None, None, None, None
 
         compute_dtype = h.dtype
         orig_shape = hidden_states.shape
@@ -552,7 +605,7 @@ class _MemOptNemotronSharedMLP(torch.autograd.Function):
                 if grad_x.dtype != hidden_states.dtype:
                     grad_x = grad_x.to(hidden_states.dtype)
 
-        return grad_x, grad_up_w, grad_down_w, None, None
+        return grad_x, grad_up_w, grad_down_w, None, None, None
 
 
 def nemotron_memopt_ffn(
@@ -564,8 +617,9 @@ def nemotron_memopt_ffn(
     *,
     offload: bool = False,
     layer_key: int = 0,
+    recompute_up: bool = False,
 ) -> torch.Tensor:
-    """Memory-efficient direct-grad Nemotron MoE FFN (drops ``act_out``; optionally offloads ``up_out``)."""
+    """Memory-efficient direct-grad Nemotron MoE FFN (drops ``act_out``; optionally drops or offloads ``up_out``)."""
     if not nemotron_memopt_ffn_enabled():
         offs = offs_i32.to(torch.int32)
         up_out = grouped_mm(sorted_tokens.to(output_dtype), up_proj.to(output_dtype), offs=offs)
@@ -588,6 +642,7 @@ def nemotron_memopt_ffn(
         output_dtype,
         bool(offload),
         layer_key,
+        bool(recompute_up),
     )
 
 
@@ -598,6 +653,7 @@ def nemotron_memopt_shared_mlp(
     *,
     offload: bool = False,
     layer_key: int = 0,
+    h_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Memory-efficient direct-grad Nemotron bias-free ``relu2`` shared MLP (drops ``a = relu2(h)``)."""
     if not nemotron_memopt_ffn_enabled():
@@ -618,4 +674,5 @@ def nemotron_memopt_shared_mlp(
         down_weight,
         bool(offload),
         layer_key,
+        h_out,
     )

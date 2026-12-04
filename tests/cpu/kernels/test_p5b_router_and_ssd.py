@@ -24,6 +24,7 @@ from halo.kernels import nemotron_router
 from halo.kernels.nemotron_router import (
     _BF16SavedRouterLinear,
     _NemotronRouterLinear,
+    _TF32RouterLinear,
     can_use_nemotron_router_triton_gemm,
     get_nemotron_router_gemm_hits,
     get_nemotron_router_hits,
@@ -31,6 +32,7 @@ from halo.kernels.nemotron_router import (
     nemotron_router_bf16_save_enabled,
     nemotron_router_bf16_save_min_tokens,
     nemotron_router_precision,
+    nemotron_router_tf32_enabled,
     nemotron_router_triton_gemm_enabled,
     reset_nemotron_router_gemm_hits,
     reset_nemotron_router_hits,
@@ -457,6 +459,45 @@ def test_bf16_saved_router_linear_matches_stock_autograd(weight_dtype, monkeypat
 
     torch.testing.assert_close(y_got, y_ref, atol=0.0, rtol=0.0)
     assert f_got.grad.dtype == f_ref.grad.dtype and w_got.grad.dtype == w_ref.grad.dtype
+    torch.testing.assert_close(f_got.grad, f_ref.grad, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(w_got.grad, w_ref.grad, atol=0.0, rtol=0.0)
+
+
+def test_router_tf32_flag_and_linear_parity(monkeypatch):
+    """Wave 5C: ``nemotron_router_tf32_enabled`` respects env/SM gating and ``_TF32RouterLinear`` matches stock."""
+    monkeypatch.delenv("HALO_NEMOTRON_ROUTER_TF32", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_FUSED_ROUTER", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_KERNELS", raising=False)
+    monkeypatch.setattr(nemotron_router.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(nemotron_router.torch.cuda, "get_device_capability", lambda *a, **kw: (9, 0))
+    assert nemotron_router_tf32_enabled() is False
+    monkeypatch.setenv("HALO_NEMOTRON_ROUTER_TF32", "1")
+    assert nemotron_router_tf32_enabled() is True
+    monkeypatch.setenv("HALO_NEMOTRON_ROUTER_TF32", "0")
+    assert nemotron_router_tf32_enabled() is False
+    monkeypatch.setenv("HALO_NEMOTRON_ROUTER_TF32", "1")
+    monkeypatch.setattr(nemotron_router.torch.cuda, "get_device_capability", lambda *a, **kw: (7, 5))
+    assert nemotron_router_tf32_enabled() is False
+
+    # CPU functional parity for _TF32RouterLinear (restores is_available via monkeypatch undo).
+    monkeypatch.setattr(nemotron_router.torch.cuda, "is_available", lambda: False)
+    torch.manual_seed(_SEED)
+    T, H, E = 29, 64, 16
+    flat0 = torch.randn(T, H, dtype=torch.bfloat16)
+    weight0 = torch.randn(E, H, dtype=torch.bfloat16) * 0.1
+    grad_logits = torch.randn(T, E, dtype=torch.float32)
+
+    f_ref = flat0.clone().requires_grad_(True)
+    w_ref = weight0.clone().requires_grad_(True)
+    y_ref = F.linear(f_ref.float(), w_ref.float())
+    y_ref.backward(grad_logits)
+
+    f_got = flat0.clone().requires_grad_(True)
+    w_got = weight0.clone().requires_grad_(True)
+    y_got = _TF32RouterLinear.apply(f_got, w_got)
+    y_got.backward(grad_logits)
+
+    torch.testing.assert_close(y_got, y_ref, atol=0.0, rtol=0.0)
     torch.testing.assert_close(f_got.grad, f_ref.grad, atol=0.0, rtol=0.0)
     torch.testing.assert_close(w_got.grad, w_ref.grad, atol=0.0, rtol=0.0)
 

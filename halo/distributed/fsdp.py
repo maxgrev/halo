@@ -3,6 +3,7 @@ multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 in
 
 import functools
 import logging
+import weakref
 from collections.abc import Sequence
 from typing import Any
 
@@ -368,7 +369,7 @@ def _enable_async_forward_prefetch(group: FSDPParamGroup) -> None:
     orig_unshard = group.unshard
 
     def async_forward_unshard(async_op: bool = False):
-        if not async_op and group._training_state == TrainingState.FORWARD:
+        if not async_op and not is_bw() and group._training_state in (TrainingState.IDLE, TrainingState.FORWARD):
             async_op = True
         return orig_unshard(async_op)
 
@@ -427,6 +428,95 @@ def _gradient_divide_factors_and_op(
     return predivide_factor, postdivide_factor, reduce_op
 
 
+_ASYNC_RS_COMM_CTXS: list[weakref.ref] = []
+
+
+def _register_async_rs_comm_ctx(comm_ctx: Any) -> None:
+    target_id = id(comm_ctx)
+    live: list[weakref.ref] = []
+    seen = False
+    for ref in _ASYNC_RS_COMM_CTXS:
+        obj = ref()
+        if obj is not None:
+            live.append(ref)
+            if id(obj) == target_id:
+                seen = True
+    if not seen:
+        live.append(weakref.ref(comm_ctx))
+    _ASYNC_RS_COMM_CTXS[:] = live
+
+
+@torch.no_grad()
+def _finalize_async_rs_entry(entry: tuple[Any, ...]) -> None:
+    (
+        work,
+        rs_input,
+        rs_output,
+        fsdp_params,
+        padded_unsharded_sizes,
+        postdivide_factor,
+        orig_dtype,
+        world_size,
+    ) = entry
+    if work is not None:
+        work.wait()
+    del rs_input
+    _div_if_needed(rs_output, postdivide_factor)
+    rs_output = _to_dtype_if_needed(rs_output, orig_dtype)
+    flat_grad_offset = 0
+    for padded_unsharded_size, fsdp_param in zip(padded_unsharded_sizes, fsdp_params, strict=True):
+        new_sharded_grad = torch.as_strided(
+            rs_output,
+            size=fsdp_param.sharded_size,
+            stride=fsdp_param.contiguous_sharded_stride,
+            storage_offset=flat_grad_offset,
+        )
+        if fsdp_param.sharded_param.grad is not None:
+            assert isinstance(fsdp_param.sharded_param.grad, DTensor)
+            fsdp_param.sharded_param.grad._local_tensor += new_sharded_grad
+        else:
+            fsdp_param.sharded_param.grad = fsdp_param.to_sharded_dtensor(new_sharded_grad)
+        if not compiled_autograd_enabled():
+            for hook in (getattr(fsdp_param.sharded_param, "_post_accumulate_grad_hooks", {}) or {}).values():
+                hook(fsdp_param.sharded_param)
+        flat_grad_offset += padded_unsharded_size.numel() // world_size
+
+
+@torch.no_grad()
+def _drain_completed_async_rs(comm_ctx: Any) -> int:
+    """Finalize and release leading pending async ``reduce_scatter_tensor`` entries that have already completed."""
+    pending = getattr(comm_ctx, "_halo_pending_rs", None)
+    if not pending:
+        return 0
+    drained = 0
+    while pending:
+        work = pending[0][0]
+        if work is not None:
+            is_completed = getattr(work, "is_completed", None)
+            if not (callable(is_completed) and is_completed()):
+                break
+        entry = pending.pop(0)
+        _finalize_async_rs_entry(entry)
+        drained += 1
+    return drained
+
+
+def drain_completed_fsdp2_async_rs() -> int:
+    """Non-blocking drain of completed FSDP2 async ``reduce_scatter_tensor`` buffers across active comm contexts."""
+    if not _ASYNC_RS_COMM_CTXS:
+        return 0
+    drained = 0
+    live: list[weakref.ref] = []
+    for ref in list(_ASYNC_RS_COMM_CTXS):
+        comm_ctx = ref()
+        if comm_ctx is None:
+            continue
+        live.append(ref)
+        drained += _drain_completed_async_rs(comm_ctx)
+    _ASYNC_RS_COMM_CTXS[:] = live
+    return drained
+
+
 @torch.no_grad()
 def _flush_pending_async_rs(comm_ctx: Any) -> int:
     """Wait on every deferred async FSDP2 ``reduce_scatter_tensor`` on ``comm_ctx`` and write/accumulate sharded
@@ -436,38 +526,8 @@ def _flush_pending_async_rs(comm_ctx: Any) -> int:
         return 0
     entries = list(pending)
     pending.clear()
-    for (
-        work,
-        rs_input,
-        rs_output,
-        fsdp_params,
-        padded_unsharded_sizes,
-        postdivide_factor,
-        orig_dtype,
-        world_size,
-    ) in entries:
-        if work is not None:
-            work.wait()
-        del rs_input
-        _div_if_needed(rs_output, postdivide_factor)
-        rs_output = _to_dtype_if_needed(rs_output, orig_dtype)
-        flat_grad_offset = 0
-        for padded_unsharded_size, fsdp_param in zip(padded_unsharded_sizes, fsdp_params, strict=True):
-            new_sharded_grad = torch.as_strided(
-                rs_output,
-                size=fsdp_param.sharded_size,
-                stride=fsdp_param.contiguous_sharded_stride,
-                storage_offset=flat_grad_offset,
-            )
-            if fsdp_param.sharded_param.grad is not None:
-                assert isinstance(fsdp_param.sharded_param.grad, DTensor)
-                fsdp_param.sharded_param.grad._local_tensor += new_sharded_grad
-            else:
-                fsdp_param.sharded_param.grad = fsdp_param.to_sharded_dtensor(new_sharded_grad)
-            if not compiled_autograd_enabled():
-                for hook in (getattr(fsdp_param.sharded_param, "_post_accumulate_grad_hooks", {}) or {}).values():
-                    hook(fsdp_param.sharded_param)
-            flat_grad_offset += padded_unsharded_size.numel() // world_size
+    for entry in entries:
+        _finalize_async_rs_entry(entry)
     return len(entries)
 
 
@@ -576,17 +636,42 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
             rs_input_numel = sum(s.numel() for s in padded_unsharded_sizes)
             rs_output_numel = rs_input_numel // world_size
             rs_input = torch.empty((rs_input_numel,), dtype=reduce_dtype, device=group.device)
-            foreach_reduce_scatter_copy_in(unsharded_grads, rs_input, world_size)
-            unsharded_grads.clear()
-            _div_if_needed(rs_input, predivide_factor)
             rs_output = rs_input.new_empty((rs_output_numel,))
-            work = dist.reduce_scatter_tensor(
-                output=rs_output,
-                input=rs_input,
-                group=rs_pg,
-                op=reduce_op,
-                async_op=True,
+            rs_stream = (
+                getattr(comm_ctx, "reduce_scatter_stream", None)
+                if group.device.type == "cuda" and env_flag("HALO_FSDP_ASYNC_RS_COPY_STREAM", True)
+                else None
             )
+            if rs_stream is not None:
+                cur_stream = group.device_handle.current_stream()
+                rs_stream.wait_stream(cur_stream)
+                for grad in unsharded_grads:
+                    grad.record_stream(rs_stream)
+                rs_input.record_stream(rs_stream)
+                rs_output.record_stream(rs_stream)
+                with group.device_handle.stream(rs_stream):
+                    foreach_reduce_scatter_copy_in(unsharded_grads, rs_input, world_size)
+                    unsharded_grads.clear()
+                    _div_if_needed(rs_input, predivide_factor)
+                    work = dist.reduce_scatter_tensor(
+                        output=rs_output,
+                        input=rs_input,
+                        group=rs_pg,
+                        op=reduce_op,
+                        async_op=True,
+                    )
+            else:
+                foreach_reduce_scatter_copy_in(unsharded_grads, rs_input, world_size)
+                unsharded_grads.clear()
+                _div_if_needed(rs_input, predivide_factor)
+                work = dist.reduce_scatter_tensor(
+                    output=rs_output,
+                    input=rs_input,
+                    group=rs_pg,
+                    op=reduce_op,
+                    async_op=True,
+                )
+            _register_async_rs_comm_ctx(comm_ctx)
             pending = getattr(comm_ctx, "_halo_pending_rs", None)
             if pending is None:
                 pending = []
@@ -786,6 +871,8 @@ def apply_fsdp2_per_layer(
                     unit_roots[i].set_modules_to_backward_prefetch([unit_roots[i - 1]])
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
+        if explicit_prefetch and unit_roots:
+            _set_forward_prefetch(embed_backbone, [unit_roots[0]], async_prefetch=async_prefetch)
         if model is not embed_backbone and device_type == "cuda" and env_flag("HALO_FSDP_SHARD_LM_HEAD", True):
             lm_head = _find_untied_lm_head(model, embed_backbone, root_reserved, ignored_params)
             if lm_head is not None:

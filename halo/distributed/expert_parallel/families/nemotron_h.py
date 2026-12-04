@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from halo.distributed.expert_parallel.moe_layer.grad_sync import register_side_compute_stream
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.env import env_flag, env_non_negative_int
 from halo.kernels import moe_permute
@@ -18,6 +19,7 @@ from halo.kernels.nemotron_memopt import (
     nemotron_memopt_ffn_enabled,
     nemotron_memopt_shared_mlp,
     should_offload_layer,
+    should_recompute_up_layer,
 )
 from halo.kernels.nemotron_router import can_use_nemotron_router, nemotron_fused_route
 from halo.models.gradient_checkpointing import active_recompute_scope
@@ -334,7 +336,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                     self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
                 )
                 layer_key = id(self)
-                offload = should_offload_layer(layer_key, getattr(self, "_pre_dispatch_tokens", 0))
+                n_tok = getattr(self, "_pre_dispatch_tokens", 0)
+                offload = should_offload_layer(layer_key, n_tok)
+                recompute_up = False if offload else should_recompute_up_layer(layer_key, n_tok)
                 expert_out = nemotron_memopt_ffn(
                     sorted_tokens,
                     self.up_proj,
@@ -343,6 +347,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                     output_dtype,
                     offload=offload,
                     layer_key=layer_key,
+                    recompute_up=recompute_up,
                 )
                 wire_padded_cols = self._wire_padded_cols(tokens.shape[-1])
                 if wire_padded_cols and getattr(moe_permute.MoEWeightedUnpermute, "_supports_wire_pad", False):
@@ -427,12 +432,16 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 and self._should_use_memopt_ffn()
                 and _is_replayable_shared_mlp(shared)
             ):
+                prealloc_h = getattr(self, "_prealloc_shared_h", None)
+                if prealloc_h is not None:
+                    self._prealloc_shared_h = None
                 return nemotron_memopt_shared_mlp(
                     hidden_states,
                     shared.up_proj.weight,
                     shared.down_proj.weight,
                     offload=False,
                     layer_key=id(self),
+                    h_out=prealloc_h,
                 )
             return super()._shared_expert_output(hidden_states)
         if not scope.grad_enabled or not self._can_scope_replay() or not _is_replayable_shared_mlp(shared):
@@ -466,6 +475,15 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             slot["y"],
         )
 
+    def _should_overlap_shared(self, flat: torch.Tensor) -> bool:
+        if not flat.is_cuda:
+            return False
+        backend = getattr(getattr(self, "dispatcher", None), "backend", None)
+        default_on = bool(getattr(backend, "_is_legacy_v1", False)) and getattr(
+            self, "_pre_dispatch_tokens", 0
+        ) <= env_non_negative_int("HALO_NEMOTRON_SHARED_OVERLAP_MAX_TOKENS", 65536)
+        return env_flag("HALO_NEMOTRON_SHARED_OVERLAP", default_on)
+
     def _dispatch_compute_combine_shared(
         self,
         flat: torch.Tensor,
@@ -475,15 +493,38 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         orig_shape: torch.Size,
         shared_fn: Callable[[], torch.Tensor] | None,
     ) -> torch.Tensor:
-        if shared_fn is not None and flat.is_cuda and env_flag("HALO_NEMOTRON_SHARED_OVERLAP", False):
+        if shared_fn is not None and self._should_overlap_shared(flat):
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _nemotron_shared_streams:
                 _nemotron_shared_streams[idx] = torch.cuda.Stream(device=idx)
             side = _nemotron_shared_streams[idx]
+            register_side_compute_stream(idx, side)
             current = torch.cuda.current_stream()
+
+            # Pre-allocate persistent shared MLP activation on current_stream to prevent cross-stream
+            # caching-allocator pool trapping at large batch sizes (e.g. 49k tokens).
+            shared_mod = getattr(self, self._shared_expert_attr, None)
+            if (
+                active_recompute_scope() is None
+                and self.training
+                and torch.is_grad_enabled()
+                and self._should_use_memopt_ffn()
+                and _is_replayable_shared_mlp(shared_mod)
+            ):
+                h_buf = torch.empty(
+                    (*orig_shape[:-1], shared_mod.up_proj.weight.shape[0]),
+                    device=flat.device,
+                    dtype=flat.dtype,
+                )
+                h_buf.record_stream(side)
+                self._prealloc_shared_h = h_buf
+
             side.wait_stream(current)
-            with torch.cuda.stream(side):
-                shared = shared_fn()
+            try:
+                with torch.cuda.stream(side):
+                    shared = shared_fn()
+            finally:
+                self._prealloc_shared_h = None
             routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
             current.wait_stream(side)
             shared.record_stream(current)

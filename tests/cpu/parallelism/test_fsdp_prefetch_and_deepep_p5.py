@@ -326,12 +326,25 @@ def test_fsdp2_async_forward_prefetch_flag_and_unshard_behavior(single_rank_mesh
     g1.wait_for_unshard()
     g1.reshard()
 
-    # Outside FORWARD (e.g. IDLE), explicit unshard(False) stays synchronous.
+    # Wave 5C: IDLE outside backward also promotes to async_op=True (prefetched next unit is IDLE during prev forward).
     seen_async_ops.clear()
+    g1.unshard(False)
+    assert seen_async_ops == [True]
+    g1.wait_for_unshard()
+    g1.reshard()
+
+    # Inside backward (is_bw() == True), explicit unshard(False) stays synchronous.
+    seen_async_ops.clear()
+    monkeypatch.setattr(fsdp_mod, "is_bw", lambda: True)
     g1.unshard(False)
     assert seen_async_ops == [False]
     g1.wait_for_unshard()
     g1.reshard()
+    monkeypatch.setattr(fsdp_mod, "is_bw", lambda: False)
+
+    # Verify embed_backbone forward-prefetches unit0.
+    embed_state = model.model._get_fsdp_state()
+    assert list(embed_state._states_to_forward_prefetch) == [unit0._get_fsdp_state()]
 
 
 class _TrackingRSWork:
@@ -839,6 +852,64 @@ def test_launch_dp_grad_bucket_drains_completed_reductions_eagerly(monkeypatch):
     assert torch.equal(p0.grad, torch.full((4,), 1.0, dtype=torch.bfloat16))
     assert torch.equal(p1.grad, torch.full((4,), 3.0, dtype=torch.bfloat16))
     assert torch.equal(p2.grad, torch.full((4,), 5.0, dtype=torch.bfloat16))
+
+
+def test_drain_completed_fsdp2_async_rs_frees_completed_only(single_rank_mesh, monkeypatch):
+    """Wave 5C: ``drain_completed_fsdp2_async_rs`` finalizes completed entries and releases ``rs_input`` without
+    blocking on incomplete entries."""
+    model = _tiny_qwen(num_layers=4, tie_word_embeddings=False).train()
+    policy = fsdp_mod.mixed_precision_policy(torch.float32, fp32_reduce=True, cast_forward_inputs=True)
+    fsdp_mod.apply_fsdp2_per_layer(
+        model,
+        single_rank_mesh,
+        policy,
+        reshard_after_forward=False,
+        ignored_params=fsdp_mod.IdentityParamSet(),
+        layers_per_unit=2,
+    )
+    groups = fsdp_mod.fsdp2_param_groups(model)
+    for group in groups:
+        fsdp_mod._install_async_reduce_scatter(group)
+
+    ids = torch.randint(0, 64, (1, 6))
+    model(input_ids=ids).logits.float().square().mean().backward()
+    fsdp_mod.complete_fsdp2_post_backward(groups)
+
+    g0 = model.model.layers[0]._get_fsdp_state()._fsdp_param_group
+    comm_ctx = g0.comm_ctx
+    g0.unshard()
+    g0.wait_for_unshard()
+    for p in g0.fsdp_params:
+        p.unsharded_param.grad = torch.ones_like(p.unsharded_param)
+
+    work_holder: list[_CompletableWork] = []
+    ref_holder: list[weakref.ref] = []
+
+    def fake_rs(output, input, op=dist.ReduceOp.SUM, group=None, async_op=False):
+        output.copy_(input)
+        w = _CompletableWork(completed=False)
+        work_holder.append(w)
+        ref_holder.append(weakref.ref(input))
+        return w
+
+    monkeypatch.setattr(fsdp_mod.dist, "reduce_scatter_tensor", fake_rs)
+    g0._training_state = TrainingState.PRE_BACKWARD
+    g0.post_backward()
+
+    # Incomplete work must NOT be drained.
+    assert fsdp_mod.drain_completed_fsdp2_async_rs() == 0
+    assert not work_holder[0].waited
+    gc.collect()
+    assert ref_holder[0]() is not None
+
+    # Once completed, drain finalizes it and makes rs_input collectable.
+    work_holder[0].completed = True
+    assert fsdp_mod.drain_completed_fsdp2_async_rs() == 1
+    assert work_holder[0].waited
+    assert comm_ctx._halo_pending_rs == []
+    gc.collect()
+    assert ref_holder[0]() is None
+    fsdp_mod.reject_unfinished_fsdp2_backward(groups)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,13 @@ _PENDING_LAYERS: list[Any] = []
 _OUTER_FLUSH_TASK_ID: int | None = None
 # Direct-backward flush callback guard when no outer checkpoint recompute armed one.
 _FLUSH_CALLBACK_QUEUED: bool = False
+# Registered side compute streams (e.g. shared-expert overlap) that must sync before bucketing replicated grads.
+_SIDE_COMPUTE_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def register_side_compute_stream(dev_idx: int, stream: torch.cuda.Stream) -> None:
+    """Register a side compute stream whose replicated-param grads must be synchronized before DP all-reduce."""
+    _SIDE_COMPUTE_STREAMS[dev_idx] = stream
 
 
 def ep_async_dp_grad_sync_enabled() -> bool:
@@ -94,7 +101,11 @@ def _scatter_reduced_buffer(work: Any, flat_buf: torch.Tensor, params: list[torc
 
 
 def _drain_completed_dp_grad_reductions() -> int:
-    """Scatter any leading in-flight DP-average reductions whose async work has already completed."""
+    """Scatter any leading in-flight DP-average reductions whose async work has already completed, and opportunistically
+    drain completed FSDP2 async reduce-scatter buffers to release HBM mid-backward."""
+    from halo.distributed.fsdp import drain_completed_fsdp2_async_rs  # noqa: PLC0415
+
+    drain_completed_fsdp2_async_rs()
     drained = 0
     while _PENDING_DP_GRAD_REDUCTIONS:
         work = _PENDING_DP_GRAD_REDUCTIONS[0][0]
@@ -118,6 +129,27 @@ def _launch_dp_grad_bucket(
     ready_params = [p for p in params if p.grad is not None]
     if not ready_params:
         return
+    first_grad = ready_params[0].grad
+    if first_grad is not None and first_grad.is_cuda:
+        dev = first_grad.device
+        dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        side = _SIDE_COMPUTE_STREAMS.get(dev_idx)
+        if side is not None:
+            default = torch.cuda.default_stream(dev)
+            default.wait_stream(side)
+            cur = torch.cuda.current_stream(dev)
+            if cur != default:
+                default.wait_stream(cur)
+            with torch.cuda.stream(default):
+                for p in ready_params:
+                    if p.grad is not None:
+                        p.grad.record_stream(default)
+                flat_buf = torch.cat(
+                    [(p.grad.detach().float() if fp32 else p.grad.detach()).reshape(-1) for p in ready_params]
+                )
+                work = dist.all_reduce(flat_buf, op=dist.ReduceOp.SUM, group=group, async_op=True)
+            _PENDING_DP_GRAD_REDUCTIONS.append((work, flat_buf, ready_params, divisor))
+            return
     flat_buf = torch.cat([(p.grad.detach().float() if fp32 else p.grad.detach()).reshape(-1) for p in ready_params])
     work = dist.all_reduce(flat_buf, op=dist.ReduceOp.SUM, group=group, async_op=True)
     _PENDING_DP_GRAD_REDUCTIONS.append((work, flat_buf, ready_params, divisor))

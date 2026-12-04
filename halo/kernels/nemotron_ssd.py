@@ -42,6 +42,11 @@ def nemotron_gated_norm_enabled() -> bool:
     return env_flag("HALO_NEMOTRON_GATED_NORM", True) and nemotron_kernels_enabled()
 
 
+def nemotron_gated_norm_bwd_v2_enabled() -> bool:
+    """Opt-in (default False): 1x H200 calibration measured 0.84-0.90x vs V1 due to register pressure."""
+    return env_flag("HALO_NEMOTRON_GATED_NORM_BWD_V2", False) and nemotron_gated_norm_enabled()
+
+
 def nemotron_ssd_bf16_dot_enabled() -> bool:
     return env_flag("HALO_NEMOTRON_SSD_BF16_DOT", True)
 
@@ -259,6 +264,87 @@ def _norm_gated_bwd_kernel(
     tl.store(dw_ptr + i_s * stride_dw_row + ig * D_G + cols, dw_acc, mask=mask)
 
 
+@triton.jit(do_not_specialize=["T_TOTAL", "BS"])
+def _norm_gated_bwd_v2_kernel(
+    x_ptr,
+    g_ptr,
+    w_ptr,
+    rstd_ptr,
+    dy_ptr,
+    dx_ptr,
+    dg_ptr,
+    dw_ptr,
+    stride_dw_row,
+    T_TOTAL,
+    BS,
+    D: tl.constexpr,
+    G: tl.constexpr,
+    D_G: tl.constexpr,
+    BD: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    HAS_GATE: tl.constexpr,
+    EXACT_BD: tl.constexpr,
+):
+    """Vectorized multi-row contiguous-2D backward kernel for grouped gated RMSNorm."""
+    i_s = tl.program_id(0).to(tl.int64)
+    ig = tl.program_id(1).to(tl.int64)
+
+    cols = tl.max_contiguous(tl.multiple_of(tl.arange(0, BD), 8), 8)
+    mask_c = cols < D_G
+    g_col_off = ig * D_G + cols
+
+    if EXACT_BD:
+        w = tl.load(w_ptr + g_col_off).to(tl.float32)
+    else:
+        w = tl.load(w_ptr + g_col_off, mask=mask_c, other=0.0).to(tl.float32)
+    dw_acc = tl.zeros([BD], dtype=tl.float32)
+
+    row_start = i_s * BS
+    row_end = tl.minimum(row_start + BS, T_TOTAL)
+    r_offs_local = tl.arange(0, BLOCK_R)
+    inv_dg = 1.0 / D_G
+
+    for row_base in range(row_start, row_end, BLOCK_R):
+        rows = row_base + r_offs_local
+        mask_r = rows < row_end
+        ptrs_2d = rows[:, None].to(tl.int64) * D + g_col_off[None, :]
+        mask_2d = mask_r[:, None] if EXACT_BD else (mask_r[:, None] & mask_c[None, :])
+
+        x_val = tl.load(x_ptr + ptrs_2d, mask=mask_2d, other=0.0).to(tl.float32)
+        dy_val = tl.load(dy_ptr + ptrs_2d, mask=mask_2d, other=0.0).to(tl.float32)
+        rstd = tl.load(rstd_ptr + rows.to(tl.int64) * G + ig, mask=mask_r, other=0.0)[:, None]
+
+        if HAS_GATE:
+            g_val = tl.load(g_ptr + ptrs_2d, mask=mask_2d, other=0.0).to(tl.float32)
+            sig = tl.sigmoid(g_val)
+            silu_g = g_val * sig
+            u = x_val * silu_g
+        else:
+            sig = 0.0
+            silu_g = 1.0
+            u = x_val
+
+        xhat = u * rstd
+        wdy = dy_val * w[None, :]
+        c1 = tl.sum(xhat * wdy, axis=1) * inv_dg
+        du = (wdy - xhat * c1[:, None]) * rstd
+        dw_acc += tl.sum(dy_val * xhat, axis=0)
+
+        if HAS_GATE:
+            dsilu = sig * (1.0 + g_val * (1.0 - sig))
+            dx_val = du * silu_g
+            dg_val = du * x_val * dsilu
+            tl.store(dg_ptr + ptrs_2d, dg_val, mask=mask_2d)
+        else:
+            dx_val = du
+        tl.store(dx_ptr + ptrs_2d, dx_val, mask=mask_2d)
+
+    if EXACT_BD:
+        tl.store(dw_ptr + i_s * stride_dw_row + g_col_off, dw_acc)
+    else:
+        tl.store(dw_ptr + i_s * stride_dw_row + g_col_off, dw_acc, mask=mask_c)
+
+
 @triton.jit(do_not_specialize=["N_ROWS", "stride_row"])
 def _reduce_rows_to_dtype_kernel(
     part_ptr,
@@ -374,41 +460,76 @@ class _FusedNemotronRMSNormGated(torch.autograd.Function):
         dg = torch.empty((B, S, D), device=x3.device, dtype=g3.dtype) if g3 is not None else None
         if T_total > 0 and D > 0:
             BD = triton.next_power_of_2(ctx.group_size)
-            num_warps = min(max(BD // 128, 2), 8)
             sm_count = _get_sm_count(x3.device)
-            ns = max(1, min(T_total, math.ceil(sm_count * 2 / G)))
-            bs = triton.cdiv(T_total, ns)
-            dw_partial = torch.empty((ns, D), device=x3.device, dtype=torch.float32)
-            _norm_gated_bwd_kernel[(ns, G)](
-                x3,
-                g3 if g3 is not None else x3,
-                weight_c,
-                rstd,
-                dy3,
-                dx,
-                dg if dg is not None else dx,
-                dw_partial,
-                x3.stride(0),
-                x3.stride(1),
-                g3.stride(0) if g3 is not None else 0,
-                g3.stride(1) if g3 is not None else 0,
-                dy3.stride(0),
-                dy3.stride(1),
-                dx.stride(0),
-                dx.stride(1),
-                dg.stride(0) if dg is not None else 0,
-                dg.stride(1) if dg is not None else 0,
-                dw_partial.stride(0),
-                B,
-                S,
-                T_total,
-                bs,
-                G=G,
-                D_G=ctx.group_size,
-                BD=BD,
-                HAS_GATE=g3 is not None,
-                num_warps=num_warps,
+            use_v2 = (
+                nemotron_gated_norm_bwd_v2_enabled()
+                and ctx.group_size % 8 == 0
+                and x3.is_contiguous()
+                and dy3.is_contiguous()
+                and (g3 is None or g3.is_contiguous())
             )
+            if use_v2:
+                block_r = 4
+                num_warps = min(max(BD // 64, 4), 8)
+                ns = max(1, min(triton.cdiv(T_total, block_r), math.ceil(sm_count * 4 / G)))
+                bs = triton.cdiv(triton.cdiv(T_total, ns), block_r) * block_r
+                dw_partial = torch.empty((ns, D), device=x3.device, dtype=torch.float32)
+                _norm_gated_bwd_v2_kernel[(ns, G)](
+                    x3,
+                    g3 if g3 is not None else x3,
+                    weight_c,
+                    rstd,
+                    dy3,
+                    dx,
+                    dg if dg is not None else dx,
+                    dw_partial,
+                    dw_partial.stride(0),
+                    T_total,
+                    bs,
+                    D=D,
+                    G=G,
+                    D_G=ctx.group_size,
+                    BD=BD,
+                    BLOCK_R=block_r,
+                    HAS_GATE=g3 is not None,
+                    EXACT_BD=(ctx.group_size == BD),
+                    num_warps=num_warps,
+                )
+            else:
+                num_warps = min(max(BD // 128, 2), 8)
+                ns = max(1, min(T_total, math.ceil(sm_count * 2 / G)))
+                bs = triton.cdiv(T_total, ns)
+                dw_partial = torch.empty((ns, D), device=x3.device, dtype=torch.float32)
+                _norm_gated_bwd_kernel[(ns, G)](
+                    x3,
+                    g3 if g3 is not None else x3,
+                    weight_c,
+                    rstd,
+                    dy3,
+                    dx,
+                    dg if dg is not None else dx,
+                    dw_partial,
+                    x3.stride(0),
+                    x3.stride(1),
+                    g3.stride(0) if g3 is not None else 0,
+                    g3.stride(1) if g3 is not None else 0,
+                    dy3.stride(0),
+                    dy3.stride(1),
+                    dx.stride(0),
+                    dx.stride(1),
+                    dg.stride(0) if dg is not None else 0,
+                    dg.stride(1) if dg is not None else 0,
+                    dw_partial.stride(0),
+                    B,
+                    S,
+                    T_total,
+                    bs,
+                    G=G,
+                    D_G=ctx.group_size,
+                    BD=BD,
+                    HAS_GATE=g3 is not None,
+                    num_warps=num_warps,
+                )
             if ctx.cast_free:
                 _KERNEL_HITS["gated_norm_fused_dw_reduce"] += 1
                 dw = torch.empty((D,), device=x3.device, dtype=weight_c.dtype)

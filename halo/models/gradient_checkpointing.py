@@ -291,7 +291,9 @@ def install_recompute_scopes(
             non_heavy = [m for m in checkpointed if not _is_heavy_checkpoint_layer(m)]
             attn_layers = [m for m in non_heavy if _is_attention_layer(m)]
             other_layers = [m for m in non_heavy if not _is_attention_layer(m)]
-            high_selected.update(id(m) for m in (attn_layers + other_layers)[:high_max_layers])
+            # Back-load MoE direct layers so highest-index layers free activations first during backward
+            # before any lower checkpointed MoE layer allocates recompute intermediates.
+            high_selected.update(id(m) for m in (attn_layers + list(reversed(other_layers)))[:high_max_layers])
         if high_mamba_max_layers > 0:
             heavy_layers = [m for m in checkpointed if _is_heavy_checkpoint_layer(m)]
             high_selected.update(id(m) for m in heavy_layers[:high_mamba_max_layers])

@@ -8,6 +8,7 @@ renormalization + scaling) and its analytical backward.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from contextlib import nullcontext
 
@@ -59,6 +60,41 @@ def nemotron_router_bf16_save_min_tokens() -> int:
     return env_non_negative_int("HALO_NEMOTRON_ROUTER_BF16_SAVE_MIN_TOKENS", 8192)
 
 
+def nemotron_router_tf32_enabled() -> bool:
+    """Opt-in (default False) TF32 Tensor-Core GEMM for BF16-input FP32 router projections on SM >= 8.0.
+
+    1x H200 calibration measured 0.98x at 4k and a top-k routing flip at 49k, so keep default OFF.
+    """
+    return (
+        env_flag("HALO_NEMOTRON_ROUTER_TF32", False)
+        and nemotron_router_enabled()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] >= 8
+    )
+
+
+@contextlib.contextmanager
+def _tf32_matmul_context(enabled: bool):
+    if not enabled or not torch.cuda.is_available():
+        yield
+        return
+    matmul_backend = torch.backends.cuda.matmul
+    if hasattr(matmul_backend, "fp32_precision"):
+        prev_prec = matmul_backend.fp32_precision
+        matmul_backend.fp32_precision = "tf32"
+        try:
+            yield
+        finally:
+            matmul_backend.fp32_precision = prev_prec
+    else:
+        prev_allow = matmul_backend.allow_tf32
+        matmul_backend.allow_tf32 = True
+        try:
+            yield
+        finally:
+            matmul_backend.allow_tf32 = prev_allow
+
+
 def nemotron_router_precision() -> str:
     """Precision mode for ``_NemotronRouterLinear``: ``tf32x3`` (default), ``tf32``, ``ieee``, or ``bf16``."""
     raw = env_str("HALO_NEMOTRON_ROUTER_PRECISION")
@@ -108,21 +144,22 @@ def reset_nemotron_router_bf16_save_hits() -> None:
 
 class _BF16SavedRouterLinear(torch.autograd.Function):
     """``F.linear(flat.float(), weight.float())`` that saves ``flat`` in its own dtype instead of the FP32 copy autograd
-    would keep (528 MB per MoE layer at 49k tokens). Backward re-casts it and runs the same cuBLAS FP32 GEMMs as the
-    stock autograd graph, then casts each gradient back to its input's dtype as ``ToCopyBackward`` does."""
+    would keep (528 MB per MoE layer at 49k tokens). Backward re-casts it and runs the same cuBLAS FP32 (or TF32
+    Tensor-Core) GEMMs as the stock autograd graph, then casts each gradient back to its input's dtype."""
 
     @staticmethod
-    def forward(ctx, flat: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-        with torch.amp.autocast("cuda", enabled=False):
+    def forward(ctx, flat: torch.Tensor, weight: torch.Tensor, use_tf32: bool = False) -> torch.Tensor:
+        with torch.amp.autocast("cuda", enabled=False), _tf32_matmul_context(use_tf32):
             logits = F.linear(flat.float(), weight.float())
         ctx.save_for_backward(flat, weight)
+        ctx.use_tf32 = bool(use_tf32)
         return logits
 
     @staticmethod
     def backward(ctx, grad_logits: torch.Tensor):
         flat, weight = ctx.saved_tensors
         grad_flat = grad_weight = None
-        with torch.amp.autocast("cuda", enabled=False):
+        with torch.amp.autocast("cuda", enabled=False), _tf32_matmul_context(ctx.use_tf32):
             grad = grad_logits.float()
             if ctx.needs_input_grad[0]:
                 grad_flat = grad.mm(weight.float())
@@ -132,6 +169,38 @@ class _BF16SavedRouterLinear(torch.autograd.Function):
                 grad_weight = grad.t().mm(flat.float())
                 if grad_weight.dtype != weight.dtype:
                     grad_weight = grad_weight.to(weight.dtype)
+        return grad_flat, grad_weight, None
+
+
+class _TF32RouterLinear(torch.autograd.Function):
+    """Small-batch router linear running both forward and backward in TF32 Tensor Cores while saving ``flat_f`` and
+    ``weight_f`` to avoid redundant backward BF16->FP32 recasts."""
+
+    @staticmethod
+    def forward(ctx, flat: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast("cuda", enabled=False), _tf32_matmul_context(True):
+            flat_f = flat.float()
+            weight_f = weight.float()
+            logits = F.linear(flat_f, weight_f)
+        ctx.save_for_backward(flat_f, weight_f)
+        ctx.flat_dtype = flat.dtype
+        ctx.weight_dtype = weight.dtype
+        return logits
+
+    @staticmethod
+    def backward(ctx, grad_logits: torch.Tensor):
+        flat_f, weight_f = ctx.saved_tensors
+        grad_flat = grad_weight = None
+        with torch.amp.autocast("cuda", enabled=False), _tf32_matmul_context(True):
+            grad = grad_logits.float()
+            if ctx.needs_input_grad[0]:
+                grad_flat = grad.mm(weight_f)
+                if grad_flat.dtype != ctx.flat_dtype:
+                    grad_flat = grad_flat.to(ctx.flat_dtype)
+            if ctx.needs_input_grad[1]:
+                grad_weight = grad.t().mm(flat_f)
+                if grad_weight.dtype != ctx.weight_dtype:
+                    grad_weight = grad_weight.to(ctx.weight_dtype)
         return grad_flat, grad_weight
 
 
@@ -782,7 +851,10 @@ def nemotron_fused_route(
             and (flat.requires_grad or weight.requires_grad)
         ):
             _ROUTER_BF16_SAVE_HITS += 1
-            logits = _BF16SavedRouterLinear.apply(flat, weight)
+            use_tf32 = nemotron_router_tf32_enabled() and flat.dtype == torch.bfloat16
+            logits = _BF16SavedRouterLinear.apply(flat, weight, use_tf32)
+        elif nemotron_router_tf32_enabled() and flat.dtype == torch.bfloat16:
+            logits = _TF32RouterLinear.apply(flat, weight)
         else:
             with torch.amp.autocast("cuda", enabled=False):
                 logits = F.linear(flat.float(), weight.float())
