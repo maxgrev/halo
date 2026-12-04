@@ -46,6 +46,12 @@ def env_flag(name: str, default: bool = False) -> bool:
     """Boolean env var, any case: ``1/true/yes/on`` → True, ``0/false/no/off`` → False, unset → ``default``. Any other
     value warns once per name and falls back to ``default``, so a typo cannot flip a default-on knob off."""
     raw = os.environ.get(name)
+    if raw is None or not raw:
+        return default
+    if raw == "1":
+        return True
+    if raw == "0":
+        return False
     if not _is_set(raw):
         return default
     value = parse_flag(raw)
@@ -64,6 +70,8 @@ def env_int(name: str, default: None) -> int | None: ...
 def env_int(name: str, default: int | None) -> int | None:
     """Integer env var; unset → ``default``, and a malformed value warns and falls back to it."""
     raw = os.environ.get(name)
+    if raw is None or not raw:
+        return default
     if _is_set(raw):
         try:
             return int(raw)
@@ -79,6 +87,8 @@ def env_float(name: str, default: None) -> float | None: ...
 def env_float(name: str, default: float | None) -> float | None:
     """Float env var; unset → ``default``, and a malformed value warns and falls back to it."""
     raw = os.environ.get(name)
+    if raw is None or not raw:
+        return default
     if _is_set(raw):
         try:
             return float(raw)

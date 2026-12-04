@@ -422,6 +422,61 @@ def gather_reduce_rows(
     return padded_gather_reduce(src, inv_map, weight)
 
 
+def gather_permute_forward_cuda(
+    tokens: torch.Tensor,
+    sorted_token_idx: torch.Tensor,
+    *,
+    active_n_ptr: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Gather ``tokens[sorted_token_idx]`` on CUDA without creating an autograd node."""
+    if (
+        tokens.is_cuda
+        and tokens.ndim == 2
+        and tokens.stride(-1) == 1
+        and tokens.shape[1] > 0
+        and sorted_token_idx.ndim == 1
+        and sorted_token_idx.numel() > 0
+        and moe_fused_wire_pad_enabled()
+    ):
+        idx = sorted_token_idx.contiguous()
+        n_dst = idx.shape[0]
+        hidden = tokens.shape[1]
+        out = torch.empty((n_dst, hidden), device=tokens.device, dtype=tokens.dtype)
+        has_active = active_n_ptr is not None
+        if moe_permute_v2_enabled() or has_active:
+            src_stride = tokens.stride(0)
+            grid = (min(n_dst, 1024) if has_active else n_dst, triton.cdiv(hidden, _BLOCK_H_V2))
+            _gather_permute_fwd_v2_kernel[grid](
+                tokens,
+                idx,
+                out,
+                active_n_ptr if has_active else idx,
+                n_dst,
+                hidden,
+                src_stride,
+                HAS_ACTIVE_N=has_active,
+                BLOCK_H=_BLOCK_H_V2,
+                ALIGNED8=(hidden % 8 == 0 and src_stride % 8 == 0),
+                num_warps=4,
+            )
+            _MOE_PERMUTE_HITS["v2_gather_fwd"] += 1
+        else:
+            grid = (n_dst, triton.cdiv(hidden, _BLOCK_H))
+            _gather_permute_fwd_kernel[grid](
+                tokens,
+                idx,
+                out,
+                n_dst,
+                hidden,
+                tokens.stride(0),
+                BLOCK_H=_BLOCK_H,
+                num_warps=8,
+            )
+        _MOE_PERMUTE_HITS["strided_gather_fwd"] += 1
+        return out
+    return tokens.index_select(0, sorted_token_idx)
+
+
 class MoEGatherPermute(torch.autograd.Function):
     """``sorted = tokens[sorted_token_idx]`` with an atomic-free gather-reduce backward over ``inv_map``."""
 
@@ -438,52 +493,7 @@ class MoEGatherPermute(torch.autograd.Function):
     ):
         ctx.save_for_backward(inv_map)
         ctx.wire_padded_cols = int(wire_padded_cols)
-        if (
-            tokens.is_cuda
-            and tokens.ndim == 2
-            and tokens.stride(-1) == 1
-            and tokens.shape[1] > 0
-            and sorted_token_idx.ndim == 1
-            and sorted_token_idx.numel() > 0
-            and moe_fused_wire_pad_enabled()
-        ):
-            idx = sorted_token_idx.contiguous()
-            n_dst = idx.shape[0]
-            hidden = tokens.shape[1]
-            out = torch.empty((n_dst, hidden), device=tokens.device, dtype=tokens.dtype)
-            has_active = active_n_ptr is not None
-            if moe_permute_v2_enabled() or has_active:
-                src_stride = tokens.stride(0)
-                grid = (min(n_dst, 1024) if has_active else n_dst, triton.cdiv(hidden, _BLOCK_H_V2))
-                _gather_permute_fwd_v2_kernel[grid](
-                    tokens,
-                    idx,
-                    out,
-                    active_n_ptr if has_active else idx,
-                    n_dst,
-                    hidden,
-                    src_stride,
-                    HAS_ACTIVE_N=has_active,
-                    BLOCK_H=_BLOCK_H_V2,
-                    ALIGNED8=(hidden % 8 == 0 and src_stride % 8 == 0),
-                    num_warps=4,
-                )
-                _MOE_PERMUTE_HITS["v2_gather_fwd"] += 1
-            else:
-                grid = (n_dst, triton.cdiv(hidden, _BLOCK_H))
-                _gather_permute_fwd_kernel[grid](
-                    tokens,
-                    idx,
-                    out,
-                    n_dst,
-                    hidden,
-                    tokens.stride(0),
-                    BLOCK_H=_BLOCK_H,
-                    num_warps=8,
-                )
-            _MOE_PERMUTE_HITS["strided_gather_fwd"] += 1
-            return out
-        return tokens.index_select(0, sorted_token_idx)
+        return gather_permute_forward_cuda(tokens, sorted_token_idx, active_n_ptr=active_n_ptr)
 
     @staticmethod
     def backward(ctx, grad_sorted):

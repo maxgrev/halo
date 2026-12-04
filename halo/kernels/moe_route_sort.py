@@ -167,6 +167,104 @@ def _unsort_weights_bwd_kernel(
     tl.store(grad_out_ptr + idx, val, mask=in_range)
 
 
+def counting_sort_forward_cuda(
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    *,
+    allow_nonlocal: bool = False,
+    zero_init_token_idx: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run the 3-launch CUDA counting sort without creating an autograd node.
+
+    Returns ``(sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest)``.
+    """
+    n_rows, top_k = experts.shape
+    device = experts.device
+    k_pad = triton.next_power_of_2(top_k)
+    rows = _BLOCK_SLOTS // k_pad
+    e_pad = triton.next_power_of_2(num_local_experts)
+    n_blocks = triton.cdiv(n_rows, rows)
+    fixed_cap = counts is None and bool(allow_nonlocal)
+    n_valid = n_rows * top_k if counts is None else sum(counts)
+    experts, weights = experts.contiguous(), weights.contiguous()
+    hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
+    shift = torch.empty_like(hist)
+    offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
+    ok = torch.empty(1, dtype=torch.int32, device=device)
+    dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
+    sorted_token_idx = (
+        torch.zeros(n_valid, dtype=torch.long, device=device)
+        if (fixed_cap and zero_init_token_idx)
+        else torch.empty(n_valid, dtype=torch.long, device=device)
+    )
+    sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
+    sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
+    inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
+    block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
+    _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
+    _scan_kernel[(1,)](
+        hist,
+        offs,
+        shift,
+        ok,
+        n_blocks,
+        num_local_experts,
+        n_valid,
+        E_PAD=e_pad,
+        CHUNK=max(1, _SCAN_TILE // e_pad),
+        ALLOW_CAP_BOUND=fixed_cap,
+    )
+    # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
+    torch._assert_async(
+        ok, NONLOCAL_EXPERT_ID_MESSAGE if (counts is None and not fixed_cap) else RECEIVE_COUNTS_DISAGREE
+    )
+    _place_kernel[(n_blocks,)](
+        experts,
+        weights,
+        shift,
+        dest,
+        sorted_token_idx,
+        sorted_weights,
+        sorted_expert_ids,
+        inv_map,
+        n_rows,
+        num_local_experts,
+        n_valid,
+        LANE_BITS=_LANE_BITS,
+        **block,
+    )
+    return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest
+
+
+def counting_sort_backward_cuda(
+    sorted_weights_grad: torch.Tensor,
+    dest: torch.Tensor,
+    weights_shape: torch.Size | tuple[int, ...],
+) -> torch.Tensor:
+    """Unsort routing weight gradients using the single-launch Triton kernel."""
+    if sorted_weights_grad.is_cuda and moe_fused_wire_pad_enabled():
+        n_slots = dest.numel()
+        grad_out = torch.empty(n_slots, dtype=sorted_weights_grad.dtype, device=sorted_weights_grad.device)
+        if n_slots > 0:
+            sorted_grad = sorted_weights_grad.contiguous()
+            n_valid = sorted_grad.shape[0]
+            _unsort_weights_bwd_kernel[(triton.cdiv(n_slots, _BLOCK_SLOTS),)](
+                sorted_grad,
+                dest.contiguous(),
+                grad_out,
+                n_slots,
+                n_valid,
+                BLOCK=_BLOCK_SLOTS,
+            )
+            global _UNSORT_WEIGHTS_BWD_HITS
+            _UNSORT_WEIGHTS_BWD_HITS += 1
+        return grad_out.view(weights_shape)
+    grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
+    return grad.view(weights_shape)
+
+
 class _CountingSort(torch.autograd.Function):
     """Only the gate weights carry a gradient, each slot's read back at its sorted position."""
 
@@ -179,58 +277,13 @@ class _CountingSort(torch.autograd.Function):
         counts: tuple[int, ...] | None,
         allow_nonlocal: bool = False,
     ):
-        n_rows, top_k = experts.shape
-        device = experts.device
-        k_pad = triton.next_power_of_2(top_k)
-        rows = _BLOCK_SLOTS // k_pad
-        e_pad = triton.next_power_of_2(num_local_experts)
-        n_blocks = triton.cdiv(n_rows, rows)
-        fixed_cap = counts is None and bool(allow_nonlocal)
-        n_valid = n_rows * top_k if counts is None else sum(counts)
-        experts, weights = experts.contiguous(), weights.contiguous()
-        hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
-        shift = torch.empty_like(hist)
-        offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
-        ok = torch.empty(1, dtype=torch.int32, device=device)
-        dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
-        sorted_token_idx = (
-            torch.zeros(n_valid, dtype=torch.long, device=device)
-            if fixed_cap
-            else torch.empty(n_valid, dtype=torch.long, device=device)
-        )
-        sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
-        sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
-        inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
-        block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
-        _scan_kernel[(1,)](
-            hist,
-            offs,
-            shift,
-            ok,
-            n_blocks,
-            num_local_experts,
-            n_valid,
-            E_PAD=e_pad,
-            CHUNK=max(1, _SCAN_TILE // e_pad),
-            ALLOW_CAP_BOUND=fixed_cap,
-        )
-        # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
-        torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if (counts is None and not fixed_cap) else RECEIVE_COUNTS_DISAGREE)
-        _place_kernel[(n_blocks,)](
+        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest = counting_sort_forward_cuda(
             experts,
             weights,
-            shift,
-            dest,
-            sorted_token_idx,
-            sorted_weights,
-            sorted_expert_ids,
-            inv_map,
-            n_rows,
             num_local_experts,
-            n_valid,
-            LANE_BITS=_LANE_BITS,
-            **block,
+            counts,
+            allow_nonlocal=allow_nonlocal,
+            zero_init_token_idx=True,
         )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
@@ -244,27 +297,7 @@ class _CountingSort(torch.autograd.Function):
         if sorted_weights_grad is None:
             return None, None, None, None, None
         (dest,) = ctx.saved_tensors
-        if sorted_weights_grad.is_cuda and moe_fused_wire_pad_enabled():
-            n_slots = dest.numel()
-            grad_out = torch.empty(n_slots, dtype=sorted_weights_grad.dtype, device=sorted_weights_grad.device)
-            if n_slots > 0:
-                sorted_grad = sorted_weights_grad.contiguous()
-                n_valid = sorted_grad.shape[0]
-                _unsort_weights_bwd_kernel[(triton.cdiv(n_slots, _BLOCK_SLOTS),)](
-                    sorted_grad,
-                    dest.contiguous(),
-                    grad_out,
-                    n_slots,
-                    n_valid,
-                    BLOCK=_BLOCK_SLOTS,
-                )
-                global _UNSORT_WEIGHTS_BWD_HITS
-                _UNSORT_WEIGHTS_BWD_HITS += 1
-            return grad_out.view(ctx.weights_shape), None, None, None, None
-        # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
-        # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
-        grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
-        return grad.view(ctx.weights_shape), None, None, None, None
+        return counting_sort_backward_cuda(sorted_weights_grad, dest, ctx.weights_shape), None, None, None, None
 
 
 # Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs

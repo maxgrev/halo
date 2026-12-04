@@ -481,7 +481,9 @@ def test_resolve_ep_high_budgets_h200_b200_and_kill_switches():
         env_pinned("HALO_EP_HIGH_MAMBA_MAX_LAYERS", ""),
     ):
         assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (49152, 29)
-        assert _resolve_ep_high_mamba_budget(ep8, zero2, 49152) == 0
+        assert _resolve_ep_high_mamba_budget(ep8, zero2, 49152) == 23
+        with env_pinned("HALO_NEMOTRON_MAMBA_MEMOPT", "0"):
+            assert _resolve_ep_high_mamba_budget(ep8, zero2, 49152) == 0
         assert _resolve_ep_high_mamba_budget(ep1, zero2, 49152) == 0
         assert _resolve_ep_high_mamba_budget(ep8, zero3, 49152) == 0
         assert _resolve_ep_high_mamba_budget(ep8, pp, 49152) == 0
@@ -721,6 +723,34 @@ def test_wave5e_memopt_ffn_and_unpermute_cpu_parity_and_allow_nonlocal_sort(monk
     torch.testing.assert_close(sw_b.grad, sw_a.grad, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(up_b.grad, up_a.grad, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(dn_b.grad, dn_a.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_wave5f_mamba_memopt_mode_resolution(monkeypatch):
+    """Wave 5F: tiered Mamba-2 memopt selects 'full' <=16k, Mode A on last 5 layers (or 23 on B200) >16k, and Mode B
+    on bottom layers on <170 GiB GPUs."""
+    from halo.kernels.nemotron_mamba_memopt import (
+        nemotron_mamba_memopt_enabled,
+        resolve_mamba_memopt_mode,
+    )
+
+    monkeypatch.delenv("HALO_NEMOTRON_MAMBA_MEMOPT", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_MAMBA_MEMOPT_MIN_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", raising=False)
+    assert nemotron_mamba_memopt_enabled() is True
+
+    dev = torch.device("cpu")
+    assert resolve_mamba_memopt_mode(4096, 10, dev, vram_gib_override=141.0) == "full"
+    assert resolve_mamba_memopt_mode(16384, 10, dev, vram_gib_override=141.0) == "full"
+    # H200 (141 GiB) @ 49k: last 5 layers (rank_from_top 0..4) -> Mode A, bottom 18 (5..22) -> Mode B.
+    assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=141.0) == "recompute_conv_norm"
+    assert resolve_mamba_memopt_mode(49152, 4, dev, vram_gib_override=141.0) == "recompute_conv_norm"
+    assert resolve_mamba_memopt_mode(49152, 5, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
+    assert resolve_mamba_memopt_mode(49152, 22, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
+    # B200 (180 GiB) @ 49k: all 23 layers -> Mode A.
+    assert resolve_mamba_memopt_mode(49152, 22, dev, vram_gib_override=180.0) == "recompute_conv_norm"
+    # Env override to 0 forces all layers to Mode B.
+    monkeypatch.setenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", "0")
+    assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
 
 
 if __name__ == "__main__":

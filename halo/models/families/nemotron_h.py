@@ -25,6 +25,10 @@ from halo.kernels.fused_relu2 import (
     is_relu2_activation,
 )
 from halo.kernels.fused_rmsnorm_residual import fused_add_rmsnorm, fused_rmsnorm, fused_rmsnorm_enabled
+from halo.kernels.nemotron_mamba_memopt import (
+    can_use_nemotron_mamba_memopt,
+    nemotron_mamba_memopt_forward,
+)
 from halo.kernels.nemotron_ssd import (
     can_use_nemotron_ssd,
     fast_split3_last_dim,
@@ -300,6 +304,15 @@ def _can_use_mamba_zero_cat(
 
 
 def _mamba_mixer_zero_cat_forward(mixer: nn.Module, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+    if (
+        torch.is_grad_enabled()
+        and active_recompute_scope() is None
+        and env_flag("HALO_NEMOTRON_SSD_FUSE_A_LOG", True)
+        and can_use_nemotron_mamba_memopt(mixer)
+        and (not kwargs or (len(kwargs) == 1 and "seq_idx" in kwargs))
+    ):
+        return nemotron_mamba_memopt_forward(mixer, hidden_states, seq_idx=kwargs.get("seq_idx"))
+
     batch_size, seq_len, _ = hidden_states.shape
     dtype = hidden_states.dtype
 
@@ -991,6 +1004,15 @@ def _patch_model_forward() -> None:
             )
             layers = self.layers
             n_layers = len(layers)
+            if not getattr(self, "_halo_mamba_ranks_tagged", False):
+                mamba_rank = 0
+                for blk in reversed(layers):
+                    if _gc_mod._is_heavy_checkpoint_layer(blk):
+                        mixer = getattr(blk, "mixer", None)
+                        if mixer is not None:
+                            mixer._halo_mamba_rank_from_top = mamba_rank
+                            mamba_rank += 1
+                self._halo_mamba_ranks_tagged = True
             token_cache: dict[tuple[int, int] | None, int] = {}
             layer_fusable = [
                 _block_can_fuse_residual_norm(blk) and _block_will_run_direct(blk, hidden_states, token_cache)
@@ -1000,38 +1022,64 @@ def _patch_model_forward() -> None:
 
             pending_res: torch.Tensor | None = None
             pending_delta: torch.Tensor | None = None
+            has_layer_kwargs = bool(layer_kwargs)
             for layer_idx, mixer_block in enumerate(layers):
                 can_fuse_here = layer_fusable[layer_idx]
                 next_can_accept = layer_fusable[layer_idx + 1] if layer_idx + 1 < n_layers else norm_f_fusable
-                call_kwargs = layer_kwargs
+                prev_res_arg: torch.Tensor | None = None
+                defer_res_arg = False
                 if pending_res is not None:
                     if can_fuse_here:
                         block_input = pending_delta
-                        if next_can_accept:
-                            call_kwargs = {
-                                **layer_kwargs,
-                                "_halo_prev_residual": pending_res,
-                                "_halo_defer_residual": True,
-                            }
-                        else:
-                            call_kwargs = {**layer_kwargs, "_halo_prev_residual": pending_res}
+                        prev_res_arg = pending_res
+                        defer_res_arg = next_can_accept
                     else:
                         block_input = pending_res + pending_delta
                     pending_res = None
                     pending_delta = None
                 else:
                     block_input = hidden_states
-                    if can_fuse_here and next_can_accept:
-                        call_kwargs = {**layer_kwargs, "_halo_defer_residual": True}
+                    defer_res_arg = can_fuse_here and next_can_accept
 
-                out = mixer_block(
-                    block_input,
-                    attention_mask=causal_mask_mapping.get(mixer_block.block_type),
-                    position_ids=position_ids,
-                    cache=None,
-                    use_cache=False,
-                    **call_kwargs,
-                )
+                if prev_res_arg is not None or defer_res_arg:
+                    if has_layer_kwargs:
+                        out = mixer_block(
+                            block_input,
+                            attention_mask=causal_mask_mapping.get(mixer_block.block_type),
+                            position_ids=position_ids,
+                            cache=None,
+                            use_cache=False,
+                            _halo_prev_residual=prev_res_arg,
+                            _halo_defer_residual=defer_res_arg,
+                            **layer_kwargs,
+                        )
+                    else:
+                        out = mixer_block(
+                            block_input,
+                            attention_mask=causal_mask_mapping.get(mixer_block.block_type),
+                            position_ids=position_ids,
+                            cache=None,
+                            use_cache=False,
+                            _halo_prev_residual=prev_res_arg,
+                            _halo_defer_residual=defer_res_arg,
+                        )
+                elif has_layer_kwargs:
+                    out = mixer_block(
+                        block_input,
+                        attention_mask=causal_mask_mapping.get(mixer_block.block_type),
+                        position_ids=position_ids,
+                        cache=None,
+                        use_cache=False,
+                        **layer_kwargs,
+                    )
+                else:
+                    out = mixer_block(
+                        block_input,
+                        attention_mask=causal_mask_mapping.get(mixer_block.block_type),
+                        position_ids=position_ids,
+                        cache=None,
+                        use_cache=False,
+                    )
                 if isinstance(out, tuple) and len(out) == 2:
                     pending_res, pending_delta = out
                 else:

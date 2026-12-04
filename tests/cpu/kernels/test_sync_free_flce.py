@@ -334,6 +334,11 @@ def test_choose_slab_rows_fixed_cap_policy(monkeypatch):
     assert choose_slab_rows(1023, 131072, cuda_dev, elem_bytes=2) == (1023, 4096)
     # 8192x1 -> fixed 4096 cap (2 slabs reusing one 4096-row buffer).
     assert choose_slab_rows(8191, 131072, cuda_dev, elem_bytes=2) == (4096, 4096)
+    # 49k straggler (>8192 rows) on >=120 GiB GPU -> 8192-row large slab (halves FP32 d_weight passes).
+    assert choose_slab_rows(24576, 131072, cuda_dev, elem_bytes=2) == (8192, 8192)
+    monkeypatch.setenv("HALO_FLCE_LARGE_SLAB", "0")
+    assert choose_slab_rows(24576, 131072, cuda_dev, elem_bytes=2) == (4096, 4096)
+    monkeypatch.delenv("HALO_FLCE_LARGE_SLAB", raising=False)
     # Large vocab > 160k -> 2048 cap.
     assert choose_slab_rows(4095, 201088, cuda_dev, elem_bytes=2) == (2048, 2048)
     # Smaller GPU (< 75 GiB) -> 2048 cap.

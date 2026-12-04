@@ -1,0 +1,607 @@
+"""Single-autograd-node memory-optimized Nemotron-H Mamba-2 mixer with tiered HBM modes.
+
+Replaces 6 separate autograd nodes (``in_proj`` -> ``fast_split3_last_dim`` -> ``causal_conv1d_fn`` ->
+``nemotron_ssd_split_and_scan`` -> ``_FusedNemotronRMSNormGated`` -> ``out_proj``) with one fused
+``autograd.Function`` supporting three HBM modes:
+
+- ``"full"`` (``<= 16,384`` tokens, e.g. ``4096x1``): keeps all intermediates, zero extra recompute, eliminates
+  5 autograd nodes/layer (115 across 23 Mamba-2 layers) and eliminates ``_pack3_last_dim_kernel`` by writing
+  ``d_gate``, ``d_xbc``, and ``d_dt`` directly into ``d_proj``.
+- ``"recompute_conv_norm"`` (Mode A, last ``K_A`` layers at ``> 16,384`` tokens; default 5 on <170 GiB H200,
+  23 on >=170 GiB B200): drops ``conv_out`` (576 MiB) + ``norm_out`` (384 MiB) = -960 MiB/layer at 49k and
+  recomputes only those two cheap kernels (~0.84 ms) in backward.
+- ``"recompute_proj_conv_norm"`` (Mode B, remaining bottom layers at ``> 16,384`` tokens on <170 GiB H200):
+  also drops ``proj`` (966 MiB), saving only ``x`` + ``scan_3d`` + ``rstd`` (+0.376 GiB net over full checkpoint!)
+  while avoiding SSD scan recomputation and keeping all 23 Mamba-2 layers direct for fused ``Add+RMSNorm``.
+"""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import triton
+
+from halo.env import env_flag, env_non_negative_int
+from halo.kernels.nemotron_ssd import (
+    _KERNEL_HITS,
+    _norm_gated_backward_core,
+    _norm_gated_fwd_kernel,
+    _read_ssd_forward_flags,
+    _ssd_backward_core,
+    _ssd_forward_core,
+    nemotron_gated_norm_enabled,
+)
+
+_MAMBA_MEMOPT_HITS: dict[str, int] = {
+    "full": 0,
+    "recompute_conv_norm": 0,
+    "recompute_proj_conv_norm": 0,
+}
+
+_VRAM_GIB_CACHE: dict[int, float] = {}
+_CAUSAL_CONV1D_FUNCS: tuple | None = None
+_CAUSAL_CONV1D_PROBED = False
+
+
+def nemotron_mamba_memopt_enabled() -> bool:
+    """Single-node tiered memory-optimized Mamba-2 mixer."""
+    return env_flag("HALO_NEMOTRON_MAMBA_MEMOPT", True) and env_flag("HALO_NEMOTRON_KERNELS", True)
+
+
+def get_nemotron_mamba_memopt_hits() -> dict[str, int]:
+    return dict(_MAMBA_MEMOPT_HITS)
+
+
+def reset_nemotron_mamba_memopt_hits() -> None:
+    for k in _MAMBA_MEMOPT_HITS:
+        _MAMBA_MEMOPT_HITS[k] = 0
+
+
+def _get_causal_conv1d_funcs():
+    global _CAUSAL_CONV1D_FUNCS, _CAUSAL_CONV1D_PROBED
+    if not _CAUSAL_CONV1D_PROBED:
+        _CAUSAL_CONV1D_PROBED = True
+        try:
+            from causal_conv1d.causal_conv1d_interface import (  # noqa: PLC0415
+                causal_conv1d_bwd_function,
+                causal_conv1d_fwd_function,
+            )
+
+            _CAUSAL_CONV1D_FUNCS = (causal_conv1d_fwd_function, causal_conv1d_bwd_function)
+        except Exception:
+            _CAUSAL_CONV1D_FUNCS = None
+    return _CAUSAL_CONV1D_FUNCS
+
+
+def _device_vram_gib(device: torch.device) -> float:
+    if device.type != "cuda":
+        return 0.0
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _VRAM_GIB_CACHE.get(idx)
+    if cached is None:
+        cached = torch.cuda.get_device_properties(idx).total_memory / (1024.0**3)
+        _VRAM_GIB_CACHE[idx] = cached
+    return cached
+
+
+def resolve_mamba_memopt_mode(
+    n_tokens: int,
+    rank_from_top: int | None,
+    device: torch.device,
+    *,
+    vram_gib_override: float | None = None,
+) -> str:
+    """Choose ``'full'``, ``'recompute_conv_norm'`` (Mode A), or ``'recompute_proj_conv_norm'`` (Mode B)."""
+    min_tokens = env_non_negative_int("HALO_NEMOTRON_MAMBA_MEMOPT_MIN_TOKENS", 16384)
+    if n_tokens <= min_tokens:
+        return "full"
+    vram_gib = _device_vram_gib(device) if vram_gib_override is None else float(vram_gib_override)
+    default_mode_a = 23 if vram_gib >= 170.0 else 5
+    mode_a_layers = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", default_mode_a)
+    if rank_from_top is None or rank_from_top < mode_a_layers:
+        return "recompute_conv_norm"
+    return "recompute_proj_conv_norm"
+
+
+def _is_plain_bias_free_linear(mod: object) -> bool:
+    if type(mod) is not nn.Linear or mod.bias is not None:
+        return False
+    if mod._forward_hooks or mod._forward_pre_hooks or mod._backward_hooks or mod._backward_pre_hooks:
+        return False
+    return not (
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_backward_hooks
+        or nn.modules.module._global_backward_pre_hooks
+    )
+
+
+def can_use_nemotron_mamba_memopt(mixer: nn.Module) -> bool:
+    """True when ``mixer`` is a plain adapter-free NemotronHMamba2Mixer eligible for ``_FusedMemOptMamba2``."""
+    if not (nemotron_mamba_memopt_enabled() and nemotron_gated_norm_enabled()):
+        return False
+    if _get_causal_conv1d_funcs() is None:
+        return False
+    if not _is_plain_bias_free_linear(getattr(mixer, "in_proj", None)):
+        return False
+    if not _is_plain_bias_free_linear(getattr(mixer, "out_proj", None)):
+        return False
+    conv = getattr(mixer, "conv1d", None)
+    if type(conv) is not nn.Conv1d:
+        return False
+    if conv._forward_hooks or conv._forward_pre_hooks or conv._backward_hooks or conv._backward_pre_hooks:
+        return False
+    norm = getattr(mixer, "norm", None)
+    if norm is None or type(norm).__name__ != "NemotronHRMSNormGated":
+        return False
+    if norm._forward_hooks or norm._forward_pre_hooks or norm._backward_hooks or norm._backward_pre_hooks:
+        return False
+    return getattr(mixer, "activation", None) in ("silu", "swish")
+
+
+class _FusedMemOptMamba2(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_in: torch.Tensor,
+        conv_w: torch.Tensor,
+        conv_b: torch.Tensor | None,
+        a_log: torch.Tensor,
+        d_param: torch.Tensor,
+        dt_bias: torch.Tensor | None,
+        norm_w: torch.Tensor,
+        w_out: torch.Tensor,
+        seq_idx: torch.Tensor | None,
+        heads: int,
+        head_dim: int,
+        groups: int,
+        state_size: int,
+        group_size: int,
+        norm_eps: float,
+        dt_limit: tuple[float, float],
+        mode: str,
+    ) -> torch.Tensor:
+        conv_fwd_fn, _ = _get_causal_conv1d_funcs()
+        B, S, _ = x.shape
+        d_inner = heads * head_dim
+        gn = groups * state_size
+        conv_dim = d_inner + 2 * gn
+
+        proj = F.linear(x, w_in)
+        gate = proj[:, :, :d_inner]
+        xbc_in = proj[:, :, d_inner : d_inner + conv_dim]
+        dt = proj[:, :, d_inner + conv_dim :]
+
+        conv_w_2d = conv_w.squeeze(1)
+        if not conv_w_2d.is_contiguous():
+            conv_w_2d = conv_w_2d.contiguous()
+        conv_b_c = (conv_b if conv_b.is_contiguous() else conv_b.contiguous()) if conv_b is not None else None
+        seq_c = (seq_idx if seq_idx.is_contiguous() else seq_idx.contiguous()) if seq_idx is not None else None
+
+        xbc_cl = xbc_in.transpose(1, 2)
+        if xbc_cl.stride(2) != 1 and xbc_cl.stride(1) != 1:
+            xbc_cl = xbc_cl.contiguous()
+        conv_out = conv_fwd_fn(xbc_cl, conv_w_2d, conv_b_c, seq_c, None, None, True).transpose(1, 2)
+        if conv_out.stride(-1) != 1:
+            conv_out = conv_out.contiguous()
+
+        a_log_c = a_log if a_log.is_contiguous() else a_log.contiguous()
+        d_c = d_param if d_param.is_contiguous() else d_param.contiguous()
+        dt_bias_c = (dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()) if dt_bias is not None else None
+
+        h_view = conv_out[:, :, :d_inner].view(B, S, heads, head_dim)
+        b_view = conv_out[:, :, d_inner : d_inner + gn].view(B, S, groups, state_size)
+        c_view = conv_out[:, :, d_inner + gn :].view(B, S, groups, state_size)
+        cast_free, use_bf16_dot, save_states = _read_ssd_forward_flags(True, B, S, conv_out.dtype == torch.bfloat16)
+        if mode != "full":
+            save_states = False
+
+        scan_out, _, dt_out, g_cs, h_starts, cb = _ssd_forward_core(
+            h_view,
+            dt,
+            a_log_c,
+            b_view,
+            c_view,
+            d_c,
+            dt_bias_c,
+            None,
+            seq_c,
+            True,
+            dt_limit,
+            False,
+            cast_free,
+            use_bf16_dot,
+            a_is_log=True,
+        )
+        scan_3d = scan_out.reshape(B, S, d_inner)
+
+        norm_w_c = norm_w if norm_w.is_contiguous() else norm_w.contiguous()
+        norm_out_dtype = (
+            norm_w_c.dtype if norm_w_c.dtype == scan_3d.dtype else torch.promote_types(norm_w_c.dtype, scan_3d.dtype)
+        )
+        norm_out = torch.empty((B, S, d_inner), device=x.device, dtype=norm_out_dtype)
+        rstd = torch.empty((B * S, groups), device=x.device, dtype=torch.float32)
+        if B * S > 0 and d_inner > 0:
+            BD = triton.next_power_of_2(group_size)
+            _norm_gated_fwd_kernel[(B * S, groups)](
+                scan_3d,
+                gate,
+                norm_w_c,
+                norm_out,
+                rstd,
+                scan_3d.stride(0),
+                scan_3d.stride(1),
+                gate.stride(0),
+                gate.stride(1),
+                norm_out.stride(0),
+                norm_out.stride(1),
+                B,
+                S,
+                G=groups,
+                D_G=group_size,
+                eps=float(norm_eps),
+                BD=BD,
+                HAS_GATE=True,
+                num_warps=min(max(BD // 128, 2), 8),
+            )
+        norm_in = norm_out if norm_out.dtype == x.dtype else norm_out.to(x.dtype)
+        y = F.linear(norm_in, w_out)
+
+        ctx.mode = mode
+        ctx.has_saved_states = save_states
+        ctx.cast_free = cast_free
+        ctx.use_bf16_dot = use_bf16_dot
+        ctx.heads = heads
+        ctx.head_dim = head_dim
+        ctx.groups = groups
+        ctx.state_size = state_size
+        ctx.group_size = group_size
+        ctx.norm_eps = float(norm_eps)
+        ctx.dt_limit = dt_limit
+        ctx.conv_w_shape = conv_w.shape
+        ctx.orig_dtypes = (
+            x.dtype,
+            w_in.dtype,
+            conv_w.dtype,
+            conv_b.dtype if conv_b is not None else None,
+            a_log.dtype,
+            d_param.dtype,
+            dt_bias.dtype if dt_bias is not None else None,
+            norm_w.dtype,
+            w_out.dtype,
+        )
+
+        if mode == "recompute_proj_conv_norm":
+            del proj, conv_out, norm_out, norm_in
+            ctx.save_for_backward(
+                x, None, None, None, w_in, conv_w_2d, conv_b_c, a_log_c, d_c, dt_bias_c, norm_w_c, w_out, scan_3d, rstd, seq_c
+            )
+        elif mode == "recompute_conv_norm":
+            del conv_out, norm_out, norm_in
+            ctx.save_for_backward(
+                x, proj, None, None, w_in, conv_w_2d, conv_b_c, a_log_c, d_c, dt_bias_c, norm_w_c, w_out, scan_3d, rstd, seq_c
+            )
+        else:
+            if save_states:
+                ctx.save_for_backward(
+                    x,
+                    proj,
+                    conv_out,
+                    norm_in,
+                    w_in,
+                    conv_w_2d,
+                    conv_b_c,
+                    a_log_c,
+                    d_c,
+                    dt_bias_c,
+                    norm_w_c,
+                    w_out,
+                    scan_3d,
+                    rstd,
+                    seq_c,
+                    dt_out,
+                    g_cs,
+                    h_starts,
+                    cb,
+                )
+            else:
+                ctx.save_for_backward(
+                    x,
+                    proj,
+                    conv_out,
+                    norm_in,
+                    w_in,
+                    conv_w_2d,
+                    conv_b_c,
+                    a_log_c,
+                    d_c,
+                    dt_bias_c,
+                    norm_w_c,
+                    w_out,
+                    scan_3d,
+                    rstd,
+                    seq_c,
+                )
+
+        _MAMBA_MEMOPT_HITS[mode] += 1
+        _KERNEL_HITS["ssd"] += 1
+        _KERNEL_HITS["mamba_zero_cat_ssd"] += 1
+        _KERNEL_HITS["gated_norm"] += 1
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_y: torch.Tensor):
+        conv_fwd_fn, conv_bwd_fn = _get_causal_conv1d_funcs()
+        saved = ctx.saved_tensors
+        if ctx.has_saved_states:
+            (
+                x,
+                proj,
+                conv_out,
+                norm_in,
+                w_in,
+                conv_w_2d,
+                conv_b_c,
+                a_log_c,
+                d_c,
+                dt_bias_c,
+                norm_w_c,
+                w_out,
+                scan_3d,
+                rstd,
+                seq_c,
+                dt_out,
+                g_cs,
+                h_starts,
+                cb,
+            ) = saved
+        else:
+            (
+                x,
+                proj,
+                conv_out,
+                norm_in,
+                w_in,
+                conv_w_2d,
+                conv_b_c,
+                a_log_c,
+                d_c,
+                dt_bias_c,
+                norm_w_c,
+                w_out,
+                scan_3d,
+                rstd,
+                seq_c,
+            ) = saved
+            dt_out = g_cs = h_starts = cb = None
+
+        B, S, H = x.shape
+        heads, head_dim, groups, state_size = ctx.heads, ctx.head_dim, ctx.groups, ctx.state_size
+        group_size = ctx.group_size
+        d_inner = heads * head_dim
+        gn = groups * state_size
+        conv_dim = d_inner + 2 * gn
+        proj_dim = d_inner + conv_dim + heads
+
+        # 1. Recompute proj if Mode B
+        if proj is None:
+            proj = F.linear(x, w_in)
+        gate = proj[:, :, :d_inner]
+        xbc_in = proj[:, :, d_inner : d_inner + conv_dim]
+        dt = proj[:, :, d_inner + conv_dim :]
+
+        # 2. Recompute norm_in if Mode A / Mode B
+        if norm_in is None:
+            norm_out_dtype = (
+                norm_w_c.dtype if norm_w_c.dtype == scan_3d.dtype else torch.promote_types(norm_w_c.dtype, scan_3d.dtype)
+            )
+            norm_out = torch.empty((B, S, d_inner), device=x.device, dtype=norm_out_dtype)
+            rstd_tmp = torch.empty((B * S, groups), device=x.device, dtype=torch.float32)
+            if B * S > 0 and d_inner > 0:
+                BD = triton.next_power_of_2(group_size)
+                _norm_gated_fwd_kernel[(B * S, groups)](
+                    scan_3d,
+                    gate,
+                    norm_w_c,
+                    norm_out,
+                    rstd_tmp,
+                    scan_3d.stride(0),
+                    scan_3d.stride(1),
+                    gate.stride(0),
+                    gate.stride(1),
+                    norm_out.stride(0),
+                    norm_out.stride(1),
+                    B,
+                    S,
+                    G=groups,
+                    D_G=group_size,
+                    eps=ctx.norm_eps,
+                    BD=BD,
+                    HAS_GATE=True,
+                    num_warps=min(max(BD // 128, 2), 8),
+                )
+            del rstd_tmp
+            norm_in = norm_out if norm_out.dtype == x.dtype else norm_out.to(x.dtype)
+
+        # 3. out_proj backward
+        gy2 = grad_y.reshape(-1, H)
+        w_out_c = w_out if w_out.dtype == gy2.dtype else w_out.to(gy2.dtype)
+        d_norm_out = torch.mm(gy2, w_out_c).view(B, S, d_inner)
+        dw_out = torch.mm(gy2.t(), norm_in.reshape(-1, d_inner)) if ctx.needs_input_grad[8] else None
+        del norm_in, gy2
+
+        # Allocate d_proj once so d_gate, d_xbc, and d_dt write directly without _pack3_last_dim_kernel!
+        d_proj = torch.empty((B, S, proj_dim), device=x.device, dtype=x.dtype)
+
+        # 4. norm_gated backward -> write d_gate directly into d_proj[:, :, :d_inner]!
+        d_scan_3d, d_norm_w, _ = _norm_gated_backward_core(
+            scan_3d,
+            norm_w_c,
+            gate,
+            rstd,
+            d_norm_out,
+            (B, S, d_inner),
+            group_size,
+            ctx.cast_free,
+            dg_out=d_proj[:, :, :d_inner],
+        )
+        del d_norm_out, scan_3d, rstd
+
+        # 5. Recompute conv_out if Mode A / Mode B
+        xbc_cl = xbc_in.transpose(1, 2)
+        if xbc_cl.stride(2) != 1 and xbc_cl.stride(1) != 1:
+            xbc_cl = xbc_cl.contiguous()
+        if conv_out is None:
+            conv_out = conv_fwd_fn(xbc_cl, conv_w_2d, conv_b_c, seq_c, None, None, True).transpose(1, 2)
+            if conv_out.stride(-1) != 1:
+                conv_out = conv_out.contiguous()
+
+        # 6. SSD backward
+        h_view = conv_out[:, :, :d_inner].view(B, S, heads, head_dim)
+        b_view = conv_out[:, :, d_inner : d_inner + gn].view(B, S, groups, state_size)
+        c_view = conv_out[:, :, d_inner + gn :].view(B, S, groups, state_size)
+        d_conv_out = torch.empty((B, S, conv_dim), device=x.device, dtype=conv_out.dtype)
+        d_dt, d_alog, d_d, d_dt_bias, _ = _ssd_backward_core(
+            h_view,
+            dt,
+            a_log_c,
+            b_view,
+            c_view,
+            d_c,
+            dt_bias_c,
+            None,
+            seq_c,
+            d_scan_3d.view(B, S, heads, head_dim),
+            None,
+            d_conv_out[:, :, :d_inner].view(B, S, heads, head_dim),
+            d_conv_out[:, :, d_inner : d_inner + gn].view(B, S, groups, state_size),
+            d_conv_out[:, :, d_inner + gn :].view(B, S, groups, state_size),
+            dt_out=dt_out,
+            g_cs=g_cs,
+            h_starts=h_starts,
+            cb=cb,
+            has_saved_states=ctx.has_saved_states,
+            dt_softplus=True,
+            dt_limit=ctx.dt_limit,
+            use_bf16_dot=ctx.use_bf16_dot,
+            cast_free=ctx.cast_free,
+            a_is_log=True,
+        )
+        del conv_out, d_scan_3d
+
+        # 7. Copy d_dt into d_proj and run causal_conv1d backward directly into d_proj[:, :, d_inner:d_inner+conv_dim]!
+        d_proj[:, :, d_inner + conv_dim :].copy_(d_dt)
+        del d_dt
+        dxbc_buf = d_proj[:, :, d_inner : d_inner + conv_dim].transpose(1, 2)
+        d_conv_out_cl = d_conv_out.transpose(1, 2)
+        dx_out, d_conv_w_2d, d_conv_b, _ = conv_bwd_fn(
+            xbc_cl,
+            conv_w_2d,
+            conv_b_c,
+            d_conv_out_cl,
+            seq_c,
+            None,
+            None,
+            dxbc_buf,
+            False,
+            True,
+        )
+        if dx_out.data_ptr() != dxbc_buf.data_ptr():
+            dxbc_buf.copy_(dx_out)
+        del d_conv_out, d_conv_out_cl, dx_out, proj
+
+        # 8. in_proj backward
+        dp2 = d_proj.view(-1, proj_dim)
+        w_in_c = w_in if w_in.dtype == dp2.dtype else w_in.to(dp2.dtype)
+        dx = torch.mm(dp2, w_in_c).view(B, S, H) if ctx.needs_input_grad[0] else None
+        dw_in = torch.mm(dp2.t(), x.reshape(-1, H)) if ctx.needs_input_grad[1] else None
+        del d_proj, dp2
+
+        d_x_dt, d_win_dt, d_cw_dt, d_cb_dt, d_al_dt, d_d_dt, d_dtb_dt, d_nw_dt, d_wout_dt = ctx.orig_dtypes
+        if dx is not None and dx.dtype != d_x_dt:
+            dx = dx.to(d_x_dt)
+        if dw_in is not None and dw_in.dtype != d_win_dt:
+            dw_in = dw_in.to(d_win_dt)
+        d_conv_w = None
+        if ctx.needs_input_grad[2]:
+            d_conv_w = d_conv_w_2d.view(ctx.conv_w_shape)
+            if d_conv_w.dtype != d_cw_dt:
+                d_conv_w = d_conv_w.to(d_cw_dt)
+        if conv_b_c is None or not ctx.needs_input_grad[3]:
+            d_conv_b = None
+        elif d_conv_b is not None and d_cb_dt is not None and d_conv_b.dtype != d_cb_dt:
+            d_conv_b = d_conv_b.to(d_cb_dt)
+        if not ctx.needs_input_grad[4]:
+            d_alog = None
+        elif d_alog is not None and d_alog.dtype != d_al_dt:
+            d_alog = d_alog.to(d_al_dt)
+        if not ctx.needs_input_grad[5]:
+            d_d = None
+        elif d_d is not None and d_d.dtype != d_d_dt:
+            d_d = d_d.to(d_d_dt)
+        if dt_bias_c is None or not ctx.needs_input_grad[6]:
+            d_dt_bias = None
+        elif d_dt_bias is not None and d_dtb_dt is not None and d_dt_bias.dtype != d_dtb_dt:
+            d_dt_bias = d_dt_bias.to(d_dtb_dt)
+        if not ctx.needs_input_grad[7]:
+            d_norm_w = None
+        elif d_norm_w is not None and d_norm_w.dtype != d_nw_dt:
+            d_norm_w = d_norm_w.to(d_nw_dt)
+        if dw_out is not None and dw_out.dtype != d_wout_dt:
+            dw_out = dw_out.to(d_wout_dt)
+
+        return (
+            dx,
+            dw_in,
+            d_conv_w,
+            d_conv_b,
+            d_alog,
+            d_d,
+            d_dt_bias,
+            d_norm_w,
+            dw_out,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def nemotron_mamba_memopt_forward(
+    mixer: nn.Module,
+    hidden_states: torch.Tensor,
+    *,
+    seq_idx: torch.Tensor | None = None,
+    mode: str | None = None,
+) -> torch.Tensor:
+    """Run ``mixer`` through single-node ``_FusedMemOptMamba2``."""
+    n_tokens = hidden_states.shape[0] * hidden_states.shape[1]
+    rank_from_top = getattr(mixer, "_halo_mamba_rank_from_top", None)
+    resolved_mode = mode if mode is not None else resolve_mamba_memopt_mode(n_tokens, rank_from_top, hidden_states.device)
+    return _FusedMemOptMamba2.apply(
+        hidden_states,
+        mixer.in_proj.weight,
+        mixer.conv1d.weight,
+        mixer.conv1d.bias,
+        mixer.A_log,
+        mixer.D,
+        mixer.dt_bias,
+        mixer.norm.weight,
+        mixer.out_proj.weight,
+        seq_idx,
+        mixer.num_heads,
+        mixer.head_dim,
+        mixer.n_groups,
+        mixer.ssm_state_size,
+        mixer.norm.group_size,
+        float(mixer.norm.variance_epsilon),
+        mixer.time_step_limit,
+        resolved_mode,
+    )

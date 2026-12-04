@@ -1001,7 +1001,7 @@ def test_wave5e_legacy_async_worst_tokens_and_shared_overlap_gating(monkeypatch)
     in, inside a capacity scope, and `cap <= 4096`; `ep_grad_sync_bucket_layers` defaults to 8; `_should_overlap_shared`
     gates off at 4096 and on at 49152."""
     monkeypatch.delenv("HALO_EP_GRAD_SYNC_BUCKET_LAYERS", raising=False)
-    assert grad_sync_mod.ep_grad_sync_bucket_layers() == 8
+    assert grad_sync_mod.ep_grad_sync_bucket_layers() == 4
 
     monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", raising=False)
     monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", raising=False)
@@ -1069,6 +1069,80 @@ def test_wave5e_legacy_async_worst_tokens_and_shared_overlap_gating(monkeypatch)
     assert EPNemotronHMoELayer._should_overlap_shared(fake_layer, fake_cuda_t) is False  # type: ignore[arg-type]
     fake_layer._pre_dispatch_tokens = 49152
     assert EPNemotronHMoELayer._should_overlap_shared(fake_layer, fake_cuda_t) is True  # type: ignore[arg-type]
+
+
+def test_wave5f_fsdp_first_unit_and_async_overlap_and_launch_dp(monkeypatch):
+    """Wave 5F: `_layer_units` with `first_unit_layers=4` splits 52 layers into `[0..3],[4..19],[20..35],[36..51]`;
+    `_LegacyBackend` exposes `supports_async_overlap=True` and passes `previous_event` + `async_finish=True`;
+    `launch_pending_dp_average_grads` launches open buckets without blocking on `_PENDING_DP_GRAD_REDUCTIONS`."""
+    layers = [nn.Linear(4, 4, bias=False) for _ in range(52)]
+    splits = [[] for _ in layers]
+    left_out = [fsdp_mod.IdentityParamSet() for _ in layers]
+    units = fsdp_mod._layer_units(layers, splits, left_out, layers_per_unit=16, first_unit_layers=4)
+    assert units == [list(range(0, 4)), list(range(4, 20)), list(range(20, 36)), list(range(36, 52))]
+
+    # _LegacyBackend async overlap API
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeEvt:
+        pass
+
+    class _FakeBuf:
+        def combine(self, x, **kwargs):
+            seen.append(("combine", kwargs))
+            return (x, kwargs.get("topk_weights"), _FakeEvt())
+
+        def dispatch(self, x, **kwargs):
+            seen.append(("dispatch", kwargs))
+            return (x, None, None, None, None, _FakeEvt())
+
+    fake_deep_ep = SimpleNamespace(Buffer=SimpleNamespace(capture=lambda: "captured_evt"))
+    monkeypatch.setattr(backends_mod, "deep_ep", lambda: fake_deep_ep)
+    disp = SimpleNamespace(ep_size=8, num_experts=16, dispatch_group=object(), spans_domains=False, hidden_dim=2688)
+    backend = backends_mod._LegacyBackend(disp)  # type: ignore[arg-type]
+    backend._arena = SimpleNamespace(buffer=_FakeBuf())  # type: ignore[assignment]
+    assert backend.supports_async_overlap is True
+    assert backends_mod._ElasticBackend.supports_async_overlap is False
+
+    x = torch.zeros(4, 8)
+    w = torch.ones(4, 6)
+    cx, evt1 = backend.combine_forward_async(x, w, "h")
+    gx, evt2 = backend.combine_backward_async(x, "h")
+    dx, dw, evt3 = backend.dispatch_backward_async(x, w, "h")
+    assert cx is x and gx is x and dx is x and dw is w
+    assert isinstance(evt1, _FakeEvt) and isinstance(evt2, _FakeEvt) and isinstance(evt3, _FakeEvt)
+    assert all(kw["previous_event"] == "captured_evt" and kw["async_finish"] is True for _, kw in seen)
+
+    # Non-blocking launch_pending_dp_average_grads launches open bucket without waiting
+    p = nn.Parameter(torch.zeros(4))
+    p.grad = torch.ones(4)
+    waited: list[bool] = []
+
+    class _FakeWork:
+        def wait(self):
+            waited.append(True)
+
+        def is_completed(self):
+            return False
+
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op=None, group=None, async_op=False: _FakeWork())
+    grad_sync_mod._READY_BUCKETS.clear()
+    grad_sync_mod._PENDING_LAYERS.clear()
+    grad_sync_mod._PENDING_DP_GRAD_REDUCTIONS.clear()
+    try:
+        grad_sync_mod._enqueue_completed_layer_params([p], divisor=2, group=object(), fp32=True)
+        assert len(grad_sync_mod._READY_BUCKETS) == 1
+        launched = grad_sync_mod.launch_pending_dp_average_grads()
+        assert launched == 1
+        assert grad_sync_mod._READY_BUCKETS == {}
+        assert len(grad_sync_mod._PENDING_DP_GRAD_REDUCTIONS) == 1
+        assert waited == []  # did NOT block waiting!
+        grad_sync_mod.flush_pending_dp_average_grads()
+        assert waited == [True]
+    finally:
+        grad_sync_mod._READY_BUCKETS.clear()
+        grad_sync_mod._PENDING_LAYERS.clear()
+        grad_sync_mod._PENDING_DP_GRAD_REDUCTIONS.clear()
 
 
 if __name__ == "__main__":

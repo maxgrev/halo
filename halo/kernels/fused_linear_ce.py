@@ -149,8 +149,19 @@ def choose_slab_rows(
         rows = min(n_rows, chunk_rows)
         return rows, rows
     vram_gib = _device_total_vram_gib(device)
-    cap = 4096 if device.type == "cuda" and vocab_size <= 160_000 and elem_bytes <= 2 and vram_gib >= 75.0 else 2048
-    max_bytes = int(1.5 * (1024**3)) if vram_gib >= 75.0 else int(0.75 * (1024**3))
+    if (
+        device.type == "cuda"
+        and n_rows > 8192
+        and vocab_size <= 160_000
+        and elem_bytes <= 2
+        and vram_gib >= 120.0
+        and env_flag("HALO_FLCE_LARGE_SLAB", True)
+    ):
+        cap = 8192
+        max_bytes = int(2.5 * (1024**3))
+    else:
+        cap = 4096 if device.type == "cuda" and vocab_size <= 160_000 and elem_bytes <= 2 and vram_gib >= 75.0 else 2048
+        max_bytes = int(1.5 * (1024**3)) if vram_gib >= 75.0 else int(0.75 * (1024**3))
     row_bytes = max(vocab_size, 1) * max(elem_bytes, 1)
     while cap > 128 and cap * row_bytes > max_bytes:
         cap //= 2

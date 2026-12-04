@@ -11,6 +11,7 @@ import torch
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.env import env_flag, env_int
 from halo.hardware import current_device
+from halo.kernels.nemotron_mamba_memopt import nemotron_mamba_memopt_enabled
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.moe.config_fields import has_routed_experts
 from halo.runtime.allocator import configure_cuda_allocator
@@ -135,7 +136,7 @@ def _resolve_ep_high_mamba_budget(ep_config, parallelism_config, high_max_tokens
     total_gib = torch.cuda.get_device_properties(current_device()).total_memory / (1024**3)
     if total_gib < 120.0:
         return 0
-    default_mamba_layers = 23 if total_gib >= 170.0 else 0
+    default_mamba_layers = 23 if (total_gib >= 170.0 or nemotron_mamba_memopt_enabled()) else 0
     return max(0, env_int("HALO_EP_HIGH_MAMBA_MAX_LAYERS", default_mamba_layers))
 
 

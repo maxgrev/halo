@@ -281,6 +281,7 @@ class DeepEPBackend(ABC):
 
     _is_legacy_v1: bool = False
     _allow_sync_free_counts: bool = False
+    supports_async_overlap: bool = False
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
@@ -518,6 +519,7 @@ class _LegacyBackend(DeepEPBackend):
     pipeline with no NVLink spin barrier, built once, no hidden padding."""
 
     _is_legacy_v1: bool = True
+    supports_async_overlap: bool = True
     _arena: _LegacyArena | None
 
     def __init__(self, dispatcher: DeepEPDispatcher):
@@ -648,6 +650,42 @@ class _LegacyBackend(DeepEPBackend):
     def combine_backward(self, grad_combined_x, handle):
         grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
         return grad_x
+
+    def combine_forward_async(self, x, topk_weights, handle):
+        """Launch 48-SM combine on DeepEP's comm_stream first and return ``(combined_x, EventOverlap)`` so the caller
+        can overlap compute (e.g. SharedMLP) on the current stream's remaining SMs before waiting."""
+        prev_event = deep_ep().Buffer.capture()
+        combined_x, _, event = self.buffer.combine(
+            x,
+            handle=handle,
+            topk_weights=topk_weights,
+            previous_event=prev_event,
+            async_finish=True,
+        )
+        return combined_x, event
+
+    def combine_backward_async(self, grad_combined_x, handle):
+        """Launch 48-SM combine-backward (dispatch) on DeepEP's comm_stream first and return ``(grad_x, EventOverlap)``."""
+        prev_event = deep_ep().Buffer.capture()
+        grad_x, _, _, _, _, event = self.buffer.dispatch(
+            grad_combined_x,
+            handle=handle,
+            previous_event=prev_event,
+            async_finish=True,
+        )
+        return grad_x, event
+
+    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
+        """Launch 48-SM dispatch-backward (combine) on DeepEP's comm_stream first and return ``(grad_x, grad_w, EventOverlap)``."""
+        prev_event = deep_ep().Buffer.capture()
+        grad_x, grad_w, event = self.buffer.combine(
+            grad_recv_x,
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            previous_event=prev_event,
+            async_finish=True,
+        )
+        return grad_x, grad_w, event
 
 
 def _can_auto_select_hopper_legacy(dispatcher: DeepEPDispatcher) -> bool:

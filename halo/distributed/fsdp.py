@@ -36,7 +36,7 @@ from torch.profiler import record_function
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.env import env_flag, env_int
+from halo.env import env_flag, env_int, env_non_negative_int
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -223,20 +223,29 @@ def _layer_units(
     left_out: list["IdentityParamSet"],
     layers_per_unit: int,
     calls: Sequence[int] | None = None,
+    first_unit_layers: int | None = None,
 ) -> list[list[int]]:
-    """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit. A layer whose trainable dtype
-    (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group, and
-    so does a layer called a different number of times per forward (``calls``, a looped model's loop bound): the unit's
-    hooks gather at its first layer and reduce after its last, which a layer called alone between them would skip."""
+    """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit (or ``first_unit_layers`` for unit 0
+    when set, trimming the cold-start all-gather and end-of-backward reduce-scatter stalls). A layer whose trainable
+    dtype (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per
+    group, and so does a layer called a different number of times per forward (``calls``, a looped model's loop bound):
+    the unit's hooks gather at its first layer and reduce after its last, which a layer called alone between them would
+    skip."""
     units: list[list[int]] = []
     unit_dtypes: set[torch.dtype] = set()
+    first_cap = (
+        first_unit_layers
+        if (first_unit_layers is not None and 0 < first_unit_layers < layers_per_unit)
+        else layers_per_unit
+    )
     for index, layer in enumerate(layers):
         in_split = IdentityParamSet(p for module in splits[index] for p in module.parameters())
         dtypes = {
             p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
         }
         same_calls = calls is None or not units or calls[units[-1][0]] == calls[index]
-        if units and len(units[-1]) < layers_per_unit and len(unit_dtypes | dtypes) <= 1 and same_calls:
+        unit_cap = first_cap if len(units) == 1 else layers_per_unit
+        if units and len(units[-1]) < unit_cap and len(unit_dtypes | dtypes) <= 1 and same_calls:
             units[-1].append(index)
             unit_dtypes |= dtypes
         else:
@@ -716,6 +725,13 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
             )
 
     def async_finalize_backward() -> None:
+        from halo.distributed.expert_parallel.moe_layer.grad_sync import (  # noqa: PLC0415
+            launch_pending_dp_average_grads,
+        )
+
+        # Launch any remaining EP DP-average bucket asynchronously on dp_stream BEFORE waiting on FSDP2's final
+        # reduce-scatters so the two collectives overlap instead of serializing at the end of backward.
+        launch_pending_dp_average_grads()
         _flush_pending_async_rs(group.comm_ctx)
         orig_finalize_backward()
 
@@ -871,7 +887,19 @@ def apply_fsdp2_per_layer(
             else layers_per_unit
         )
         layer_calls = module_calls(model)
-        units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
+        first_unit_layers = (
+            env_non_negative_int("HALO_FSDP_FIRST_UNIT_LAYERS", 4)
+            if (device_type == "cuda" and not reshard_after_forward and per_unit >= 12 and len(trunk) > 12)
+            else None
+        )
+        units = _layer_units(
+            trunk,
+            splits,
+            left_out,
+            per_unit,
+            [layer_calls.get(id(layer), 1) for layer in trunk],
+            first_unit_layers=first_unit_layers,
+        )
         if head is not None:
             units.append([len(trunk)])
         unit_roots: list[nn.Module] = []

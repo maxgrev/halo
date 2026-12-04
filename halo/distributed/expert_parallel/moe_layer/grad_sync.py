@@ -52,7 +52,7 @@ def ep_async_dp_grad_sync_enabled() -> bool:
 
 def ep_grad_sync_bucket_layers() -> int:
     """Number of completed MoE layers to coalesce into one async DP-average all-reduce (1 = per-layer)."""
-    return env_positive_int("HALO_EP_GRAD_SYNC_BUCKET_LAYERS", 8)
+    return env_positive_int("HALO_EP_GRAD_SYNC_BUCKET_LAYERS", 4)
 
 
 def should_sync_gradients() -> bool:
@@ -273,6 +273,47 @@ def _flush_ready_buckets() -> None:
         _launch_dp_grad_bucket(params, divisor=divisor, group=group, fp32=fp32)
 
 
+def launch_pending_dp_average_grads(
+    ep_layers: Iterable[Any] | None = None,
+    ep_config: EPConfig | None = None,
+) -> int:
+    """Non-blocking launch of any open DP-average buckets and partial-layer stragglers without waiting on in-flight
+    works. Safe and idempotent; lets the final DP all-reduce overlap with FSDP2's end-of-backward reduce-scatter."""
+    before = len(_PENDING_DP_GRAD_REDUCTIONS)
+    candidates: list[Any] = list(_PENDING_LAYERS)
+    _PENDING_LAYERS.clear()
+    if ep_layers is not None:
+        seen = {id(layer) for layer in candidates}
+        for layer in ep_layers:
+            if id(layer) not in seen and getattr(layer, "_dp_avg_ready_slots", None):
+                candidates.append(layer)
+                seen.add(id(layer))
+
+    for layer in candidates:
+        ready_slots = getattr(layer, "_dp_avg_ready_slots", None)
+        if not ready_slots:
+            continue
+        trainable = getattr(layer, "_dp_avg_trainable_params", ())
+        ready_params = [
+            trainable[i] for i in sorted(ready_slots) if i < len(trainable) and trainable[i].grad is not None
+        ]
+        ready_slots.clear()
+        if not ready_params:
+            continue
+        cfg = getattr(layer, "ep_config", ep_config)
+        if cfg is None:
+            continue
+        _enqueue_completed_layer_params(
+            ready_params,
+            divisor=cfg.stage_world_size,
+            group=cfg.dp_scope_group,
+            fp32=cfg.fp32_grad_reduce,
+        )
+
+    _flush_ready_buckets()
+    return len(_PENDING_DP_GRAD_REDUCTIONS) - before
+
+
 def flush_pending_dp_average_grads(
     ep_layers: Iterable[Any] | None = None,
     ep_config: EPConfig | None = None,
@@ -282,37 +323,7 @@ def flush_pending_dp_average_grads(
     Idempotent."""
     global _OUTER_FLUSH_TASK_ID, _FLUSH_CALLBACK_QUEUED
     try:
-        candidates: list[Any] = list(_PENDING_LAYERS)
-        _PENDING_LAYERS.clear()
-        if ep_layers is not None:
-            seen = {id(layer) for layer in candidates}
-            for layer in ep_layers:
-                if id(layer) not in seen and getattr(layer, "_dp_avg_ready_slots", None):
-                    candidates.append(layer)
-                    seen.add(id(layer))
-
-        for layer in candidates:
-            ready_slots = getattr(layer, "_dp_avg_ready_slots", None)
-            if not ready_slots:
-                continue
-            trainable = getattr(layer, "_dp_avg_trainable_params", ())
-            ready_params = [
-                trainable[i] for i in sorted(ready_slots) if i < len(trainable) and trainable[i].grad is not None
-            ]
-            ready_slots.clear()
-            if not ready_params:
-                continue
-            cfg = getattr(layer, "ep_config", ep_config)
-            if cfg is None:
-                continue
-            _enqueue_completed_layer_params(
-                ready_params,
-                divisor=cfg.stage_world_size,
-                group=cfg.dp_scope_group,
-                fp32=cfg.fp32_grad_reduce,
-            )
-
-        _flush_ready_buckets()
+        launch_pending_dp_average_grads(ep_layers=ep_layers, ep_config=ep_config)
 
         if _PENDING_DP_GRAD_REDUCTIONS:
             pending = list(_PENDING_DP_GRAD_REDUCTIONS)
