@@ -357,10 +357,35 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     group.post_backward = agreeing_post_backward
 
 
+def _enable_async_all_gather_streams(comm_ctx: Any) -> None:
+    """Ensure PyTorch 2.11 ``FSDPCommContext.get_all_gather_streams`` returns the dedicated high-priority
+    ``all_gather_copy_in_stream`` and ``all_gather_stream`` for forward-prefetched ``IDLE``/``FORWARD``/``PRE_BACKWARD``
+    groups even when ``async_op=True`` (stock PyTorch falls back to ``current_stream`` whenever ``async_op=True`` or
+    ``training_state == TrainingState.IDLE``, serializing prefetched AllGathers behind compute)."""
+    if comm_ctx is None or getattr(comm_ctx, "_halo_async_ag_streams", False):
+        return
+    orig_get_streams = getattr(comm_ctx, "get_all_gather_streams", None)
+    if not callable(orig_get_streams):
+        return
+    comm_ctx._halo_async_ag_streams = True
+
+    def async_get_all_gather_streams(async_op: bool, training_state: Any):
+        if (
+            training_state in (TrainingState.IDLE, TrainingState.FORWARD, TrainingState.PRE_BACKWARD)
+            and hasattr(comm_ctx, "all_gather_copy_in_stream")
+            and hasattr(comm_ctx, "all_gather_stream")
+        ):
+            return comm_ctx.all_gather_copy_in_stream, comm_ctx.all_gather_stream
+        return orig_get_streams(async_op, training_state)
+
+    comm_ctx.get_all_gather_streams = async_get_all_gather_streams
+
+
 def _enable_async_forward_prefetch(group: FSDPParamGroup) -> None:
-    """Launch forward-prefetched ``AllGather`` with ``async_op=True`` so it does not emit an immediate
-    ``cudaStreamWaitEvent`` on ``all_gather_stream`` and head-of-line block compute under
+    """Launch forward-prefetched ``AllGather`` with ``async_op=True`` on ``all_gather_stream`` so it does not emit an
+    immediate ``cudaStreamWaitEvent`` on ``all_gather_stream`` and head-of-line block compute under
     ``CUDA_DEVICE_MAX_CONNECTIONS=1``."""
+    _enable_async_all_gather_streams(getattr(group, "comm_ctx", None))
     if getattr(group, "_halo_async_forward_prefetch", False):
         return
     group._halo_async_forward_prefetch = True
@@ -369,6 +394,7 @@ def _enable_async_forward_prefetch(group: FSDPParamGroup) -> None:
     orig_unshard = group.unshard
 
     def async_forward_unshard(async_op: bool = False):
+        _enable_async_all_gather_streams(getattr(group, "comm_ctx", None))
         if not async_op and not is_bw() and group._training_state in (TrainingState.IDLE, TrainingState.FORWARD):
             async_op = True
         return orig_unshard(async_op)

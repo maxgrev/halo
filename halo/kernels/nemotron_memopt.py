@@ -36,12 +36,14 @@ _MEMOPT_HITS: dict[str, int] = {
     "ffn_reload": 0,
     "ffn_prefetch": 0,
     "shared_mlp_fwd": 0,
+    "shared_mlp_recompute_h": 0,
     "shared_mlp_offload": 0,
     "shared_mlp_reload": 0,
 }
 
 _OFFLOAD_LAYER_ORDER: dict[int, int] = {}
 _RECOMPUTE_UP_LAYER_ORDER: dict[int, int] = {}
+_RECOMPUTE_SHARED_H_LAYER_ORDER: dict[int, int] = {}
 _D2H_STREAMS: dict[int, torch.cuda.Stream] = {}
 _H2D_STREAMS: dict[int, torch.cuda.Stream] = {}
 _ACTIVE_OFFLOADS: dict[int, list[weakref.ref[_OffloadHandle]]] = {}
@@ -65,6 +67,7 @@ def reset_nemotron_memopt_hits() -> None:
     with _STATE_LOCK:
         _OFFLOAD_LAYER_ORDER.clear()
         _RECOMPUTE_UP_LAYER_ORDER.clear()
+        _RECOMPUTE_SHARED_H_LAYER_ORDER.clear()
 
 
 def should_recompute_up_layer(layer_key: int, n_tokens: int) -> bool:
@@ -72,7 +75,7 @@ def should_recompute_up_layer(layer_key: int, n_tokens: int) -> bool:
     from ``sorted_tokens`` in backward.
 
     Active above ``HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_MIN_TOKENS`` (default 16,384) on the first
-    ``HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS`` MoE layers (default 15 on <170 GiB H200, 0 on >=170 GiB B200),
+    ``HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS`` MoE layers (default 16 on <170 GiB H200, 0 on >=170 GiB B200),
     keeping ``up_out`` resident on the highest-index layers that free first in backward.
     """
     if not nemotron_memopt_ffn_enabled():
@@ -86,7 +89,7 @@ def should_recompute_up_layer(layer_key: int, n_tokens: int) -> bool:
             torch.cuda.is_available()
             and torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024**3) >= 170.0
         )
-        else 15
+        else 16
     )
     max_layers = env_non_negative_int("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", default_recompute)
     if max_layers <= 0:
@@ -96,6 +99,35 @@ def should_recompute_up_layer(layer_key: int, n_tokens: int) -> bool:
         if rank is None:
             rank = len(_RECOMPUTE_UP_LAYER_ORDER)
             _RECOMPUTE_UP_LAYER_ORDER[layer_key] = rank
+    return rank < max_layers
+
+
+def should_recompute_shared_h_layer(layer_key: int, n_tokens: int) -> bool:
+    """Return True when ``_MemOptNemotronSharedMLP`` should drop ``h`` (~380 MiB/layer, -8.54 GiB across 23 layers
+    at 49k) and recompute ``x @ up_weight.T`` in backward (overlapped behind DeepEP combine backward on the side
+    stream). Active above ``HALO_NEMOTRON_SHARED_RECOMPUTE_H_MIN_TOKENS`` (default 16,384) on the first
+    ``HALO_NEMOTRON_SHARED_RECOMPUTE_H_LAYERS`` layers (default 23 on <170 GiB H200, 0 on >=170 GiB B200)."""
+    if not nemotron_memopt_ffn_enabled():
+        return False
+    min_tokens = env_non_negative_int("HALO_NEMOTRON_SHARED_RECOMPUTE_H_MIN_TOKENS", 16384)
+    if n_tokens <= min_tokens:
+        return False
+    default_recompute = (
+        0
+        if (
+            torch.cuda.is_available()
+            and torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024**3) >= 170.0
+        )
+        else 23
+    )
+    max_layers = env_non_negative_int("HALO_NEMOTRON_SHARED_RECOMPUTE_H_LAYERS", default_recompute)
+    if max_layers <= 0:
+        return False
+    with _STATE_LOCK:
+        rank = _RECOMPUTE_SHARED_H_LAYER_ORDER.get(layer_key)
+        if rank is None:
+            rank = len(_RECOMPUTE_SHARED_H_LAYER_ORDER)
+            _RECOMPUTE_SHARED_H_LAYER_ORDER[layer_key] = rank
     return rank < max_layers
 
 
@@ -527,28 +559,41 @@ class _MemOptNemotronSharedMLP(torch.autograd.Function):
         offload: bool,
         layer_key: int,
         h_out: torch.Tensor | None = None,
+        recompute_h: bool = False,
     ) -> torch.Tensor:
-        if h_out is not None:
+        if h_out is not None and not recompute_h:
             x_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
             w_up = up_weight if up_weight.dtype == x_2d.dtype else up_weight.to(x_2d.dtype)
             torch.mm(x_2d, w_up.t(), out=h_out.view(-1, up_weight.shape[0]))
             h = h_out
         else:
             h = F.linear(hidden_states, up_weight)
+        compute_dtype = h.dtype
         a = _relu2_fwd(h)
+        if recompute_h and not offload:
+            del h
+            h = None
         y = F.linear(a, down_weight)
         del a
 
         ctx.layer_key = layer_key
-        if offload and h.is_cuda and h.numel() > 0:
+        ctx.compute_dtype = compute_dtype
+        if offload and h is not None and h.is_cuda and h.numel() > 0:
             handle = _offload_tensor_async(h, kind="shared")
             del h
             ctx.save_for_backward(hidden_states, None, up_weight, down_weight)
             ctx._offload_handle = handle
+            ctx.recompute_h = False
             _MEMOPT_HITS["shared_mlp_offload"] += 1
+        elif recompute_h:
+            ctx.save_for_backward(hidden_states, None, up_weight, down_weight)
+            ctx._offload_handle = None
+            ctx.recompute_h = True
+            _MEMOPT_HITS["shared_mlp_recompute_h"] += 1
         else:
             ctx.save_for_backward(hidden_states, h, up_weight, down_weight)
             ctx._offload_handle = None
+            ctx.recompute_h = False
 
         _MEMOPT_HITS["shared_mlp_fwd"] += 1
         return y
@@ -571,15 +616,21 @@ class _MemOptNemotronSharedMLP(torch.autograd.Function):
             else:
                 _pop_and_prefetch_prev(handle.dev_idx, handle, None)
                 handle.release()
-                return None, None, None, None, None, None
+                return None, None, None, None, None, None, None
 
         if not needs_any:
-            return None, None, None, None, None, None
+            return None, None, None, None, None, None, None
 
-        compute_dtype = h.dtype
+        compute_dtype = ctx.compute_dtype if h is None else h.dtype
         orig_shape = hidden_states.shape
+        x_2d = None
+        if h is None and getattr(ctx, "recompute_h", False):
+            x_2d = hidden_states.to(compute_dtype).reshape(-1, orig_shape[-1])
+            w_up = up_weight if up_weight.dtype == compute_dtype else up_weight.to(compute_dtype)
+            h_2d = torch.mm(x_2d, w_up.t())
+        else:
+            h_2d = _as_rows(h)
         grad_out_2d = grad_out.to(compute_dtype).reshape(-1, grad_out.shape[-1])
-        h_2d = _as_rows(h)
         a_2d = _relu2_fwd(h_2d)
 
         grad_down_w = None
@@ -596,7 +647,8 @@ class _MemOptNemotronSharedMLP(torch.autograd.Function):
             grad_h = _relu2_bwd(h_2d, grad_a)
             del grad_a, h_2d
             if needs_up_w:
-                x_2d = hidden_states.to(compute_dtype).reshape(-1, orig_shape[-1])
+                if x_2d is None:
+                    x_2d = hidden_states.to(compute_dtype).reshape(-1, orig_shape[-1])
                 grad_up_w = grad_h.t().matmul(x_2d)
                 if grad_up_w.dtype != up_weight.dtype:
                     grad_up_w = grad_up_w.to(up_weight.dtype)
@@ -605,7 +657,7 @@ class _MemOptNemotronSharedMLP(torch.autograd.Function):
                 if grad_x.dtype != hidden_states.dtype:
                     grad_x = grad_x.to(hidden_states.dtype)
 
-        return grad_x, grad_up_w, grad_down_w, None, None, None
+        return grad_x, grad_up_w, grad_down_w, None, None, None, None
 
 
 def nemotron_memopt_ffn(
@@ -654,8 +706,10 @@ def nemotron_memopt_shared_mlp(
     offload: bool = False,
     layer_key: int = 0,
     h_out: torch.Tensor | None = None,
+    recompute_h: bool = False,
 ) -> torch.Tensor:
-    """Memory-efficient direct-grad Nemotron bias-free ``relu2`` shared MLP (drops ``a = relu2(h)``)."""
+    """Memory-efficient direct-grad Nemotron bias-free ``relu2`` shared MLP (drops ``a = relu2(h)`` and optionally
+    recomputes ``h = x @ up_weight.T`` in backward)."""
     if not nemotron_memopt_ffn_enabled():
         h = F.linear(hidden_states, up_weight)
         a = fused_relu2(h).to(h.dtype)
@@ -675,4 +729,5 @@ def nemotron_memopt_shared_mlp(
         bool(offload),
         layer_key,
         h_out,
+        bool(recompute_h),
     )

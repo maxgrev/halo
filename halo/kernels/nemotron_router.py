@@ -19,6 +19,7 @@ import triton.language as tl
 from torch.distributed.tensor import DTensor
 
 from halo.env import env_flag, env_non_negative_int, env_str
+from halo.kernels.histogram import accumulate_bincount
 
 logger = logging.getLogger(__name__)
 
@@ -619,6 +620,7 @@ def _sigmoid_biased_topk_fwd_kernel(
     topk_w_ptr,
     raw_scores_ptr,
     denom_ptr,
+    counter_ptr,
     T,
     E,
     stride_lt,
@@ -634,6 +636,7 @@ def _sigmoid_biased_topk_fwd_kernel(
     TOP_K: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     NORM_TOPK_PROB: tl.constexpr,
+    COUNT_LOAD: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     offs_e = tl.arange(0, BLOCK_E)
@@ -657,6 +660,8 @@ def _sigmoid_biased_topk_fwd_kernel(
         w = tl.sum(tl.where(offs_e == idx, scores, 0.0), axis=0)
         out_idx = tl.where(offs_k == k, idx.to(tl.int64), out_idx)
         out_w = tl.where(offs_k == k, w, out_w)
+        if COUNT_LOAD:
+            tl.atomic_add(counter_ptr + idx, 1.0)
         sel = tl.where(offs_e == idx, float("-inf"), sel)
 
     tl.store(raw_scores_ptr + row * stride_st + offs_k, out_w, mask=mask_k)
@@ -731,12 +736,22 @@ class _FusedSigmoidBiasedTopK(torch.autograd.Function):
         routed_scaling_factor: float,
         norm_topk_prob: bool,
         eps: float,
+        load_counter: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         T, E = logits.shape
         topk_indices = torch.empty((T, top_k), device=logits.device, dtype=torch.int64)
         topk_weights = torch.empty((T, top_k), device=logits.device, dtype=torch.float32)
         raw_topk_scores = torch.empty((T, top_k), device=logits.device, dtype=torch.float32)
         denom = torch.empty((T,), device=logits.device, dtype=torch.float32) if norm_topk_prob else None
+
+        can_fuse_count = (
+            load_counter is not None
+            and load_counter.is_cuda
+            and load_counter.device == logits.device
+            and load_counter.dtype == torch.float32
+            and load_counter.is_contiguous()
+            and load_counter.shape == (E,)
+        )
 
         if T > 0:
             bias_1d = None
@@ -756,6 +771,7 @@ class _FusedSigmoidBiasedTopK(torch.autograd.Function):
                 topk_weights,
                 raw_topk_scores,
                 denom if denom is not None else topk_weights,
+                load_counter if can_fuse_count else topk_weights,
                 T,
                 E,
                 logits.stride(0),
@@ -771,8 +787,12 @@ class _FusedSigmoidBiasedTopK(torch.autograd.Function):
                 TOP_K=top_k,
                 HAS_BIAS=bias_1d is not None,
                 NORM_TOPK_PROB=bool(norm_topk_prob),
+                COUNT_LOAD=can_fuse_count,
                 num_warps=4,
             )
+            if load_counter is not None and not can_fuse_count:
+                with torch.no_grad():
+                    accumulate_bincount(load_counter, topk_indices, E)
 
         ctx.mark_non_differentiable(topk_indices)
         ctx.save_for_backward(topk_indices, raw_topk_scores, denom)
@@ -786,7 +806,7 @@ class _FusedSigmoidBiasedTopK(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_topk_indices: torch.Tensor | None, grad_topk_weights: torch.Tensor | None):
         if not ctx.needs_input_grad[0]:
-            return None, None, None, None, None, None
+            return None, None, None, None, None, None, None
 
         topk_indices, raw_topk_scores, denom = ctx.saved_tensors
         T = topk_indices.shape[0]
@@ -794,7 +814,7 @@ class _FusedSigmoidBiasedTopK(torch.autograd.Function):
 
         if T == 0 or grad_topk_weights is None:
             grad_logits = torch.zeros((T, E), device=topk_indices.device, dtype=ctx.logits_dtype)
-            return grad_logits, None, None, None, None, None
+            return grad_logits, None, None, None, None, None, None
 
         grad_logits = torch.empty((T, E), device=topk_indices.device, dtype=ctx.logits_dtype)
         block_e = max(16, triton.next_power_of_2(E))
@@ -822,7 +842,7 @@ class _FusedSigmoidBiasedTopK(torch.autograd.Function):
             NORM_TOPK_PROB=ctx.norm_topk_prob,
             num_warps=4,
         )
-        return grad_logits, None, None, None, None, None
+        return grad_logits, None, None, None, None, None, None
 
 
 def nemotron_fused_route(
@@ -833,10 +853,11 @@ def nemotron_fused_route(
     routed_scaling_factor: float,
     norm_topk_prob: bool = True,
     eps: float = 1e-20,
+    load_counter: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute Nemotron-H MoE routing ``(topk_indices, topk_weights)`` using the BF16-input Triton Tensor-Core GEMM
     (or cuBLAS FP32 ``F.linear`` fallback) and a fused Triton post-GEMM sigmoid + biased top-k + renormalization kernel
-    on CUDA."""
+    on CUDA (optionally fusing atomic ``load_counter`` accumulation in the same launch)."""
     if (bias is None or not isinstance(bias, DTensor)) and can_use_nemotron_router(flat, weight, top_k):
         global _ROUTER_HITS, _ROUTER_GEMM_HITS, _ROUTER_BF16_SAVE_HITS
         _ROUTER_HITS += 1
@@ -865,6 +886,7 @@ def nemotron_fused_route(
             float(routed_scaling_factor),
             bool(norm_topk_prob),
             float(eps),
+            load_counter,
         )
 
     with torch.amp.autocast(flat.device.type, enabled=False) if flat.is_cuda else nullcontext():
@@ -876,4 +898,7 @@ def nemotron_fused_route(
         if norm_topk_prob:
             topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + float(eps))
         topk_weights = topk_weights * float(routed_scaling_factor)
+        if load_counter is not None:
+            with torch.no_grad():
+                accumulate_bincount(load_counter, topk_indices, weight.shape[0])
         return topk_indices, topk_weights

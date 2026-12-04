@@ -19,10 +19,12 @@ from halo.kernels.nemotron_memopt import (
     nemotron_memopt_ffn_enabled,
     nemotron_memopt_shared_mlp,
     should_offload_layer,
+    should_recompute_shared_h_layer,
     should_recompute_up_layer,
 )
 from halo.kernels.nemotron_router import can_use_nemotron_router, nemotron_fused_route
-from halo.models.gradient_checkpointing import active_recompute_scope
+from halo.models.gradient_checkpointing import active_recompute_scope, counts_toward_expert_load
+from halo.models.moe.balancing import BALANCING_BIASES_ATTR, resolve_expert_load_weights
 from halo.models.moe.family_specs import NEMOTRON_H
 
 _nemotron_shared_streams: dict[int, torch.cuda.Stream] = {}
@@ -252,7 +254,26 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         with torch.amp.autocast("cuda", enabled=False):
             return F.linear(flat.float(), self.gate.weight.float())
 
+    def _can_fuse_expert_load_counter(self, flat: torch.Tensor) -> bool:
+        """True when ``_record_expert_load`` would accumulate unweighted counts and can fuse into the router kernel."""
+        if not (
+            env_flag("HALO_NEMOTRON_ROUTER_FUSED_BINCOUNT", True)
+            and flat.is_cuda
+            and self.training
+            and getattr(self, BALANCING_BIASES_ATTR, None) is not None
+            and counts_toward_expert_load()
+        ):
+            return False
+        return resolve_expert_load_weights(flat[:, :1]) is None
+
+    def _record_expert_load(self, indices: torch.Tensor) -> None:
+        if getattr(self, "_fused_load_recorded", False):
+            self._fused_load_recorded = False
+            return
+        super()._record_expert_load(indices)
+
     def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        self._fused_load_recorded = False
         if (
             self.n_group == 1
             and self._forced_topk_indices is None
@@ -269,7 +290,14 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                     f"_native_slot_absence_is_legal() to answer True for the configuration that omits it."
                 )
             bias = getattr(*target) if target is not None else None
-            return nemotron_fused_route(
+            load_counter = None
+            if self._can_fuse_expert_load_counter(flat):
+                counter = getattr(self, "expert_load_counter", None)
+                if counter is None or counter.device != flat.device or counter.dtype != torch.float32:
+                    counter = torch.zeros(self.num_experts, dtype=torch.float32, device=flat.device)
+                    self.expert_load_counter = counter
+                load_counter = counter
+            out = nemotron_fused_route(
                 flat,
                 self.gate.weight,
                 bias,
@@ -277,7 +305,11 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 self.routed_scaling_factor,
                 norm_topk_prob=self.norm_topk_prob,
                 eps=self._TOPK_WEIGHT_NORM_EPS,
+                load_counter=load_counter,
             )
+            if load_counter is not None:
+                self._fused_load_recorded = True
+            return out
         return super()._route_hidden_states(flat, **kwargs)
 
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -435,13 +467,15 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 prealloc_h = getattr(self, "_prealloc_shared_h", None)
                 if prealloc_h is not None:
                     self._prealloc_shared_h = None
+                recompute_h = should_recompute_shared_h_layer(id(self), getattr(self, "_pre_dispatch_tokens", 0))
                 return nemotron_memopt_shared_mlp(
                     hidden_states,
                     shared.up_proj.weight,
                     shared.down_proj.weight,
                     offload=False,
                     layer_key=id(self),
-                    h_out=prealloc_h,
+                    h_out=None if recompute_h else prealloc_h,
+                    recompute_h=recompute_h,
                 )
             return super()._shared_expert_output(hidden_states)
         if not scope.grad_enabled or not self._can_scope_replay() or not _is_replayable_shared_mlp(shared):
@@ -502,7 +536,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             current = torch.cuda.current_stream()
 
             # Pre-allocate persistent shared MLP activation on current_stream to prevent cross-stream
-            # caching-allocator pool trapping at large batch sizes (e.g. 49k tokens).
+            # caching-allocator pool trapping at large batch sizes (skip when recompute_h drops h).
             shared_mod = getattr(self, self._shared_expert_attr, None)
             if (
                 active_recompute_scope() is None
@@ -510,6 +544,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 and torch.is_grad_enabled()
                 and self._should_use_memopt_ffn()
                 and _is_replayable_shared_mlp(shared_mod)
+                and not should_recompute_shared_h_layer(id(self), getattr(self, "_pre_dispatch_tokens", 0))
             ):
                 h_buf = torch.empty(
                     (*orig_shape[:-1], shared_mod.up_proj.weight.shape[0]),

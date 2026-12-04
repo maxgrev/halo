@@ -21,6 +21,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import (
     _profile_span,
 )
 from halo.kernels import nemotron_router
+from halo.kernels.histogram import accumulate_bincount
 from halo.kernels.nemotron_router import (
     _BF16SavedRouterLinear,
     _NemotronRouterLinear,
@@ -500,6 +501,84 @@ def test_router_tf32_flag_and_linear_parity(monkeypatch):
     torch.testing.assert_close(y_got, y_ref, atol=0.0, rtol=0.0)
     torch.testing.assert_close(f_got.grad, f_ref.grad, atol=0.0, rtol=0.0)
     torch.testing.assert_close(w_got.grad, w_ref.grad, atol=0.0, rtol=0.0)
+
+
+def test_router_fused_load_counter_cpu_fallback_and_recompute_gating():
+    """Wave 5D: ``nemotron_fused_route(..., load_counter=...)`` accumulates exact counts on CPU fallback too."""
+    torch.manual_seed(_SEED)
+    T, H, E, top_k = 32, 16, 8, 3
+    flat = torch.randn(T, H, dtype=torch.bfloat16)
+    weight = torch.randn(E, H, dtype=torch.bfloat16) * 0.1
+    bias = torch.randn(E, dtype=torch.float32) * 0.05
+
+    counter_ref = torch.zeros(E, dtype=torch.float32)
+    idx_ref, w_ref = nemotron_fused_route(flat, weight, bias, top_k, 2.5, True, 1e-20)
+    counter_ref = accumulate_bincount(counter_ref, idx_ref, E)
+
+    counter_got = torch.zeros(E, dtype=torch.float32)
+    idx_got, w_got = nemotron_fused_route(flat, weight, bias, top_k, 2.5, True, 1e-20, load_counter=counter_got)
+    assert torch.equal(idx_got, idx_ref)
+    torch.testing.assert_close(w_got, w_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(counter_got, counter_ref, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_wave5d_ssd_a_is_log_and_router_bincount_parity():
+    """Wave 5D CUDA parity: ``a_is_log=True`` SSD scan matches ``A=-exp(A_log)`` and fused atomic bincount is exact."""
+    device = torch.device("cuda")
+    torch.manual_seed(_SEED)
+    B, S, H, G, P, N = 1, 256, 16, 4, 64, 128
+    d_inner = H * P
+    gn = G * N
+    xbc0 = torch.randn((B, S, d_inner + 2 * gn), device=device, dtype=torch.bfloat16) * 0.1
+    dt0 = torch.randn((B, S, H), device=device, dtype=torch.bfloat16) * 0.2
+    a_log0 = torch.randn((H,), device=device, dtype=torch.float32) * 0.1
+    d0 = torch.ones((H,), device=device, dtype=torch.float32)
+    dtb0 = torch.zeros((H,), device=device, dtype=torch.float32)
+    dy = torch.randn((B, S, H, P), device=device, dtype=torch.bfloat16) * 0.1
+
+    xbc_ref = xbc0.clone().requires_grad_(True)
+    dt_ref = dt0.clone().requires_grad_(True)
+    alog_ref = a_log0.clone().requires_grad_(True)
+    d_ref = d0.clone().requires_grad_(True)
+    dtb_ref = dtb0.clone().requires_grad_(True)
+    y_ref = nemotron_ssd_split_and_scan(
+        xbc_ref, dt_ref, -torch.exp(alog_ref.float()), d_ref, dtb_ref,
+        heads=H, head_dim=P, groups=G, state_size=N, a_is_log=False,
+    )
+    y_ref.backward(dy)
+
+    xbc_got = xbc0.clone().requires_grad_(True)
+    dt_got = dt0.clone().requires_grad_(True)
+    alog_got = a_log0.clone().requires_grad_(True)
+    d_got = d0.clone().requires_grad_(True)
+    dtb_got = dtb0.clone().requires_grad_(True)
+    y_got = nemotron_ssd_split_and_scan(
+        xbc_got, dt_got, alog_got, d_got, dtb_got,
+        heads=H, head_dim=P, groups=G, state_size=N, a_is_log=True,
+    )
+    y_got.backward(dy)
+
+    torch.testing.assert_close(y_got, y_ref, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(xbc_got.grad, xbc_ref.grad, atol=4e-3, rtol=4e-3)
+    torch.testing.assert_close(dt_got.grad, dt_ref.grad, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(alog_got.grad, alog_ref.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(d_got.grad, d_ref.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(dtb_got.grad, dtb_ref.grad, atol=1e-4, rtol=1e-4)
+
+    # Fused CUDA router bincount parity
+    T, H_r, E_r, top_k = 512, 2688, 128, 6
+    flat = torch.randn((T, H_r), device=device, dtype=torch.bfloat16) * 0.1
+    w_r = torch.randn((E_r, H_r), device=device, dtype=torch.bfloat16) * 0.05
+    b_r = torch.randn((E_r,), device=device, dtype=torch.float32) * 0.05
+    c_ref = torch.zeros((E_r,), device=device, dtype=torch.float32)
+    idx_r, w_out_r = nemotron_fused_route(flat, w_r, b_r, top_k, 2.5, True, 1e-20)
+    c_ref = accumulate_bincount(c_ref, idx_r, E_r)
+    c_got = torch.zeros((E_r,), device=device, dtype=torch.float32)
+    idx_g, w_out_g = nemotron_fused_route(flat, w_r, b_r, top_k, 2.5, True, 1e-20, load_counter=c_got)
+    assert torch.equal(idx_g, idx_r)
+    torch.testing.assert_close(w_out_g, w_out_r, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(c_got, c_ref, atol=0.0, rtol=0.0)
 
 
 if __name__ == "__main__":

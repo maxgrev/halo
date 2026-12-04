@@ -29,6 +29,7 @@ from halo.kernels.nemotron_memopt import (
     nemotron_memopt_shared_mlp,
     reset_nemotron_memopt_hits,
     should_offload_layer,
+    should_recompute_shared_h_layer,
     should_recompute_up_layer,
 )
 from halo.models.gradient_checkpointing import (
@@ -584,7 +585,7 @@ def test_memopt_recompute_up_and_prealloc_shared_mlp_parity(monkeypatch):
         patch("halo.kernels.nemotron_memopt.torch.cuda.get_device_properties", return_value=h200),
     ):
         assert [should_recompute_up_layer(k, 16384) for k in range(23)] == [False] * 23
-        assert [should_recompute_up_layer(200 + k, 49152) for k in range(23)] == [True] * 15 + [False] * 8
+        assert [should_recompute_up_layer(200 + k, 49152) for k in range(23)] == [True] * 16 + [False] * 7
         with env_pinned("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", "5"):
             assert [should_recompute_up_layer(200 + k, 49152) for k in range(23)] == [True] * 5 + [False] * 18
         with env_pinned("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", "0"):
@@ -601,6 +602,62 @@ def test_memopt_recompute_up_and_prealloc_shared_mlp_parity(monkeypatch):
         patch("halo.kernels.nemotron_memopt.torch.cuda.get_device_properties", return_value=b200),
     ):
         assert [should_recompute_up_layer(300 + k, 49152) for k in range(23)] == [False] * 23
+
+
+def test_wave5d_shared_mlp_recompute_h_parity_and_budget():
+    """Wave 5D: ``recompute_h=True`` on ``_MemOptNemotronSharedMLP`` drops ``h`` from saved tensors and matches
+    standard memopt shared MLP bit-for-bit, with VRAM/token-gated ``should_recompute_shared_h_layer``."""
+    torch.manual_seed(99)
+    reset_nemotron_memopt_hits()
+    x0 = torch.randn(2, 6, 16, dtype=torch.float32)
+    wu0 = torch.randn(24, 16, dtype=torch.float32) * 0.2
+    wd0 = torch.randn(16, 24, dtype=torch.float32) * 0.2
+    go_s = torch.randn(2, 6, 16, dtype=torch.float32)
+
+    xa, wua, wda = x0.clone().requires_grad_(True), wu0.clone().requires_grad_(True), wd0.clone().requires_grad_(True)
+    xb, wub, wdb = x0.clone().requires_grad_(True), wu0.clone().requires_grad_(True), wd0.clone().requires_grad_(True)
+    with env_pinned("HALO_NEMOTRON_MEMOPT_FFN", "1"), env_pinned("HALO_NEMOTRON_KERNELS", "1"):
+        ys_a = nemotron_memopt_shared_mlp(xa, wua, wda, recompute_h=False)
+        ys_a.backward(go_s)
+        ys_b = nemotron_memopt_shared_mlp(xb, wub, wdb, recompute_h=True)
+        # h (shape [2, 6, 24]) must NOT be saved for backward.
+        assert not any(t is not None and tuple(t.shape) == (2, 6, 24) for t in ys_b.grad_fn.saved_tensors)
+        ys_b.backward(go_s)
+
+    assert get_nemotron_memopt_hits()["shared_mlp_recompute_h"] == 1
+    torch.testing.assert_close(ys_b, ys_a, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(xb.grad, xa.grad, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(wub.grad, wua.grad, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(wdb.grad, wda.grad, atol=0.0, rtol=0.0)
+
+    reset_nemotron_memopt_hits()
+    h200 = SimpleNamespace(total_memory=140 * (1024**3))
+    b200 = SimpleNamespace(total_memory=180 * (1024**3))
+    with (
+        env_pinned("HALO_NEMOTRON_MEMOPT_FFN", "1"),
+        env_pinned("HALO_NEMOTRON_KERNELS", "1"),
+        env_pinned("HALO_NEMOTRON_SHARED_RECOMPUTE_H_MIN_TOKENS", ""),
+        env_pinned("HALO_NEMOTRON_SHARED_RECOMPUTE_H_LAYERS", ""),
+        patch("halo.kernels.nemotron_memopt.torch.cuda.is_available", return_value=True),
+        patch("halo.kernels.nemotron_memopt.torch.cuda.current_device", return_value=0),
+        patch("halo.kernels.nemotron_memopt.torch.cuda.get_device_properties", return_value=h200),
+    ):
+        assert [should_recompute_shared_h_layer(k, 16384) for k in range(23)] == [False] * 23
+        assert [should_recompute_shared_h_layer(400 + k, 49152) for k in range(23)] == [True] * 23
+        with env_pinned("HALO_NEMOTRON_SHARED_RECOMPUTE_H_LAYERS", "10"):
+            assert [should_recompute_shared_h_layer(400 + k, 49152) for k in range(23)] == [True] * 10 + [False] * 13
+
+    reset_nemotron_memopt_hits()
+    with (
+        env_pinned("HALO_NEMOTRON_MEMOPT_FFN", "1"),
+        env_pinned("HALO_NEMOTRON_KERNELS", "1"),
+        env_pinned("HALO_NEMOTRON_SHARED_RECOMPUTE_H_MIN_TOKENS", ""),
+        env_pinned("HALO_NEMOTRON_SHARED_RECOMPUTE_H_LAYERS", ""),
+        patch("halo.kernels.nemotron_memopt.torch.cuda.is_available", return_value=True),
+        patch("halo.kernels.nemotron_memopt.torch.cuda.current_device", return_value=0),
+        patch("halo.kernels.nemotron_memopt.torch.cuda.get_device_properties", return_value=b200),
+    ):
+        assert [should_recompute_shared_h_layer(500 + k, 49152) for k in range(23)] == [False] * 23
 
 
 if __name__ == "__main__":

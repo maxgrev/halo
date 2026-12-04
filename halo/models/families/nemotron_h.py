@@ -319,11 +319,12 @@ def _mamba_mixer_zero_cat_forward(mixer: nn.Module, hidden_states: torch.Tensor,
         **kwargs,
     ).transpose(1, 2)
 
-    A = -torch.exp(mixer.A_log.float())
+    fuse_a_log = env_flag("HALO_NEMOTRON_SSD_FUSE_A_LOG", True)
+    a_arg = mixer.A_log if fuse_a_log else -torch.exp(mixer.A_log.float())
     scan_output = nemotron_ssd_split_and_scan(
         conv_out,
         dt,
-        A,
+        a_arg,
         mixer.D,
         mixer.dt_bias,
         heads=mixer.num_heads,
@@ -335,6 +336,7 @@ def _mamba_mixer_zero_cat_forward(mixer: nn.Module, hidden_states: torch.Tensor,
         dt_limit=mixer.time_step_limit,
         return_final_states=False,
         seq_idx=kwargs.get("seq_idx"),
+        a_is_log=fuse_a_log,
     )
     scan_output = scan_output.reshape(batch_size, seq_len, mixer.intermediate_size)
     scan_output = mixer.norm(scan_output, gate)

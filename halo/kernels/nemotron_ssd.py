@@ -597,6 +597,7 @@ def _ssd_prep_fwd_kernel(
     HAS_DT_BIAS: tl.constexpr,
     HAS_DT_MAX: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
+    A_IS_LOG: tl.constexpr = False,
 ):
     i_bc = tl.program_id(0).to(tl.int64)
     i_h = tl.program_id(1).to(tl.int64)
@@ -618,6 +619,8 @@ def _ssd_prep_fwd_kernel(
     dt_clamped = tl.where(valid, dt_clamped, 0.0)
 
     a_h = tl.load(A_ptr + i_h).to(tl.float32)
+    if A_IS_LOG:
+        a_h = -tl.exp(a_h)
     g_val = tl.where(valid, a_h * dt_clamped, 0.0)
 
     if HAS_SEQ_IDX:
@@ -1071,6 +1074,7 @@ def _ssd_dx_dg_bwd_kernel(
     HAS_DT_MAX: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     USE_BF16_DOT: tl.constexpr,
+    A_IS_LOG: tl.constexpr = False,
 ):
     i_c = tl.program_id(0).to(tl.int64)
     i_bh = tl.program_id(1).to(tl.int64)
@@ -1088,6 +1092,8 @@ def _ssd_dx_dg_bwd_kernel(
     g_last = tl.load(p_gcs + last_idx)
     dt_c = tl.load(dt_out_ptr + ((i_b * T + t) * H + i_h), mask=valid, other=0.0)
     a_h = tl.load(A_ptr + i_h).to(tl.float32)
+    if A_IS_LOG:
+        a_h = -tl.exp(a_h)
     d_h = tl.load(D_ptr + i_h).to(tl.float32)
 
     if HAS_SEQ_IDX:
@@ -1442,6 +1448,7 @@ def _ssd_dx_dg_bwd_v2_kernel(
     USE_BF16_DOT: tl.constexpr,
     ALIGNED_P8: tl.constexpr,
     ALIGNED_N8: tl.constexpr,
+    A_IS_LOG: tl.constexpr = False,
 ):
     i_c = tl.program_id(0).to(tl.int64)
     i_bh = tl.program_id(1).to(tl.int64)
@@ -1476,6 +1483,8 @@ def _ssd_dx_dg_bwd_v2_kernel(
     g_last = tl.load(p_gcs + last_idx)
     dt_c = tl.load(dt_out_ptr + ((i_b * T + t) * H + i_h), mask=valid, other=0.0)
     a_h = tl.load(A_ptr + i_h).to(tl.float32)
+    if A_IS_LOG:
+        a_h = -tl.exp(a_h)
     d_h = tl.load(D_ptr + i_h).to(tl.float32)
 
     if HAS_SEQ_IDX:
@@ -1995,6 +2004,7 @@ def _ssd_reduce_param_grads_kernel(
     dA_part_ptr,
     dD_part_ptr,
     d_dt_bias_part_ptr,
+    A_ptr,
     dA_ptr,
     dD_ptr,
     d_dt_bias_ptr,
@@ -2003,6 +2013,7 @@ def _ssd_reduce_param_grads_kernel(
     BH: tl.constexpr,
     BR: tl.constexpr,
     HAS_DT_BIAS: tl.constexpr,
+    A_IS_LOG: tl.constexpr = False,
 ):
     pid = tl.program_id(0).to(tl.int64)
     offs_h = pid * BH + tl.arange(0, BH)
@@ -2020,6 +2031,9 @@ def _ssd_reduce_param_grads_kernel(
         if HAS_DT_BIAS:
             acc_b += tl.sum(tl.load(d_dt_bias_part_ptr + offs, mask=mask, other=0.0), axis=0)
 
+    if A_IS_LOG:
+        a_log = tl.load(A_ptr + offs_h, mask=mask_h, other=0.0).to(tl.float32)
+        acc_a = acc_a * (-tl.exp(a_log))
     tl.store(dA_ptr + offs_h, acc_a, mask=mask_h)
     tl.store(dD_ptr + offs_h, acc_d, mask=mask_h)
     if HAS_DT_BIAS:
@@ -2042,6 +2056,7 @@ def _run_ssd_prep_and_states(
     dt_limit: tuple[float, float],
     return_final_states: bool,
     use_bf16_dot: bool,
+    a_is_log: bool = False,
 ):
     batch, seq_len, heads, head_dim = hidden_states.shape
     groups, state_size = B.shape[2], B.shape[3]
@@ -2085,6 +2100,7 @@ def _run_ssd_prep_and_states(
         HAS_DT_BIAS=dt_bias is not None,
         HAS_DT_MAX=has_dt_max,
         HAS_SEQ_IDX=has_seq,
+        A_IS_LOG=a_is_log,
         num_warps=4,
     )
 
@@ -2188,6 +2204,7 @@ def _ssd_forward_core(
     return_final_states: bool,
     cast_free: bool,
     use_bf16_dot: bool,
+    a_is_log: bool = False,
 ):
     batch, seq_len, heads, head_dim = hidden_states.shape
     groups, state_size = B.shape[2], B.shape[3]
@@ -2205,6 +2222,7 @@ def _ssd_forward_core(
         dt_limit,
         return_final_states,
         use_bf16_dot,
+        a_is_log=a_is_log,
     )
 
     out_dtype = hidden_states.dtype if cast_free else torch.float32
@@ -2279,6 +2297,7 @@ def _ssd_backward_core(
     dt_limit: tuple[float, float],
     use_bf16_dot: bool,
     cast_free: bool,
+    a_is_log: bool = False,
 ):
     batch, seq_len, heads, head_dim = hidden_states.shape
     groups, state_size = B.shape[2], B.shape[3]
@@ -2302,6 +2321,7 @@ def _ssd_backward_core(
             dt_limit,
             False,
             use_bf16_dot,
+            a_is_log=a_is_log,
         )
         cb = _run_ssd_cb(B, C, seq_len, nt, use_bf16_dot, bp)
 
@@ -2403,6 +2423,8 @@ def _ssd_backward_core(
             and (c_s2 % 8 == 0)
         )
         v2_stages = 3 if use_bf16_dot else 2
+        dx_dg_warps = env_non_negative_int("HALO_NEMOTRON_SSD_DX_DG_V2_WARPS", 4) or 4
+        dx_dg_stages = env_non_negative_int("HALO_NEMOTRON_SSD_DX_DG_V2_STAGES", 2) or 2
         _ssd_dx_dg_bwd_v2_kernel[(nt, batch * heads)](
             hidden_states,
             dt,
@@ -2461,8 +2483,9 @@ def _ssd_backward_core(
             USE_BF16_DOT=use_bf16_dot,
             ALIGNED_P8=aligned_p8,
             ALIGNED_N8=aligned_n8,
-            num_warps=num_warps_block,
-            num_stages=v2_stages,
+            A_IS_LOG=a_is_log,
+            num_warps=dx_dg_warps,
+            num_stages=dx_dg_stages,
         )
 
         nk_grid = 1 if state_size <= 2 * bk else triton.cdiv(state_size, bk)
@@ -2569,6 +2592,7 @@ def _ssd_backward_core(
             HAS_DT_MAX=has_dt_max,
             HAS_SEQ_IDX=has_seq,
             USE_BF16_DOT=use_bf16_dot,
+            A_IS_LOG=a_is_log,
             num_warps=num_warps_block,
         )
 
@@ -2616,6 +2640,7 @@ def _ssd_backward_core(
             Q=q_per_group,
             HAS_SEQ_IDX=has_seq,
             USE_BF16_DOT=use_bf16_dot,
+            A_IS_LOG=a_is_log,
             num_warps=num_warps_block,
         )
 
@@ -2633,6 +2658,7 @@ def _ssd_backward_core(
             dA_part,
             dD_part,
             d_dt_bias_part,
+            A,
             dA,
             dD,
             d_dt_bias if d_dt_bias is not None else dA,
@@ -2641,10 +2667,14 @@ def _ssd_backward_core(
             BH=bh,
             BR=32,
             HAS_DT_BIAS=dt_bias_c is not None,
+            A_IS_LOG=a_is_log,
             num_warps=4,
         )
     else:
-        dA = dA_part.sum(dim=0).to(A.dtype)
+        dA_f32 = dA_part.sum(dim=0)
+        if a_is_log:
+            dA_f32 = dA_f32 * (-torch.exp(A.float()))
+        dA = dA_f32.to(A.dtype)
         dD = dD_part.sum(dim=0).to(D.dtype)
         d_dt_bias = d_dt_bias_part.sum(dim=0).to(dt_bias_c.dtype) if dt_bias_c is not None else None
     return d_dt, dA, dD, d_dt_bias, d_init
@@ -2667,6 +2697,7 @@ class _NemotronSSDChunkScan(torch.autograd.Function):
         dt_limit: tuple[float, float],
         return_final_states: bool,
         grad_enabled: bool = False,
+        a_is_log: bool = False,
     ):
         if hidden_states.stride(-1) != 1:
             hidden_states = hidden_states.contiguous()
@@ -2858,6 +2889,7 @@ class _NemotronSSDSplitAndScan(torch.autograd.Function):
         dt_limit: tuple[float, float],
         return_final_states: bool,
         grad_enabled: bool = False,
+        a_is_log: bool = False,
     ):
         if xBC.stride(-1) != 1:
             xBC = xBC.contiguous()
@@ -2903,6 +2935,7 @@ class _NemotronSSDSplitAndScan(torch.autograd.Function):
             return_final_states,
             cast_free,
             use_bf16_dot,
+            a_is_log=a_is_log,
         )
 
         ctx.has_saved_states = save_states
@@ -2919,6 +2952,7 @@ class _NemotronSSDSplitAndScan(torch.autograd.Function):
         ctx.use_bf16_dot = use_bf16_dot
         ctx.return_final_states = return_final_states
         ctx.cast_free = cast_free
+        ctx.a_is_log = a_is_log
         return (out, final_state) if return_final_states else out
 
     @staticmethod
@@ -2973,6 +3007,7 @@ class _NemotronSSDSplitAndScan(torch.autograd.Function):
             dt_limit=ctx.dt_limit,
             use_bf16_dot=ctx.use_bf16_dot,
             cast_free=ctx.cast_free,
+            a_is_log=ctx.a_is_log,
         )
         return (
             d_xBC,
@@ -2981,6 +3016,7 @@ class _NemotronSSDSplitAndScan(torch.autograd.Function):
             dD,
             d_dt_bias,
             d_init,
+            None,
             None,
             None,
             None,
@@ -3008,6 +3044,7 @@ def nemotron_ssd_split_and_scan(
     dt_limit: tuple[float, float] = (0.0, float("inf")),
     return_final_states: bool = False,
     seq_idx: torch.Tensor | None = None,
+    a_is_log: bool = False,
 ):
     """Fused zero-``chunk_cat`` Triton SSD scan directly over packed ``xBC = [x | B | C]``."""
     _KERNEL_HITS["ssd"] += 1
@@ -3029,6 +3066,7 @@ def nemotron_ssd_split_and_scan(
         dt_limit,
         return_final_states,
         grad_enabled,
+        bool(a_is_log),
     )
 
 

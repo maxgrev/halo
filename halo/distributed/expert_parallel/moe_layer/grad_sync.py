@@ -15,8 +15,8 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.grad_reduce import reduce_grad
 from halo.env import env_flag, env_positive_int
 
-# In-flight coalesced DP-average reductions: (work, flat_buf, params, divisor).
-_PENDING_DP_GRAD_REDUCTIONS: list[tuple[Any, torch.Tensor, list[torch.nn.Parameter], int]] = []
+# In-flight coalesced DP-average reductions: (work, flat_buf, params, post_divisor, dp_stream).
+_PENDING_DP_GRAD_REDUCTIONS: list[tuple[Any, torch.Tensor, list[torch.nn.Parameter], int, Any]] = []
 # Open multi-layer buckets waiting to hit ``ep_grad_sync_bucket_layers()`` or end-of-backward flush.
 # Keyed by (id(group), divisor, fp32, device) -> [group, layer_count, params, param_ids].
 _READY_BUCKETS: dict[tuple[int, int, bool, torch.device], list[Any]] = {}
@@ -28,6 +28,16 @@ _OUTER_FLUSH_TASK_ID: int | None = None
 _FLUSH_CALLBACK_QUEUED: bool = False
 # Registered side compute streams (e.g. shared-expert overlap) that must sync before bucketing replicated grads.
 _SIDE_COMPUTE_STREAMS: dict[int, torch.cuda.Stream] = {}
+# Dedicated high-priority streams for off-stream DP bucket pack + async all-reduce.
+_DP_SYNC_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _get_dp_sync_stream(dev_idx: int) -> torch.cuda.Stream:
+    stream = _DP_SYNC_STREAMS.get(dev_idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=dev_idx, priority=-1)
+        _DP_SYNC_STREAMS[dev_idx] = stream
+    return stream
 
 
 def register_side_compute_stream(dev_idx: int, stream: torch.cuda.Stream) -> None:
@@ -62,9 +72,20 @@ def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], 
     return router_grad_hook
 
 
-def _scatter_reduced_buffer(work: Any, flat_buf: torch.Tensor, params: list[torch.nn.Parameter], divisor: int) -> None:
+def _scatter_reduced_buffer(
+    work: Any,
+    flat_buf: torch.Tensor,
+    params: list[torch.nn.Parameter],
+    divisor: int,
+    dp_stream: Any = None,
+) -> None:
     if work is not None:
         work.wait()
+    if dp_stream is not None and flat_buf.is_cuda:
+        cur_stream = torch.cuda.current_stream(flat_buf.device)
+        if cur_stream != dp_stream:
+            cur_stream.wait_stream(dp_stream)
+            flat_buf.record_stream(cur_stream)
     if divisor != 1:
         flat_buf.mul_(1.0 / divisor)
     buf_dtype = flat_buf.dtype
@@ -112,10 +133,42 @@ def _drain_completed_dp_grad_reductions() -> int:
         is_completed = getattr(work, "is_completed", None)
         if not (callable(is_completed) and is_completed()):
             break
-        work, flat_buf, params, divisor = _PENDING_DP_GRAD_REDUCTIONS.pop(0)
-        _scatter_reduced_buffer(work, flat_buf, params, divisor)
+        work, flat_buf, params, divisor, dp_stream = _PENDING_DP_GRAD_REDUCTIONS.pop(0)
+        _scatter_reduced_buffer(work, flat_buf, params, divisor, dp_stream)
         drained += 1
     return drained
+
+
+def _resolve_dp_reduce_op(divisor: int, group: Any, *, is_cuda: bool) -> tuple[Any, int]:
+    """Use ``ReduceOp.AVG`` on CUDA when ``divisor == group.size()`` so NCCL fuses the divide and skips
+    ``flat_buf.mul_(1 / divisor)``."""
+    if divisor > 1 and is_cuda and group is not None and env_flag("HALO_EP_DP_REDUCE_AVG", True):
+        size_fn = getattr(group, "size", None)
+        if callable(size_fn) and size_fn() == divisor:
+            return dist.ReduceOp.AVG, 1
+    return dist.ReduceOp.SUM, divisor
+
+
+def _pack_grads_into_flat(ready_params: list[torch.nn.Parameter], flat_buf: torch.Tensor) -> None:
+    buf_dtype = flat_buf.dtype
+    same_dst: list[torch.Tensor] = []
+    same_src: list[torch.Tensor] = []
+    offset = 0
+    for p in ready_params:
+        g = p.grad.detach().reshape(-1)
+        n = g.numel()
+        dst_slice = flat_buf[offset : offset + n]
+        if g.dtype == buf_dtype:
+            same_dst.append(dst_slice)
+            same_src.append(g)
+        else:
+            dst_slice.copy_(g)
+        offset += n
+    if same_dst:
+        if len(same_dst) == 1:
+            same_dst[0].copy_(same_src[0])
+        else:
+            torch._foreach_copy_(same_dst, same_src)
 
 
 def _launch_dp_grad_bucket(
@@ -130,14 +183,37 @@ def _launch_dp_grad_bucket(
     if not ready_params:
         return
     first_grad = ready_params[0].grad
-    if first_grad is not None and first_grad.is_cuda:
+    is_cuda = first_grad is not None and first_grad.is_cuda
+    reduce_op, post_divisor = _resolve_dp_reduce_op(divisor, group, is_cuda=is_cuda)
+    if is_cuda:
         dev = first_grad.device
         dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
         side = _SIDE_COMPUTE_STREAMS.get(dev_idx)
+        default = torch.cuda.default_stream(dev)
+        cur = torch.cuda.current_stream(dev)
+        if env_flag("HALO_EP_ASYNC_DP_GRAD_SYNC_STREAM", True):
+            dp_stream = _get_dp_sync_stream(dev_idx)
+            total_numel = sum(p.grad.numel() for p in ready_params)
+            buf_dtype = torch.float32 if fp32 else first_grad.dtype
+            # Allocate flat_buf on default_stream (never inside dp_stream) to prevent cross-stream allocator pools.
+            with torch.cuda.stream(default):
+                flat_buf = torch.empty((total_numel,), dtype=buf_dtype, device=dev)
+                flat_buf.record_stream(dp_stream)
+            dp_stream.wait_stream(default)
+            if cur != default:
+                dp_stream.wait_stream(cur)
+            if side is not None and side != dp_stream:
+                dp_stream.wait_stream(side)
+            for p in ready_params:
+                if p.grad is not None:
+                    p.grad.record_stream(dp_stream)
+            with torch.cuda.stream(dp_stream):
+                _pack_grads_into_flat(ready_params, flat_buf)
+                work = dist.all_reduce(flat_buf, op=reduce_op, group=group, async_op=True)
+            _PENDING_DP_GRAD_REDUCTIONS.append((work, flat_buf, ready_params, post_divisor, dp_stream))
+            return
         if side is not None:
-            default = torch.cuda.default_stream(dev)
             default.wait_stream(side)
-            cur = torch.cuda.current_stream(dev)
             if cur != default:
                 default.wait_stream(cur)
             with torch.cuda.stream(default):
@@ -147,12 +223,12 @@ def _launch_dp_grad_bucket(
                 flat_buf = torch.cat(
                     [(p.grad.detach().float() if fp32 else p.grad.detach()).reshape(-1) for p in ready_params]
                 )
-                work = dist.all_reduce(flat_buf, op=dist.ReduceOp.SUM, group=group, async_op=True)
-            _PENDING_DP_GRAD_REDUCTIONS.append((work, flat_buf, ready_params, divisor))
+                work = dist.all_reduce(flat_buf, op=reduce_op, group=group, async_op=True)
+            _PENDING_DP_GRAD_REDUCTIONS.append((work, flat_buf, ready_params, post_divisor, None))
             return
     flat_buf = torch.cat([(p.grad.detach().float() if fp32 else p.grad.detach()).reshape(-1) for p in ready_params])
-    work = dist.all_reduce(flat_buf, op=dist.ReduceOp.SUM, group=group, async_op=True)
-    _PENDING_DP_GRAD_REDUCTIONS.append((work, flat_buf, ready_params, divisor))
+    work = dist.all_reduce(flat_buf, op=reduce_op, group=group, async_op=True)
+    _PENDING_DP_GRAD_REDUCTIONS.append((work, flat_buf, ready_params, post_divisor, None))
 
 
 def _enqueue_completed_layer_params(
@@ -241,8 +317,8 @@ def flush_pending_dp_average_grads(
         if _PENDING_DP_GRAD_REDUCTIONS:
             pending = list(_PENDING_DP_GRAD_REDUCTIONS)
             _PENDING_DP_GRAD_REDUCTIONS.clear()
-            for work, flat_buf, params, divisor in pending:
-                _scatter_reduced_buffer(work, flat_buf, params, divisor)
+            for work, flat_buf, params, divisor, dp_stream in pending:
+                _scatter_reduced_buffer(work, flat_buf, params, divisor, dp_stream)
     finally:
         _OUTER_FLUSH_TASK_ID = None
         _FLUSH_CALLBACK_QUEUED = False

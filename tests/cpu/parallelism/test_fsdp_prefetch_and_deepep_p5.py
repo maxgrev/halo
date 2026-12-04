@@ -9,6 +9,7 @@ import copy
 import gc
 import weakref
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -910,6 +911,87 @@ def test_drain_completed_fsdp2_async_rs_frees_completed_only(single_rank_mesh, m
     gc.collect()
     assert ref_holder[0]() is None
     fsdp_mod.reject_unfinished_fsdp2_backward(groups)
+
+
+def test_fsdp2_async_all_gather_streams_handles_idle_and_async_op():
+    """Wave 5D: ``_enable_async_all_gather_streams`` returns dedicated AG streams even when ``async_op=True`` or
+    ``training_state == TrainingState.IDLE``, and falls back cleanly before ``lazy_init``."""
+
+    class _FakeCommCtx:
+        def __init__(self, initialized: bool):
+            self.fallback_calls: list[tuple[bool, Any]] = []
+            if initialized:
+                self.all_gather_copy_in_stream = "copy_in_s"
+                self.all_gather_stream = "ag_s"
+
+        def get_all_gather_streams(self, async_op: bool, training_state: Any):
+            self.fallback_calls.append((async_op, training_state))
+            return ("current_s", "current_s")
+
+    # Pre-lazy_init: falls back cleanly to original method.
+    uninit = _FakeCommCtx(initialized=False)
+    fsdp_mod._enable_async_all_gather_streams(uninit)
+    assert uninit.get_all_gather_streams(True, TrainingState.IDLE) == ("current_s", "current_s")
+    assert len(uninit.fallback_calls) == 1
+
+    # Once lazy_init populates streams on the same comm_ctx instance, IDLE/FORWARD/PRE_BACKWARD use dedicated streams.
+    uninit.all_gather_copy_in_stream = "copy_in_s"
+    uninit.all_gather_stream = "ag_s"
+    assert uninit.get_all_gather_streams(True, TrainingState.IDLE) == ("copy_in_s", "ag_s")
+    assert uninit.get_all_gather_streams(True, TrainingState.FORWARD) == ("copy_in_s", "ag_s")
+    assert uninit.get_all_gather_streams(True, TrainingState.PRE_BACKWARD) == ("copy_in_s", "ag_s")
+    assert uninit.get_all_gather_streams(False, TrainingState.IDLE) == ("copy_in_s", "ag_s")
+    assert uninit.get_all_gather_streams(True, TrainingState.POST_BACKWARD) == ("current_s", "current_s")
+    assert len(uninit.fallback_calls) == 2
+
+    # Idempotent wrapping.
+    fn_before = uninit.get_all_gather_streams
+    fsdp_mod._enable_async_all_gather_streams(uninit)
+    assert uninit.get_all_gather_streams is fn_before
+
+
+def test_dp_grad_sync_resolve_reduce_op_avg_and_cpu_flush(monkeypatch):
+    """Wave 5D: ``_resolve_dp_reduce_op`` selects ``ReduceOp.AVG`` on CUDA when ``group.size() == divisor``,
+    falls back to ``SUM`` otherwise, and 5-tuple pending reductions flush cleanly."""
+    gs_mod = grad_sync_mod
+
+    class _FakeGroup:
+        def __init__(self, sz: int):
+            self._sz = sz
+
+        def size(self) -> int:
+            return self._sz
+
+    monkeypatch.delenv("HALO_EP_DP_REDUCE_AVG", raising=False)
+    assert gs_mod._resolve_dp_reduce_op(8, _FakeGroup(8), is_cuda=True) == (dist.ReduceOp.AVG, 1)
+    assert gs_mod._resolve_dp_reduce_op(8, _FakeGroup(4), is_cuda=True) == (dist.ReduceOp.SUM, 8)
+    assert gs_mod._resolve_dp_reduce_op(8, _FakeGroup(8), is_cuda=False) == (dist.ReduceOp.SUM, 8)
+    assert gs_mod._resolve_dp_reduce_op(1, _FakeGroup(1), is_cuda=True) == (dist.ReduceOp.SUM, 1)
+    monkeypatch.setenv("HALO_EP_DP_REDUCE_AVG", "0")
+    assert gs_mod._resolve_dp_reduce_op(8, _FakeGroup(8), is_cuda=True) == (dist.ReduceOp.SUM, 8)
+
+    # Verify CPU _launch_dp_grad_bucket + flush_pending_dp_average_grads with 5-tuple entries.
+    monkeypatch.delenv("HALO_EP_DP_REDUCE_AVG", raising=False)
+    p1 = nn.Parameter(torch.randn(4, 3))
+    p2 = nn.Parameter(torch.randn(2, 5))
+    p1.grad = torch.full_like(p1, 4.0)
+    p2.grad = torch.full_like(p2, 8.0)
+
+    seen_ops: list[Any] = []
+
+    def _fake_all_reduce(buf, op=dist.ReduceOp.SUM, group=None, async_op=False):
+        seen_ops.append(op)
+        return _CompletableWork(completed=True)
+
+    monkeypatch.setattr(gs_mod.dist, "all_reduce", _fake_all_reduce)
+    gs_mod._launch_dp_grad_bucket([p1, p2], divisor=4, group=_FakeGroup(4), fp32=True)
+    assert len(gs_mod._PENDING_DP_GRAD_REDUCTIONS) == 1
+    assert len(gs_mod._PENDING_DP_GRAD_REDUCTIONS[0]) == 5
+    gs_mod.flush_pending_dp_average_grads()
+    assert gs_mod._PENDING_DP_GRAD_REDUCTIONS == []
+    assert seen_ops == [dist.ReduceOp.SUM]
+    torch.testing.assert_close(p1.grad, torch.full_like(p1, 1.0))
+    torch.testing.assert_close(p2.grad, torch.full_like(p2, 2.0))
 
 
 if __name__ == "__main__":
