@@ -186,7 +186,7 @@ class EPLayersMixin:
         high_max_tokens, high_max_layers = _resolve_ep_high_gc_budget(
             self._ep_config, config, direct_max_tokens, selective_max_tokens
         )
-        gc_extra: dict[str, int] = {}
+        gc_extra: dict[str, object] = {}
         if direct_max_tokens > 0:
             gc_extra["direct_max_tokens"] = direct_max_tokens
         if selective_max_tokens > 0:
@@ -194,6 +194,12 @@ class EPLayersMixin:
         if high_max_tokens > 0 and high_max_layers > 0:
             gc_extra["high_max_tokens"] = high_max_tokens
             gc_extra["high_max_layers"] = high_max_layers
+        if gc_extra:
+            first_disp = getattr(ep_layers[0], "dispatcher", None)
+            first_group = getattr(first_disp, "dispatch_group", None)
+            first_topk = int(getattr(ep_layers[0], "top_k", 0) or 0)
+            if first_group is not None and first_topk > 0:
+                gc_extra["token_sync_spec"] = (first_group, first_topk)
         enable_scoped_gradient_checkpointing(self.model, gradient_checkpointing_kwargs=gc_kwargs, **gc_extra)
         # TRL's disable_gradient_checkpointing context manager re-enables GC from these kwargs on exit. Left on,
         # transformers' Trainer re-installs a bare checkpoint in train().

@@ -12,9 +12,13 @@ import threading
 from collections.abc import Callable
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
+
+from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, ep_dispatch_capacity
+from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
 
 logger = logging.getLogger(__name__)
 
@@ -165,12 +169,48 @@ def _is_direct_eligible_tensor(hs: torch.Tensor) -> bool:
     return hs.is_cuda
 
 
+def _resolve_rank_uniform_tokens(
+    local_tokens: int,
+    device: torch.device,
+    token_sync_spec: tuple[object, int] | None,
+) -> int:
+    """Resolve a rank-uniform token count across an EP dispatch group by sharing DeepEP's ``capacity_scope``.
+
+    When ``capacity_scope.open_forwards > 0`` (the hooked model forward is active on every rank) and ``dist`` is
+    initialized with >1 rank in ``dispatch_group``, Layer 0 performs the exact ``MAX`` all-reduce and stores
+    ``ep_dispatch_capacity(max_tokens)`` in ``capacity_scope``. All subsequent decoder layers and every MoE layer's
+    ``_ElasticBackend._resolve_capacity`` hit that cached value (0 net extra collectives/syncs vs stock Halo) while
+    guaranteeing every EP rank picks the identical GC tier even on uneven variable-length microbatches.
+    """
+    if token_sync_spec is None:
+        return local_tokens
+    dispatch_group, top_k = token_sync_spec
+    if dispatch_group is None or top_k <= 0:
+        return local_tokens
+    if not dist.is_initialized():
+        return local_tokens
+    if not (EP_CAPACITY_DEDUP and capacity_scope.open_forwards > 0):
+        return local_tokens
+    if dist.get_world_size(dispatch_group) <= 1:
+        return local_tokens
+    gid = id(dispatch_group)
+    cached = capacity_scope.lookup(gid, top_k)
+    if cached is not None:
+        return cached
+    cap = torch.tensor([local_tokens], device=device, dtype=torch.int64)
+    dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=dispatch_group)
+    needed = ep_dispatch_capacity(int(cap.item()))
+    capacity_scope.store(dispatch_group, gid, top_k, needed)
+    return needed
+
+
 def scoped_checkpoint_func(
     inner: Callable,
     *,
     direct_max_tokens: int = 0,
     selective_max_tokens: int = 0,
     high_max_tokens: int = 0,
+    token_sync_spec: tuple[object, int] | None = None,
 ) -> Callable:
     """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all.
     When ``direct_max_tokens > 0`` (all layers), ``selective_max_tokens > 0`` (non-heavy layers in hybrid models), or
@@ -181,6 +221,7 @@ def scoped_checkpoint_func(
             getattr(inner, "_direct_max_tokens", 0) == direct_max_tokens
             and getattr(inner, "_selective_max_tokens", 0) == selective_max_tokens
             and getattr(inner, "_high_max_tokens", 0) == high_max_tokens
+            and getattr(inner, "_token_sync_spec", None) == token_sync_spec
         ):
             return inner
         inner = inner.__wrapped__
@@ -191,7 +232,8 @@ def scoped_checkpoint_func(
         if (direct_max_tokens > 0 or selective_max_tokens > 0 or high_max_tokens > 0) and training_forward:
             hs = _extract_hidden_tensor(function, args, kwargs)
             if hs is not None and _is_direct_eligible_tensor(hs) and hs.shape[-1] > 0:
-                num_tokens = hs.numel() // hs.shape[-1]
+                local_tokens = hs.numel() // hs.shape[-1]
+                num_tokens = _resolve_rank_uniform_tokens(local_tokens, hs.device, token_sync_spec)
                 if direct_max_tokens > 0 and num_tokens <= direct_max_tokens:
                     _GC_HITS["direct_hits"] += 1
                     return function(*args, **kwargs)
@@ -215,6 +257,7 @@ def scoped_checkpoint_func(
     scoped._direct_max_tokens = direct_max_tokens
     scoped._selective_max_tokens = selective_max_tokens
     scoped._high_max_tokens = high_max_tokens
+    scoped._token_sync_spec = token_sync_spec
     return scoped
 
 
@@ -225,6 +268,7 @@ def install_recompute_scopes(
     selective_max_tokens: int = 0,
     high_max_tokens: int = 0,
     high_max_layers: int = 0,
+    token_sync_spec: tuple[object, int] | None = None,
 ) -> int:
     """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
     already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function."""
@@ -253,6 +297,7 @@ def install_recompute_scopes(
             direct_max_tokens=direct_max_tokens,
             selective_max_tokens=layer_selective,
             high_max_tokens=layer_high,
+            token_sync_spec=token_sync_spec,
         )
     return len(checkpointed)
 
@@ -277,6 +322,7 @@ def _scoped_enable(
     selective_max_tokens: int = 0,
     high_max_tokens: int = 0,
     high_max_layers: int = 0,
+    token_sync_spec: tuple[object, int] | None = None,
 ) -> Callable:
     """``enable`` followed by the scope install, taking the checkpoint kwargs first or as ``kwargs_name``."""
 
@@ -291,6 +337,7 @@ def _scoped_enable(
             selective_max_tokens=selective_max_tokens,
             high_max_tokens=high_max_tokens,
             high_max_layers=high_max_layers,
+            token_sync_spec=token_sync_spec,
         )
         return result
 
@@ -299,6 +346,7 @@ def _scoped_enable(
     enable_with_scopes._selective_max_tokens = selective_max_tokens
     enable_with_scopes._high_max_tokens = high_max_tokens
     enable_with_scopes._high_max_layers = high_max_layers
+    enable_with_scopes._token_sync_spec = token_sync_spec
     return enable_with_scopes
 
 
@@ -309,6 +357,7 @@ def _rescope_on_reenable(
     selective_max_tokens: int = 0,
     high_max_tokens: int = 0,
     high_max_layers: int = 0,
+    token_sync_spec: tuple[object, int] | None = None,
 ) -> None:
     """A re-enable installs HF's bare checkpoint function, and online GRPO re-enables every step. Both spellings are
     wrapped: TRL calls ``gradient_checkpointing_enable``, transformers' Trainer ``activation_checkpointing_enable``."""
@@ -325,6 +374,7 @@ def _rescope_on_reenable(
                 and getattr(enable, "_selective_max_tokens", 0) == selective_max_tokens
                 and getattr(enable, "_high_max_tokens", 0) == high_max_tokens
                 and getattr(enable, "_high_max_layers", 0) == high_max_layers
+                and getattr(enable, "_token_sync_spec", None) == token_sync_spec
             ):
                 continue
             enable = enable.__wrapped__
@@ -339,6 +389,7 @@ def _rescope_on_reenable(
                 selective_max_tokens=selective_max_tokens,
                 high_max_tokens=high_max_tokens,
                 high_max_layers=high_max_layers,
+                token_sync_spec=token_sync_spec,
             ),
         )
 
@@ -351,6 +402,7 @@ def enable_scoped_gradient_checkpointing(
     selective_max_tokens: int = 0,
     high_max_tokens: int = 0,
     high_max_layers: int = 0,
+    token_sync_spec: tuple[object, int] | None = None,
 ) -> None:
     """An EP layer replays its DeepEP dispatch/combine from the scope, as a fresh all-to-all in the recompute would
     invalidate the handle the first pass's backward still holds."""
@@ -372,6 +424,7 @@ def enable_scoped_gradient_checkpointing(
         selective_max_tokens=selective_max_tokens,
         high_max_tokens=high_max_tokens,
         high_max_layers=high_max_layers,
+        token_sync_spec=token_sync_spec,
     )
     if scoped == 0:
         raise RuntimeError(
@@ -385,6 +438,7 @@ def enable_scoped_gradient_checkpointing(
         selective_max_tokens=selective_max_tokens,
         high_max_tokens=high_max_tokens,
         high_max_layers=high_max_layers,
+        token_sync_spec=token_sync_spec,
     )
     selective_layers = sum(
         1

@@ -15,10 +15,17 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.distributed.expert_parallel.deepep.capacity import (
+    _enter_hooked_forward,
+    _leave_hooked_forward,
+    capacity_scope,
+    ep_dispatch_capacity,
+)
 from halo.env import env_pinned
 from halo.models.gradient_checkpointing import (
     RecomputeScope,
     _is_attention_layer,
+    _resolve_rank_uniform_tokens,
     active_recompute_scope,
     enable_scoped_gradient_checkpointing,
     get_checkpoint_scope_hits,
@@ -891,6 +898,49 @@ def test_resolve_ep_high_gc_budget_env_and_vram_gates():
         env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", ""),
     ):
         assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (0, 0)
+
+
+def test_ep_rank_uniform_token_sync_shares_capacity_scope():
+    """Uneven EP ranks (e.g. 15,000 vs 20,000 tokens) must resolve the same MAX capacity via capacity_scope once."""
+    fake_group = object()
+    top_k = 6
+    all_reduce_calls: list[int] = []
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        all_reduce_calls.append(int(tensor.item()))
+        # Simulate peer rank holding 20,000 tokens (> local 15,000)
+        tensor.fill_(max(int(tensor.item()), 20000))
+
+    capacity_scope.clear()
+    capacity_scope.open_forwards = 0
+    capacity_scope.nested_forward_ended = False
+
+    with (
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.get_world_size", return_value=8),
+        patch("torch.distributed.all_reduce", side_effect=fake_all_reduce),
+    ):
+        # Outside hooked forward (open_forwards == 0): zero dist calls, returns local tokens.
+        assert _resolve_rank_uniform_tokens(15000, torch.device("cpu"), (fake_group, top_k)) == 15000
+        assert all_reduce_calls == []
+
+        # Inside hooked forward: Layer 0 all-reduces once -> 20,224; Layer 1..N & DeepEP hit capacity_scope cache!
+        _enter_hooked_forward()
+        try:
+            expected = ep_dispatch_capacity(20000)
+            assert expected == 20224
+            r0 = _resolve_rank_uniform_tokens(15000, torch.device("cpu"), (fake_group, top_k))
+            r1 = _resolve_rank_uniform_tokens(15000, torch.device("cpu"), (fake_group, top_k))
+            assert r0 == expected and r1 == expected
+            assert len(all_reduce_calls) == 1
+            assert capacity_scope.lookup(id(fake_group), top_k) == expected
+        finally:
+            _leave_hooked_forward()
+            capacity_scope.clear()
+
+        # Without token_sync_spec: zero dist calls.
+        assert _resolve_rank_uniform_tokens(15000, torch.device("cpu"), None) == 15000
+        assert len(all_reduce_calls) == 1
 
 
 if __name__ == "__main__":
