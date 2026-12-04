@@ -1,0 +1,248 @@
+"""Wave 5B tests for AdamWBF16 deferred per-parameter pre-scaling and launch tuning knobs."""
+
+import pytest
+import torch
+import torch.nn as nn
+
+from halo.optimizers import adamw_bf16
+from halo.optimizers.adamw_bf16 import (
+    _BLOCKS_PER_PROGRAM,
+    _ROW_PRE_SCALE,
+    AdamWBF16,
+    _fused_update,
+    _launch_fused,
+    _launch_tables,
+)
+from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE
+
+
+class _CudaParameter(nn.Parameter):
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+
+def _make_mixed_params(seed: int = 0) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
+    """Return ``(expert_params, non_expert_params)`` mixing bf16 and fp32 tensors with deterministic grads."""
+    gen = torch.Generator().manual_seed(seed)
+    expert_params = [
+        nn.Parameter(torch.randn(16, 8, generator=gen).bfloat16()),
+        nn.Parameter(torch.randn(16, 8, generator=gen).float()),
+    ]
+    non_expert_params = [
+        nn.Parameter(torch.randn(16, 8, generator=gen).bfloat16()),
+        nn.Parameter(torch.randn(16, 8, generator=gen).float()),
+    ]
+    for p in expert_params + non_expert_params:
+        p.grad = (torch.randn(p.shape, generator=gen) * 2.5).to(p.dtype)
+    return expert_params, non_expert_params
+
+
+def _named(expert_params: list[nn.Parameter], non_expert_params: list[nn.Parameter]) -> list[tuple[str, nn.Parameter]]:
+    return [(f"expert_{i}", p) for i, p in enumerate(expert_params)] + [
+        (f"dense_{i}", p) for i, p in enumerate(non_expert_params)
+    ]
+
+
+@pytest.mark.parametrize("with_clip_scale", [False, True], ids=["no_clip", "with_clip"])
+@pytest.mark.parametrize("divisor", [8, 4], ids=["div8", "div4"])
+def test_defer_param_grad_scale_matches_manual_mul_bit_exact(with_clip_scale: bool, divisor: int):
+    """Deferred per-param pre-scale (+ optional clip scale) matches manual ``grad.mul_(1/divisor)`` bit for bit on
+    both eager bf16 and fp32 parameters."""
+    inv_divisor = 1.0 / divisor
+    clip_scale = torch.tensor(0.37, dtype=torch.float32) if with_clip_scale else None
+
+    ref_exp, ref_dense = _make_mixed_params(seed=17)
+    for p in ref_exp:
+        p.grad.mul_(inv_divisor)
+    ref_opt = AdamWBF16(_named(ref_exp, ref_dense), lr=1e-2, weight_decay=0.05, use_triton=False)
+    if clip_scale is not None:
+        ref_opt.defer_grad_scale(clip_scale)
+    ref_opt.step()
+
+    def_exp, def_dense = _make_mixed_params(seed=17)
+    exp_grads_before = [p.grad.clone() for p in def_exp]
+    def_opt = AdamWBF16(_named(def_exp, def_dense), lr=1e-2, weight_decay=0.05, use_triton=False)
+    def_opt.defer_param_grad_scale({id(p) for p in def_exp}, inv_divisor)
+    if clip_scale is not None:
+        def_opt.defer_grad_scale(clip_scale)
+    def_opt.step()
+
+    for p, before in zip(def_exp, exp_grads_before, strict=True):
+        assert torch.equal(p.grad, before), "deferred pre-scale must not mutate expert grads in place"
+
+    for got, want in zip(def_exp + def_dense, ref_exp + ref_dense, strict=True):
+        assert torch.equal(got.detach(), want.detach())
+        assert torch.equal(def_opt.state[got]["exp_avg"], ref_opt.state[want]["exp_avg"])
+        assert torch.equal(def_opt.state[got]["exp_avg_sq"], ref_opt.state[want]["exp_avg_sq"])
+
+
+def test_step_and_zero_grad_clear_deferred_param_grad_scale():
+    """Deferred per-param scales are one-shot and cleared by both ``step()`` and ``zero_grad()``."""
+    exp_a, dense_a = _make_mixed_params(seed=3)
+    opt_a = AdamWBF16(_named(exp_a, dense_a), lr=1e-2, use_triton=False)
+    opt_a.defer_param_grad_scale({id(p) for p in exp_a}, 0.125)
+    opt_a.zero_grad()
+    assert opt_a._param_grad_scales is None
+
+    # After zero_grad(), setting fresh grads and stepping must apply NO pre-scale.
+    exp_b, dense_b = _make_mixed_params(seed=3)
+    opt_b = AdamWBF16(_named(exp_b, dense_b), lr=1e-2, use_triton=False)
+    for pa, pb in zip(exp_a + dense_a, exp_b + dense_b, strict=True):
+        pa.grad = pb.grad.clone()
+    opt_a.step()
+    opt_b.step()
+    for pa, pb in zip(exp_a + dense_a, exp_b + dense_b, strict=True):
+        assert torch.equal(pa.detach(), pb.detach())
+
+    # Step 2 after a step that DID consume a deferred pre-scale must not leak it into step 2.
+    opt_a.defer_param_grad_scale({id(p) for p in exp_a}, 0.125)
+    for p in exp_b:
+        p.grad.mul_(0.125)
+    opt_a.step()
+    opt_b.step()
+    assert opt_a._param_grad_scales is None
+
+    gen = torch.Generator().manual_seed(99)
+    for pa, pb in zip(exp_a + dense_a, exp_b + dense_b, strict=True):
+        g = torch.randn(pa.shape, generator=gen).to(pa.dtype)
+        pa.grad = g.clone()
+        pb.grad = g.clone()
+    opt_a.step()
+    opt_b.step()
+    for pa, pb in zip(exp_a + dense_a, exp_b + dense_b, strict=True):
+        assert torch.equal(pa.detach(), pb.detach())
+        assert torch.equal(opt_a.state[pa]["exp_avg"], opt_b.state[pb]["exp_avg"])
+        assert torch.equal(opt_a.state[pa]["exp_avg_sq"], opt_b.state[pb]["exp_avg_sq"])
+
+
+def test_clear_deferred_param_grad_scale_discards_pending_scale():
+    exp, dense = _make_mixed_params(seed=5)
+    opt = AdamWBF16(_named(exp, dense), lr=1e-2, use_triton=False)
+    opt.defer_param_grad_scale({id(p) for p in exp}, 0.125)
+    assert opt._param_grad_scales is not None
+    opt.clear_deferred_param_grad_scale()
+    assert opt._param_grad_scales is None
+
+
+def test_launch_tables_builds_9_row_hparams_with_pre_scale():
+    """``_launch_tables`` emits 9 rows with ``_ROW_PRE_SCALE`` when updates carry pre-scales, and 8 rows otherwise."""
+    group = {"lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01}
+    p_exp = nn.Parameter(torch.zeros(32, dtype=torch.bfloat16))
+    p_dense = nn.Parameter(torch.zeros(32, dtype=torch.bfloat16))
+    p_exp.grad = torch.ones_like(p_exp)
+    p_dense.grad = torch.ones_like(p_dense)
+    st_exp = {"step": 1, "exp_avg": torch.zeros_like(p_exp), "exp_avg_sq": torch.zeros_like(p_exp)}
+    st_dense = {"step": 1, "exp_avg": torch.zeros_like(p_dense), "exp_avg_sq": torch.zeros_like(p_dense)}
+
+    # Without pre_scale: 8 rows.
+    u_plain = [_fused_update(p_exp, "e", st_exp, group), _fused_update(p_dense, "d", st_dense, group)]
+    _, hparams_plain, _ = _launch_tables(u_plain)
+    assert hparams_plain.shape == (8, 2)
+
+    # With mixed pre_scale (0.125 vs 1.0): 9 rows, row 8 matches per-tensor scale.
+    u_mixed = [
+        _fused_update(p_exp, "e", st_exp, group, pre_scale=0.125),
+        _fused_update(p_dense, "d", st_dense, group, pre_scale=1.0),
+    ]
+    _, hparams_mixed, _ = _launch_tables(u_mixed)
+    assert hparams_mixed.shape == (9, 2)
+    assert torch.equal(hparams_mixed[:8], hparams_plain)
+    assert torch.equal(hparams_mixed[_ROW_PRE_SCALE.value], torch.tensor([0.125, 1.0], dtype=torch.float32))
+
+    # Uniform pre_scale fast path also emits 9 rows.
+    u_uniform = [
+        _fused_update(p_exp, "e", st_exp, group, pre_scale=0.125),
+        _fused_update(p_dense, "d", st_dense, group, pre_scale=0.125),
+    ]
+    _, hparams_uniform, _ = _launch_tables(u_uniform)
+    assert hparams_uniform.shape == (9, 2)
+    assert torch.equal(hparams_uniform[_ROW_PRE_SCALE.value], torch.tensor([0.125, 0.125], dtype=torch.float32))
+
+
+def test_fused_step_populates_9_row_hparams_and_env_knobs(monkeypatch):
+    """Fused launch reads ``HALO_ADAM_MAXNREG`` (0 omits ``maxnreg``), ``HALO_ADAM_BLOCKS_PER_PROGRAM``, and dispatches
+    to ``_adam_bf16_sr_prescale_kernel`` when ``defer_param_grad_scale`` is active."""
+    recorded: list[tuple[str, tuple, dict]] = []
+
+    class _FakeKernel:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                recorded.append((self.tag, grid, kwargs))
+
+            return launch
+
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_kernel", _FakeKernel("plain"))
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_prescale_kernel", _FakeKernel("prescale"))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    adamw_bf16._tensors_per_launch.cache_clear()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (9, 0))
+
+    try:
+        p_exp = _CudaParameter(torch.zeros(SR_BLOCK_SIZE * 8, dtype=torch.bfloat16))
+        p_dense = _CudaParameter(torch.zeros(SR_BLOCK_SIZE * 8, dtype=torch.bfloat16))
+        p_exp.grad = torch.ones_like(p_exp)
+        p_dense.grad = torch.ones_like(p_dense)
+        opt = AdamWBF16([("expert", p_exp), ("dense", p_dense)], lr=1e-3)
+
+        monkeypatch.setenv("HALO_ADAM_MAXNREG", "48")
+        monkeypatch.setenv("HALO_ADAM_BLOCKS_PER_PROGRAM", "4")
+        opt.defer_param_grad_scale({id(p_exp)}, 0.125)
+        opt.step()
+
+        assert len(recorded) == 1
+        tag, grid, kwargs = recorded[0]
+        # 8 blocks per tensor / 4 blocks per program = 2 programs per tensor -> 4 total.
+        assert tag == "prescale"
+        assert grid == (4,)
+        assert kwargs["BLOCKS_PER_PROGRAM"] == 4
+        assert kwargs["maxnreg"] == 48
+
+        # HALO_ADAM_MAXNREG=0 omits maxnreg (uncapped), and plain step dispatches to _adam_bf16_sr_kernel.
+        recorded.clear()
+        monkeypatch.setenv("HALO_ADAM_MAXNREG", "0")
+        monkeypatch.delenv("HALO_ADAM_BLOCKS_PER_PROGRAM", raising=False)
+        opt.step()
+
+        assert len(recorded) == 1
+        tag, grid, kwargs = recorded[0]
+        assert tag == "plain"
+        assert grid == (2,)
+        assert kwargs["BLOCKS_PER_PROGRAM"] == _BLOCKS_PER_PROGRAM
+        assert "maxnreg" not in kwargs
+    finally:
+        adamw_bf16._tensors_per_launch.cache_clear()
+
+
+def test_launch_fused_selects_prescale_kernel_from_hparams_rows(monkeypatch):
+    """``_launch_fused`` keeps its 7-arg signature and selects ``_adam_bf16_sr_prescale_kernel`` for 9-row hparams."""
+    seen: list[str] = []
+
+    class _FakeKernel:
+        def __init__(self, tag: str) -> None:
+            self._tag = tag
+
+        def __getitem__(self, _grid):
+            return lambda *args, **kwargs: seen.append(self._tag)
+
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_kernel", _FakeKernel("plain"))
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_prescale_kernel", _FakeKernel("prescale"))
+    p = nn.Parameter(torch.zeros(32, dtype=torch.bfloat16))
+    p.grad = torch.ones_like(p)
+    st = {"step": 1, "exp_avg": torch.zeros_like(p), "exp_avg_sq": torch.zeros_like(p)}
+    group = {"lr": 1e-3, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.0}
+
+    u8 = [_fused_update(p, "w", st, group)]
+    _launch_fused(u8, *_launch_tables(u8), None, None, 1)
+    assert seen[-1] == "plain"
+
+    u9 = [_fused_update(p, "w", st, group, pre_scale=0.125)]
+    _launch_fused(u9, *_launch_tables(u9), None, None, 1)
+    assert seen[-1] == "prescale"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

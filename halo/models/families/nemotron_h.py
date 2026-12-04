@@ -16,6 +16,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from transformers import masking_utils
 
+import halo.models.gradient_checkpointing as _gc_mod
 from halo.env import env_flag
 from halo.kernels.fused_relu2 import (
     fused_relu2,
@@ -23,7 +24,7 @@ from halo.kernels.fused_relu2 import (
     fused_relu2_op,
     is_relu2_activation,
 )
-from halo.kernels.fused_rmsnorm_residual import fused_rmsnorm, fused_rmsnorm_enabled
+from halo.kernels.fused_rmsnorm_residual import fused_add_rmsnorm, fused_rmsnorm, fused_rmsnorm_enabled
 from halo.kernels.nemotron_ssd import (
     can_use_nemotron_ssd,
     fast_split3_last_dim,
@@ -36,7 +37,11 @@ from halo.kernels.nemotron_ssd import (
 )
 from halo.models.attention.backend_setup import POSIDS_PACKED_MEMO_ATTR, flash_posids_memo_enabled
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import (
+    active_recompute_scope,
+    in_backward_pass,
+    patch_layer_forward,
+)
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -257,34 +262,41 @@ def _can_use_mamba_zero_cat(
     hidden_states: torch.Tensor,
     seq_idx: torch.Tensor | None,
 ) -> bool:
-    if hidden_states.ndim != 3:
+    if hidden_states.ndim != 3 or hidden_states.shape[1] < 1:
         return False
     if seq_idx is not None and not seq_idx.is_cuda:
         return False
-    if getattr(mixer, "d_mlp", 0) != 0:
-        return False
-    if mixer.activation not in ("silu", "swish"):
-        return False
     if nemotron_modeling.causal_conv1d_fn is None:
         return False
-    _, seq_len, _ = hidden_states.shape
-    heads = mixer.num_heads
-    head_dim = mixer.head_dim
-    groups = mixer.n_groups
-    state_size = mixer.ssm_state_size
-    if seq_len < 1 or heads < 1 or groups < 1 or heads % groups != 0:
-        return False
-    if head_dim < 16 or state_size < 16:
-        return False
-    d_inner = heads * head_dim
-    if mixer.intermediate_size != d_inner or mixer.conv_dim != d_inner + 2 * groups * state_size:
-        return False
-    if mixer.A_log.shape != (heads,) or mixer.D.shape != (heads,):
+    static_ok = getattr(mixer, "_halo_mamba_zero_cat_static_ok", None)
+    if static_ok is None:
+        heads = mixer.num_heads
+        head_dim = mixer.head_dim
+        groups = mixer.n_groups
+        state_size = mixer.ssm_state_size
+        d_inner = heads * head_dim
+        dt_bias = mixer.dt_bias
+        static_ok = (
+            getattr(mixer, "d_mlp", 0) == 0
+            and mixer.activation in ("silu", "swish")
+            and heads >= 1
+            and groups >= 1
+            and heads % groups == 0
+            and head_dim >= 16
+            and state_size >= 16
+            and mixer.intermediate_size == d_inner
+            and mixer.conv_dim == d_inner + 2 * groups * state_size
+            and mixer.A_log.shape == (heads,)
+            and mixer.D.shape == (heads,)
+            and (dt_bias is None or dt_bias.shape == (heads,))
+        )
+        mixer._halo_mamba_zero_cat_static_ok = static_ok
+    if not static_ok:
         return False
     if not mixer.A_log.is_cuda or not mixer.D.is_cuda:
         return False
     dt_bias = mixer.dt_bias
-    return dt_bias is None or (dt_bias.shape == (heads,) and dt_bias.is_cuda)
+    return dt_bias is None or dt_bias.is_cuda
 
 
 def _mamba_mixer_zero_cat_forward(mixer: nn.Module, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -467,25 +479,86 @@ def reset_nemotron_fast_mask_hits() -> None:
     _FAST_MASK_HITS = 0
 
 
+def nemotron_fused_residual_norm_enabled() -> bool:
+    """Fuse residual-add + next-layer RMSNorm across consecutive direct Nemotron-H blocks and ``norm_f``."""
+    return env_flag("HALO_NEMOTRON_FUSED_RESIDUAL_NORM", True) and fused_rmsnorm_enabled()
+
+
+def _is_fused_residual_eligible_tensor(tensor: torch.Tensor) -> bool:
+    """CUDA gate for fused residual-add + RMSNorm chaining; isolated so CPU tests can exercise the full loop."""
+    return tensor.is_cuda
+
+
 def _is_plain_nemotron_rms_norm(norm: object) -> bool:
-    if not isinstance(norm, _STOCK_RMS_NORM_CLS):
+    static_ok = getattr(norm, "_halo_plain_rms_static_ok", None)
+    if static_ok is None:
+        if not isinstance(norm, _STOCK_RMS_NORM_CLS):
+            return False
+        static_ok = (
+            bool(getattr(norm, "with_scale", True))
+            and getattr(norm, "offset", 0.0) == 0.0
+            and getattr(norm, "native_rms_casting_mode", "gemma") == "gemma"
+            and hasattr(norm, "weight")
+            and hasattr(norm, "variance_epsilon")
+        )
+        norm._halo_plain_rms_static_ok = static_ok
+    if not static_ok:
         return False
     if norm._forward_hooks or norm._forward_pre_hooks or norm._backward_hooks or norm._backward_pre_hooks:
         return False
-    if (
+    return not (
         nn.modules.module._global_forward_hooks
         or nn.modules.module._global_forward_pre_hooks
         or nn.modules.module._global_backward_hooks
         or nn.modules.module._global_backward_pre_hooks
+    )
+
+
+def _block_can_fuse_residual_norm(mixer_block: nn.Module) -> bool:
+    return (
+        isinstance(mixer_block, nemotron_modeling.NemotronHBlock)
+        and getattr(type(mixer_block).forward, "_halo_nemotron_patched", False)
+        and _is_plain_nemotron_rms_norm(getattr(mixer_block, "norm", None))
+    )
+
+
+def _block_will_run_direct(
+    mixer_block: nn.Module,
+    hidden_states: torch.Tensor,
+    token_cache: dict[tuple[int, int] | None, int],
+) -> bool:
+    """True when ``mixer_block`` will execute directly without wrapping in ``CheckpointFunction``."""
+    if not (
+        mixer_block.training and getattr(mixer_block, "gradient_checkpointing", False) and torch.is_grad_enabled()
+    ):
+        return True
+    if in_backward_pass():
+        return False
+    if (
+        not _gc_mod._is_direct_eligible_tensor(hidden_states)
+        or hidden_states.ndim < 2
+        or not hidden_states.is_floating_point()
+        or hidden_states.shape[-1] <= 0
     ):
         return False
-    if not getattr(norm, "with_scale", True):
+    gc_func = getattr(mixer_block, "_gradient_checkpointing_func", None)
+    if gc_func is None or not getattr(gc_func, "_ep_scoped", False):
         return False
-    if getattr(norm, "offset", 0.0) != 0.0:
+    max_tok = max(
+        getattr(gc_func, "_direct_max_tokens", 0),
+        getattr(gc_func, "_selective_max_tokens", 0),
+        getattr(gc_func, "_high_max_tokens", 0),
+    )
+    if max_tok <= 0:
         return False
-    if getattr(norm, "native_rms_casting_mode", "gemma") != "gemma":
-        return False
-    return hasattr(norm, "weight") and hasattr(norm, "variance_epsilon")
+    token_sync_spec = getattr(gc_func, "_token_sync_spec", None)
+    cache_key = (id(token_sync_spec[0]), token_sync_spec[1]) if token_sync_spec is not None else None
+    num_tokens = token_cache.get(cache_key)
+    if num_tokens is None:
+        local_tokens = hidden_states.numel() // hidden_states.shape[-1]
+        num_tokens = _gc_mod._resolve_rank_uniform_tokens(local_tokens, hidden_states.device, token_sync_spec)
+        token_cache[cache_key] = num_tokens
+    return num_tokens <= max_tok
 
 
 def _patch_rms_norm() -> None:
@@ -521,7 +594,12 @@ def _patch_block_forward() -> None:
         use_cache=False,
         **kwargs,
     ):
-        if not (hidden_states.is_cuda and fused_rmsnorm_enabled()):
+        prev_residual = kwargs.pop("_halo_prev_residual", None)
+        defer_residual = bool(kwargs.pop("_halo_defer_residual", False))
+
+        if not (_is_fused_residual_eligible_tensor(hidden_states) and fused_rmsnorm_enabled()):
+            if prev_residual is not None:
+                hidden_states = prev_residual + hidden_states
             return original_forward(
                 self,
                 hidden_states,
@@ -531,19 +609,45 @@ def _patch_block_forward() -> None:
                 use_cache=use_cache,
                 **kwargs,
             )
-        residual = hidden_states
+
         norm = self.norm
-        norm_input = (
-            hidden_states if hidden_states.dtype == norm.weight.dtype else hidden_states.to(dtype=norm.weight.dtype)
-        )
-        if _is_plain_nemotron_rms_norm(norm):
-            hidden_states = fused_rmsnorm(norm_input, norm.weight, norm.variance_epsilon)
+        in_recompute = active_recompute_scope() is not None
+        plain_norm = _is_plain_nemotron_rms_norm(norm)
+
+        if prev_residual is not None:
+            if (
+                not in_recompute
+                and plain_norm
+                and _is_fused_residual_eligible_tensor(prev_residual)
+                and prev_residual.shape == hidden_states.shape
+                and prev_residual.dtype == hidden_states.dtype == norm.weight.dtype
+            ):
+                residual, hidden_states = fused_add_rmsnorm(
+                    prev_residual, hidden_states, norm.weight, norm.variance_epsilon
+                )
+            else:
+                residual = prev_residual + hidden_states
+                norm_input = residual if residual.dtype == norm.weight.dtype else residual.to(dtype=norm.weight.dtype)
+                if plain_norm:
+                    hidden_states = fused_rmsnorm(norm_input, norm.weight, norm.variance_epsilon)
+                else:
+                    hidden_states = norm(norm_input)
         else:
-            hidden_states = norm(norm_input)
+            residual = hidden_states
+            norm_input = (
+                hidden_states
+                if hidden_states.dtype == norm.weight.dtype
+                else hidden_states.to(dtype=norm.weight.dtype)
+            )
+            if plain_norm:
+                hidden_states = fused_rmsnorm(norm_input, norm.weight, norm.variance_epsilon)
+            else:
+                hidden_states = norm(norm_input)
+
         if self.block_type == "linear_attention":
-            hidden_states = self.mixer(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+            delta = self.mixer(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
         elif self.block_type == "full_attention":
-            hidden_states, _ = self.mixer(
+            delta, _ = self.mixer(
                 hidden_states=hidden_states,
                 cache=cache,
                 attention_mask=attention_mask,
@@ -552,8 +656,11 @@ def _patch_block_forward() -> None:
                 **kwargs,
             )
         else:
-            hidden_states = self.mixer(hidden_states)
-        return residual + hidden_states
+            delta = self.mixer(hidden_states)
+
+        if defer_residual and not in_recompute and plain_norm:
+            return (residual, delta)
+        return residual + delta
 
     forward._halo_nemotron_patched = True
     forward._halo_original = original_forward
@@ -834,6 +941,122 @@ def _patch_model_forward() -> None:
             kwargs,
             synthesized_posids=synthesized_posids,
         )
+        resolved_use_cache = getattr(self.config, "use_cache", False) if use_cache is None else bool(use_cache)
+        if (
+            nemotron_fused_residual_norm_enabled()
+            and not torch.compiler.is_compiling()
+            and hidden_source is not None
+            and _is_fused_residual_eligible_tensor(hidden_source)
+            and ((input_ids is not None) ^ (inputs_embeds is not None))
+            and cache is None
+            and not resolved_use_cache
+            and "past_key_values" not in kwargs
+            and "cache_params" not in kwargs
+            and not kwargs.get("output_hidden_states", getattr(self.config, "output_hidden_states", False))
+            and not kwargs.get("output_attentions", getattr(self.config, "output_attentions", False))
+            and not kwargs.get("output_router_logits", getattr(self.config, "output_router_logits", False))
+            and kwargs.get("return_dict", getattr(self.config, "use_return_dict", True)) is not False
+            and hasattr(self, "layers")
+            and hasattr(self, "norm_f")
+            and hasattr(self, "embeddings")
+        ):
+            if inputs_embeds is None:
+                inputs_embeds = self.embeddings(input_ids)
+            hidden_states = inputs_embeds
+            if position_ids is None:
+                position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device).unsqueeze(0)
+            if not isinstance(causal_mask_mapping := attention_mask, dict):
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": None,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": masking_utils.create_causal_mask(**mask_kwargs),
+                    "linear_attention": masking_utils.create_recurrent_attention_mask(**mask_kwargs),
+                }
+
+            layer_kwargs = (
+                {
+                    k: v
+                    for k, v in kwargs.items()
+                    if k not in ("output_hidden_states", "output_attentions", "output_router_logits", "return_dict")
+                }
+                if kwargs
+                else kwargs
+            )
+            layers = self.layers
+            n_layers = len(layers)
+            token_cache: dict[tuple[int, int] | None, int] = {}
+            layer_fusable = [
+                _block_can_fuse_residual_norm(blk) and _block_will_run_direct(blk, hidden_states, token_cache)
+                for blk in layers
+            ]
+            norm_f_fusable = _is_plain_nemotron_rms_norm(self.norm_f)
+
+            pending_res: torch.Tensor | None = None
+            pending_delta: torch.Tensor | None = None
+            for layer_idx, mixer_block in enumerate(layers):
+                can_fuse_here = layer_fusable[layer_idx]
+                next_can_accept = layer_fusable[layer_idx + 1] if layer_idx + 1 < n_layers else norm_f_fusable
+                call_kwargs = layer_kwargs
+                if pending_res is not None:
+                    if can_fuse_here:
+                        block_input = pending_delta
+                        if next_can_accept:
+                            call_kwargs = {
+                                **layer_kwargs,
+                                "_halo_prev_residual": pending_res,
+                                "_halo_defer_residual": True,
+                            }
+                        else:
+                            call_kwargs = {**layer_kwargs, "_halo_prev_residual": pending_res}
+                    else:
+                        block_input = pending_res + pending_delta
+                    pending_res = None
+                    pending_delta = None
+                else:
+                    block_input = hidden_states
+                    if can_fuse_here and next_can_accept:
+                        call_kwargs = {**layer_kwargs, "_halo_defer_residual": True}
+
+                out = mixer_block(
+                    block_input,
+                    attention_mask=causal_mask_mapping.get(mixer_block.block_type),
+                    position_ids=position_ids,
+                    cache=None,
+                    use_cache=False,
+                    **call_kwargs,
+                )
+                if isinstance(out, tuple) and len(out) == 2:
+                    pending_res, pending_delta = out
+                else:
+                    hidden_states = out
+                    pending_res = None
+                    pending_delta = None
+
+            if pending_res is not None:
+                if (
+                    norm_f_fusable
+                    and _is_fused_residual_eligible_tensor(pending_res)
+                    and pending_res.shape == pending_delta.shape
+                    and pending_res.dtype == pending_delta.dtype == self.norm_f.weight.dtype
+                ):
+                    _, hidden_states = fused_add_rmsnorm(
+                        pending_res, pending_delta, self.norm_f.weight, self.norm_f.variance_epsilon
+                    )
+                else:
+                    hidden_states = self.norm_f(pending_res + pending_delta)
+            else:
+                hidden_states = self.norm_f(hidden_states)
+
+            return nemotron_modeling.MoeModelOutputWithPast(
+                last_hidden_state=hidden_states,
+                cache=None,
+            )
+
         return original_forward(
             self,
             input_ids=input_ids,

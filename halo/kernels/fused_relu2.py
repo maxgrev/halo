@@ -24,6 +24,11 @@ def fused_relu2_enabled() -> bool:
     return env_flag("HALO_FUSED_RELU2", True) and env_flag("HALO_NEMOTRON_KERNELS", True)
 
 
+def fused_relu2_1d_enabled() -> bool:
+    """Opt-in flat 1D relu2 kernels (default False): bit-exact but measured 1.7-3.4x slower than the 2D tiles on H200."""
+    return env_flag("HALO_FUSED_RELU2_1D", False)
+
+
 def get_fused_relu2_hits() -> int:
     return _RELU2_HITS
 
@@ -41,6 +46,53 @@ def _fused_relu2_enabled_const() -> bool:
 def is_relu2_activation(act_fn: object) -> bool:
     """Bit-for-bit probe matching ``F.relu(x).square()``, latched at layer construction."""
     return _computes_exactly(act_fn, lambda x: F.relu(x).square(), "relu2")
+
+
+_RELU2_1D_BLOCK = 2048
+
+
+def _is_1d_aligned8(n_elements: int, *tensors: torch.Tensor) -> bool:
+    return n_elements % 8 == 0 and all(t.data_ptr() % 16 == 0 for t in tensors)
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _relu2_fwd_1d_kernel(
+    x_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    ALIGNED8: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    if ALIGNED8:
+        tl.assume(n_elements % 8 == 0)
+        offs = tl.multiple_of(offs, 8)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    pos = tl.maximum(x, 0.0)
+    tl.store(out_ptr + offs, pos * pos, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_elements"])
+def _relu2_bwd_1d_kernel(
+    x_ptr,
+    dout_ptr,
+    dx_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    ALIGNED8: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    if ALIGNED8:
+        tl.assume(n_elements % 8 == 0)
+        offs = tl.multiple_of(offs, 8)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    dx = tl.where(x > 0.0, 2.0 * x * dout, 0.0)
+    tl.store(dx_ptr + offs, dx, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -92,29 +144,56 @@ def _relu2_bwd_kernel(
 def _launch_relu2_fwd(x2d: torch.Tensor) -> torch.Tensor:
     n_rows, width = x2d.shape
     out = torch.empty((n_rows, width), device=x2d.device, dtype=x2d.dtype)
-    if n_rows > 0 and width > 0:
-        grid, tile = _glu_launch(n_rows, width)
-        _relu2_fwd_kernel[grid](x2d, out, n_rows, width, x2d.stride(0), **tile)
+    n_elements = n_rows * width
+    if n_elements > 0:
+        if x2d.is_contiguous() and fused_relu2_1d_enabled():
+            grid = (triton.cdiv(n_elements, _RELU2_1D_BLOCK),)
+            aligned8 = _is_1d_aligned8(n_elements, x2d, out)
+            _relu2_fwd_1d_kernel[grid](
+                x2d,
+                out,
+                n_elements,
+                BLOCK_SIZE=_RELU2_1D_BLOCK,
+                ALIGNED8=aligned8,
+                num_warps=8,
+            )
+        else:
+            grid, tile = _glu_launch(n_rows, width)
+            _relu2_fwd_kernel[grid](x2d, out, n_rows, width, x2d.stride(0), **tile)
     return out
 
 
 def _launch_relu2_bwd(x2d: torch.Tensor, grad_out: torch.Tensor) -> torch.Tensor:
     n_rows, width = x2d.shape
     dx = torch.empty((n_rows, width), device=x2d.device, dtype=x2d.dtype)
-    if n_rows > 0 and width > 0:
+    n_elements = n_rows * width
+    if n_elements > 0:
         dout2d = _as_rows(grad_out)
-        grid, tile = _glu_launch(n_rows, width)
-        _relu2_bwd_kernel[grid](
-            x2d,
-            dout2d,
-            dx,
-            n_rows,
-            width,
-            x2d.stride(0),
-            dout2d.stride(0),
-            dx.stride(0),
-            **tile,
-        )
+        if x2d.is_contiguous() and dout2d.is_contiguous() and fused_relu2_1d_enabled():
+            grid = (triton.cdiv(n_elements, _RELU2_1D_BLOCK),)
+            aligned8 = _is_1d_aligned8(n_elements, x2d, dout2d, dx)
+            _relu2_bwd_1d_kernel[grid](
+                x2d,
+                dout2d,
+                dx,
+                n_elements,
+                BLOCK_SIZE=_RELU2_1D_BLOCK,
+                ALIGNED8=aligned8,
+                num_warps=8,
+            )
+        else:
+            grid, tile = _glu_launch(n_rows, width)
+            _relu2_bwd_kernel[grid](
+                x2d,
+                dout2d,
+                dx,
+                n_rows,
+                width,
+                x2d.stride(0),
+                dout2d.stride(0),
+                dx.stride(0),
+                **tile,
+            )
     return dx
 
 

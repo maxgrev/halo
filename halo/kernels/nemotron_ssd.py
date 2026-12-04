@@ -65,6 +65,19 @@ def _should_save_ssd_states(grad_enabled: bool, batch: int, seq_len: int) -> boo
     return max_tokens == 0 or (batch * seq_len <= max_tokens)
 
 
+def _read_ssd_forward_flags(grad_enabled: bool, batch: int, seq_len: int, is_bf16: bool) -> tuple[bool, bool, bool]:
+    """Read forward-path SSD env flags once per call without caching across calls (preserves ``monkeypatch``)."""
+    kernels_on = env_flag("HALO_NEMOTRON_KERNELS", True)
+    cast_free = kernels_on and env_flag("HALO_NEMOTRON_SSD_CAST_FREE", True)
+    use_bf16_dot = is_bf16 and env_flag("HALO_NEMOTRON_SSD_BF16_DOT", True)
+    if grad_enabled and env_flag("HALO_NEMOTRON_SSD_SAVE_STATES", True):
+        max_tokens = env_non_negative_int("HALO_NEMOTRON_SSD_SAVE_STATES_MAX_TOKENS", 16384)
+        save_states = max_tokens == 0 or (batch * seq_len <= max_tokens)
+    else:
+        save_states = False
+    return cast_free, use_bf16_dot, save_states
+
+
 def nemotron_ssd_cast_free_enabled() -> bool:
     return env_flag("HALO_NEMOTRON_SSD_CAST_FREE", True) and nemotron_kernels_enabled()
 
@@ -1297,6 +1310,7 @@ def _ssd_dx_dg_bwd_v2_kernel(
     BT: tl.constexpr,
     BP: tl.constexpr,
     BK: tl.constexpr,
+    TWO_K_TILES: tl.constexpr,
     Q: tl.constexpr,
     dt_min,
     dt_max,
@@ -1305,12 +1319,31 @@ def _ssd_dx_dg_bwd_v2_kernel(
     HAS_DT_MAX: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     USE_BF16_DOT: tl.constexpr,
+    ALIGNED_P8: tl.constexpr,
+    ALIGNED_N8: tl.constexpr,
 ):
     i_c = tl.program_id(0).to(tl.int64)
     i_bh = tl.program_id(1).to(tl.int64)
     i_b = i_bh // H
     i_h = i_bh % H
     i_g = i_h // Q
+
+    if ALIGNED_P8:
+        tl.assume(stride_x_b % 8 == 0)
+        tl.assume(stride_x_t % 8 == 0)
+        tl.assume(stride_x_h % 8 == 0)
+        tl.assume(stride_dout_b % 8 == 0)
+        tl.assume(stride_dout_t % 8 == 0)
+        tl.assume(stride_dout_h % 8 == 0)
+        tl.assume(stride_dx_b % 8 == 0)
+        tl.assume(stride_dx_t % 8 == 0)
+    if ALIGNED_N8:
+        tl.assume(stride_B_b % 8 == 0)
+        tl.assume(stride_B_t % 8 == 0)
+        tl.assume(stride_B_g % 8 == 0)
+        tl.assume(stride_C_b % 8 == 0)
+        tl.assume(stride_C_t % 8 == 0)
+        tl.assume(stride_C_g % 8 == 0)
 
     offs_l = tl.arange(0, BT)
     t = i_c * BT + offs_l
@@ -1354,12 +1387,17 @@ def _ssd_dx_dg_bwd_v2_kernel(
     ddt_from_x = tl.zeros([BT], dtype=tl.float32)
     dD_acc = 0.0
     dot_hh = 0.0
-    dL_M_acc = tl.zeros([BT, BT], dtype=tl.float32)
+    dg_intra = tl.zeros([BT], dtype=tl.float32)
     dg_off = tl.zeros([BT], dtype=tl.float32)
     u_end = tl.zeros([BT], dtype=tl.float32)
 
+    c_row_base = C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g
+    b_row_base = B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g
+
     for ip in range(0, tl.cdiv(P, BP)):
         offs_p = ip * BP + tl.arange(0, BP)
+        if ALIGNED_P8:
+            offs_p = tl.max_contiguous(tl.multiple_of(offs_p, 8), 8)
         mask_p = offs_p < P
 
         x_raw = tl.load(
@@ -1377,53 +1415,143 @@ def _ssd_dx_dg_bwd_v2_kernel(
         if USE_BF16_DOT:
             dout_dot = dout_raw.to(tl.bfloat16)
             dx_diag = tl.dot(b_M_T_bf16, dout_dot)
-            dL_M_acc += b_M * tl.dot(dout_dot, tl.trans(x_scaled.to(tl.bfloat16)))
+            dL_M = b_M * tl.dot(dout_dot, tl.trans(x_scaled.to(tl.bfloat16)))
         else:
             dx_diag = tl.dot(tl.trans(b_M), dout_tile, input_precision="ieee")
-            dL_M_acc += b_M * tl.dot(dout_tile, tl.trans(x_scaled), input_precision="ieee")
+            dL_M = b_M * tl.dot(dout_tile, tl.trans(x_scaled), input_precision="ieee")
+        # Fold [BT, BT] intra-chunk gradient into 1D [BT] immediately to free registers before the K loop.
+        dg_intra += tl.sum(dL_M, axis=1) - tl.sum(dL_M, axis=0)
 
-        b_off = tl.zeros([BT, BP], dtype=tl.float32)
-        b_Bdh = tl.zeros([BT, BP], dtype=tl.float32)
-        for ik in range(0, tl.cdiv(N, BK)):
-            offs_k = ik * BK + tl.arange(0, BK)
-            mask_k = offs_k < N
-            hs_tile = tl.load(
-                h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
-                mask=mask_p[:, None] & mask_k[None, :],
+        h_base = (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N
+        if TWO_K_TILES:
+            offs_k0 = tl.arange(0, BK)
+            offs_k1 = BK + tl.arange(0, BK)
+            if ALIGNED_N8:
+                offs_k0 = tl.max_contiguous(tl.multiple_of(offs_k0, 8), 8)
+                offs_k1 = tl.max_contiguous(tl.multiple_of(offs_k1, 8), 8)
+            mask_k0 = offs_k0 < N
+            mask_k1 = offs_k1 < N
+
+            hs_tile0 = tl.load(
+                h_starts_ptr + h_base + offs_k0[None, :],
+                mask=mask_p[:, None] & mask_k0[None, :],
                 other=0.0,
             ).to(tl.float32)
-            dhe_tile = tl.load(
-                dh_ends_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
-                mask=mask_p[:, None] & mask_k[None, :],
+            dhe_tile0 = tl.load(
+                dh_ends_ptr + h_base + offs_k0[None, :],
+                mask=mask_p[:, None] & mask_k0[None, :],
                 other=0.0,
             ).to(tl.float32)
-            dot_hh += tl.sum(hs_tile * dhe_tile)
+            dot_hh += tl.sum(hs_tile0 * dhe_tile0)
             if USE_BF16_DOT:
-                c_tile = tl.load(
-                    C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
-                    mask=valid[:, None] & mask_k[None, :],
+                c_tile0 = tl.load(
+                    c_row_base + offs_k0[None, :],
+                    mask=valid[:, None] & mask_k0[None, :],
                     other=0.0,
                 ).to(tl.bfloat16)
-                b_tile = tl.load(
-                    B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g + offs_k[None, :],
-                    mask=valid[:, None] & mask_k[None, :],
+                b_tile0 = tl.load(
+                    b_row_base + offs_k0[None, :],
+                    mask=valid[:, None] & mask_k0[None, :],
                     other=0.0,
                 ).to(tl.bfloat16)
-                b_off += tl.dot(c_tile, tl.trans(hs_tile.to(tl.bfloat16)))
-                b_Bdh += tl.dot(b_tile, tl.trans(dhe_tile.to(tl.bfloat16)))
+                b_off = tl.dot(c_tile0, tl.trans(hs_tile0.to(tl.bfloat16)))
+                b_Bdh = tl.dot(b_tile0, tl.trans(dhe_tile0.to(tl.bfloat16)))
             else:
-                c_tile = tl.load(
-                    C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
-                    mask=valid[:, None] & mask_k[None, :],
+                c_tile0 = tl.load(
+                    c_row_base + offs_k0[None, :],
+                    mask=valid[:, None] & mask_k0[None, :],
                     other=0.0,
                 ).to(tl.float32)
-                b_tile = tl.load(
-                    B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g + offs_k[None, :],
-                    mask=valid[:, None] & mask_k[None, :],
+                b_tile0 = tl.load(
+                    b_row_base + offs_k0[None, :],
+                    mask=valid[:, None] & mask_k0[None, :],
                     other=0.0,
                 ).to(tl.float32)
-                b_off += tl.dot(c_tile, tl.trans(hs_tile), input_precision="ieee")
-                b_Bdh += tl.dot(b_tile, tl.trans(dhe_tile), input_precision="ieee")
+                b_off = tl.dot(c_tile0, tl.trans(hs_tile0), input_precision="ieee")
+                b_Bdh = tl.dot(b_tile0, tl.trans(dhe_tile0), input_precision="ieee")
+
+            hs_tile1 = tl.load(
+                h_starts_ptr + h_base + offs_k1[None, :],
+                mask=mask_p[:, None] & mask_k1[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            dhe_tile1 = tl.load(
+                dh_ends_ptr + h_base + offs_k1[None, :],
+                mask=mask_p[:, None] & mask_k1[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            dot_hh += tl.sum(hs_tile1 * dhe_tile1)
+            if USE_BF16_DOT:
+                c_tile1 = tl.load(
+                    c_row_base + offs_k1[None, :],
+                    mask=valid[:, None] & mask_k1[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                b_tile1 = tl.load(
+                    b_row_base + offs_k1[None, :],
+                    mask=valid[:, None] & mask_k1[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                b_off = tl.dot(c_tile1, tl.trans(hs_tile1.to(tl.bfloat16)), acc=b_off)
+                b_Bdh = tl.dot(b_tile1, tl.trans(dhe_tile1.to(tl.bfloat16)), acc=b_Bdh)
+            else:
+                c_tile1 = tl.load(
+                    c_row_base + offs_k1[None, :],
+                    mask=valid[:, None] & mask_k1[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                b_tile1 = tl.load(
+                    b_row_base + offs_k1[None, :],
+                    mask=valid[:, None] & mask_k1[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                b_off = tl.dot(c_tile1, tl.trans(hs_tile1), acc=b_off, input_precision="ieee")
+                b_Bdh = tl.dot(b_tile1, tl.trans(dhe_tile1), acc=b_Bdh, input_precision="ieee")
+        else:
+            b_off = tl.zeros([BT, BP], dtype=tl.float32)
+            b_Bdh = tl.zeros([BT, BP], dtype=tl.float32)
+            for ik in range(0, tl.cdiv(N, BK)):
+                offs_k = ik * BK + tl.arange(0, BK)
+                if ALIGNED_N8:
+                    offs_k = tl.max_contiguous(tl.multiple_of(offs_k, 8), 8)
+                mask_k = offs_k < N
+                hs_tile = tl.load(
+                    h_starts_ptr + h_base + offs_k[None, :],
+                    mask=mask_p[:, None] & mask_k[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                dhe_tile = tl.load(
+                    dh_ends_ptr + h_base + offs_k[None, :],
+                    mask=mask_p[:, None] & mask_k[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                dot_hh += tl.sum(hs_tile * dhe_tile)
+                if USE_BF16_DOT:
+                    c_tile = tl.load(
+                        c_row_base + offs_k[None, :],
+                        mask=valid[:, None] & mask_k[None, :],
+                        other=0.0,
+                    ).to(tl.bfloat16)
+                    b_tile = tl.load(
+                        b_row_base + offs_k[None, :],
+                        mask=valid[:, None] & mask_k[None, :],
+                        other=0.0,
+                    ).to(tl.bfloat16)
+                    b_off = tl.dot(c_tile, tl.trans(hs_tile.to(tl.bfloat16)), acc=b_off)
+                    b_Bdh = tl.dot(b_tile, tl.trans(dhe_tile.to(tl.bfloat16)), acc=b_Bdh)
+                else:
+                    c_tile = tl.load(
+                        c_row_base + offs_k[None, :],
+                        mask=valid[:, None] & mask_k[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    b_tile = tl.load(
+                        b_row_base + offs_k[None, :],
+                        mask=valid[:, None] & mask_k[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    b_off = tl.dot(c_tile, tl.trans(hs_tile), acc=b_off, input_precision="ieee")
+                    b_Bdh = tl.dot(b_tile, tl.trans(dhe_tile), acc=b_Bdh, input_precision="ieee")
 
         dx_scaled = dx_diag + b_Bdh * decay_end[:, None]
         d_x_tile = dx_scaled * dt_c[:, None] + d_h * dout_tile
@@ -1440,7 +1568,7 @@ def _ssd_dx_dg_bwd_v2_kernel(
 
     d_chunk_decay = tl.where(span_all, tl.exp(g_last) * dot_hh, 0.0)
 
-    dg_cs = dg_off + tl.sum(dL_M_acc, axis=1) - tl.sum(dL_M_acc, axis=0) - u_end
+    dg_cs = dg_off + dg_intra - u_end
     add_last = tl.sum(u_end, axis=0) + d_chunk_decay
     dg_cs = tl.where(offs_l == last_idx, dg_cs + add_last, dg_cs)
 
@@ -1811,17 +1939,21 @@ def _run_ssd_prep_and_states(
     dt_min = float(dt_limit[0])
     has_dt_max = math.isfinite(float(dt_limit[1]))
     dt_max = float(dt_limit[1]) if has_dt_max else 0.0
+    dt_s0, dt_s1, _ = dt.stride()
+    has_seq = seq_idx is not None
+    seq_s0, seq_s1 = seq_idx.stride() if has_seq else (0, 0)
+    seq_arg = seq_idx if has_seq else dt
     _ssd_prep_fwd_kernel[(batch * nt, heads)](
         dt,
         A,
         dt_bias if dt_bias is not None else A,
-        seq_idx if seq_idx is not None else dt,
+        seq_arg,
         dt_out,
         g_cs,
-        dt.stride(0),
-        dt.stride(1),
-        seq_idx.stride(0) if seq_idx is not None else 0,
-        seq_idx.stride(1) if seq_idx is not None else 0,
+        dt_s0,
+        dt_s1,
+        seq_s0,
+        seq_s1,
         seq_len,
         nt,
         H=heads,
@@ -1831,7 +1963,7 @@ def _run_ssd_prep_and_states(
         DT_SOFTPLUS=dt_softplus,
         HAS_DT_BIAS=dt_bias is not None,
         HAS_DT_MAX=has_dt_max,
-        HAS_SEQ_IDX=seq_idx is not None,
+        HAS_SEQ_IDX=has_seq,
         num_warps=4,
     )
 
@@ -1839,26 +1971,30 @@ def _run_ssd_prep_and_states(
     bn = min(64, max(16, triton.next_power_of_2(state_size)))
     np_tiles = triton.cdiv(head_dim, bp)
     nn_tiles = triton.cdiv(state_size, bn)
+    x_s0, x_s1, x_s2, _ = hidden_states.stride()
+    b_s0, b_s1, b_s2, _ = B.stride()
+    has_init = initial_states is not None
+    init_s0, init_s1, init_s2, _ = initial_states.stride() if has_init else (0, 0, 0, 0)
     _ssd_state_fwd_kernel[(batch * heads, np_tiles * nn_tiles)](
         hidden_states,
         dt_out,
         B,
         g_cs,
-        seq_idx if seq_idx is not None else dt,
-        initial_states if initial_states is not None else hidden_states,
+        seq_arg,
+        initial_states if has_init else hidden_states,
         h_starts,
         final_state if final_state is not None else hidden_states,
-        hidden_states.stride(0),
-        hidden_states.stride(1),
-        hidden_states.stride(2),
-        B.stride(0),
-        B.stride(1),
-        B.stride(2),
-        seq_idx.stride(0) if seq_idx is not None else 0,
-        seq_idx.stride(1) if seq_idx is not None else 0,
-        initial_states.stride(0) if initial_states is not None else 0,
-        initial_states.stride(1) if initial_states is not None else 0,
-        initial_states.stride(2) if initial_states is not None else 0,
+        x_s0,
+        x_s1,
+        x_s2,
+        b_s0,
+        b_s1,
+        b_s2,
+        seq_s0,
+        seq_s1,
+        init_s0,
+        init_s1,
+        init_s2,
         seq_len,
         nt,
         H=heads,
@@ -1871,9 +2007,9 @@ def _run_ssd_prep_and_states(
         NP=np_tiles,
         NN=nn_tiles,
         Q=q_per_group,
-        HAS_INIT_STATE=initial_states is not None,
+        HAS_INIT_STATE=has_init,
         RETURN_FINAL_STATE=return_final_states,
-        HAS_SEQ_IDX=seq_idx is not None,
+        HAS_SEQ_IDX=has_seq,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
     )
@@ -1892,16 +2028,18 @@ def _run_ssd_cb(
     cb = torch.empty((batch, nt, groups, _BT, _BT), device=B.device, dtype=torch.float32)
     bk = min(64, max(16, triton.next_power_of_2(state_size)))
     num_warps = 8 if (_BT >= 64 and bp >= 64) else 4
+    b_s0, b_s1, b_s2, _ = B.stride()
+    c_s0, c_s1, c_s2, _ = C.stride()
     _ssd_cb_kernel[(nt, batch * groups)](
         B,
         C,
         cb,
-        B.stride(0),
-        B.stride(1),
-        B.stride(2),
-        C.stride(0),
-        C.stride(1),
-        C.stride(2),
+        b_s0,
+        b_s1,
+        b_s2,
+        c_s0,
+        c_s1,
+        c_s2,
         seq_len,
         nt,
         G=groups,
@@ -1956,24 +2094,28 @@ def _ssd_forward_core(
     bk = min(64, max(16, triton.next_power_of_2(state_size)))
     num_warps = 8 if (_BT >= 64 and bp >= 64) else 4
     cb = _run_ssd_cb(B, C, seq_len, nt, use_bf16_dot, bp)
+    x_s0, x_s1, x_s2, _ = hidden_states.stride()
+    c_s0, c_s1, c_s2, _ = C.stride()
+    has_seq = seq_c is not None
+    seq_s0, seq_s1 = seq_c.stride() if has_seq else (0, 0)
     _ssd_out_fwd_kernel[(nt, batch * heads)](
         hidden_states,
         dt_out,
         C,
         D,
         g_cs,
-        seq_c if seq_c is not None else dt,
+        seq_c if has_seq else dt,
         h_starts,
         cb,
         out,
-        hidden_states.stride(0),
-        hidden_states.stride(1),
-        hidden_states.stride(2),
-        C.stride(0),
-        C.stride(1),
-        C.stride(2),
-        seq_c.stride(0) if seq_c is not None else 0,
-        seq_c.stride(1) if seq_c is not None else 0,
+        x_s0,
+        x_s1,
+        x_s2,
+        c_s0,
+        c_s1,
+        c_s2,
+        seq_s0,
+        seq_s1,
         seq_len,
         nt,
         H=heads,
@@ -1984,7 +2126,7 @@ def _ssd_forward_core(
         BP=bp,
         BK=bk,
         Q=heads // groups,
-        HAS_SEQ_IDX=seq_c is not None,
+        HAS_SEQ_IDX=has_seq,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=num_warps,
     )
@@ -2051,22 +2193,36 @@ def _ssd_backward_core(
 
     np_tiles = triton.cdiv(head_dim, bp)
     nn_tiles = triton.cdiv(state_size, bn)
+    x_s0, x_s1, x_s2, _ = hidden_states.stride()
+    dt_s0, dt_s1, _ = dt.stride()
+    b_s0, b_s1, b_s2, _ = B.stride()
+    c_s0, c_s1, c_s2, _ = C.stride()
+    dout_s0, dout_s1, dout_s2, _ = dout.stride()
+    dx_s0, dx_s1 = dx.stride(0), dx.stride(1)
+    dB_s0, dB_s1 = dB.stride(0), dB.stride(1)
+    dC_s0, dC_s1 = dC.stride(0), dC.stride(1)
+    has_seq = seq_c is not None
+    seq_s0, seq_s1 = seq_c.stride() if has_seq else (0, 0)
+    seq_arg = seq_c if has_seq else dt
+    has_dt_bias = dt_bias_c is not None
+    dt_bias_arg = dt_bias_c if has_dt_bias else A
+
     _ssd_state_bwd_kernel[(batch * heads, np_tiles * nn_tiles)](
         dout,
         C,
         g_cs,
-        seq_c if seq_c is not None else dt,
+        seq_arg,
         d_final_state if d_final_state is not None else hidden_states,
         dh_ends,
         d_init if d_init is not None else hidden_states,
-        dout.stride(0),
-        dout.stride(1),
-        dout.stride(2),
-        C.stride(0),
-        C.stride(1),
-        C.stride(2),
-        seq_c.stride(0) if seq_c is not None else 0,
-        seq_c.stride(1) if seq_c is not None else 0,
+        dout_s0,
+        dout_s1,
+        dout_s2,
+        c_s0,
+        c_s1,
+        c_s2,
+        seq_s0,
+        seq_s1,
         seq_len,
         nt,
         H=heads,
@@ -2079,7 +2235,7 @@ def _ssd_backward_core(
         Q=q_per_group,
         HAS_INIT_STATE=init_c is not None,
         HAS_D_FINAL_STATE=d_final_state is not None,
-        HAS_SEQ_IDX=seq_c is not None,
+        HAS_SEQ_IDX=has_seq,
         USE_BF16_DOT=use_bf16_dot,
         num_warps=4,
     )
@@ -2087,18 +2243,16 @@ def _ssd_backward_core(
     d_dt = torch.empty((batch, seq_len, heads), device=hidden_states.device, dtype=dt.dtype)
     n_part = batch * nt
     if cast_free:
-        n_kinds = 3 if dt_bias_c is not None else 2
+        n_kinds = 3 if has_dt_bias else 2
         param_parts = torch.empty((n_kinds, n_part, heads), device=hidden_states.device, dtype=torch.float32)
         dA_part = param_parts[0]
         dD_part = param_parts[1]
-        d_dt_bias_part = param_parts[2] if dt_bias_c is not None else dA_part
+        d_dt_bias_part = param_parts[2] if has_dt_bias else dA_part
     else:
         dA_part = torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32)
         dD_part = torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32)
         d_dt_bias_part = (
-            torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32)
-            if dt_bias_c is not None
-            else dA_part
+            torch.empty((n_part, heads), device=hidden_states.device, dtype=torch.float32) if has_dt_bias else dA_part
         )
 
     has_dt_max = math.isfinite(float(dt_limit[1]))
@@ -2106,6 +2260,28 @@ def _ssd_backward_core(
     use_bwd_v2 = nemotron_ssd_bwd_v2_enabled()
     if use_bwd_v2:
         _KERNEL_HITS["ssd_bwd_v2"] += 1
+        two_k_tiles = bk < state_size <= 2 * bk
+        aligned_p8 = (
+            (head_dim % 8 == 0)
+            and (x_s0 % 8 == 0)
+            and (x_s1 % 8 == 0)
+            and (x_s2 % 8 == 0)
+            and (dout_s0 % 8 == 0)
+            and (dout_s1 % 8 == 0)
+            and (dout_s2 % 8 == 0)
+            and (dx_s0 % 8 == 0)
+            and (dx_s1 % 8 == 0)
+        )
+        aligned_n8 = (
+            (state_size % 8 == 0)
+            and (b_s0 % 8 == 0)
+            and (b_s1 % 8 == 0)
+            and (b_s2 % 8 == 0)
+            and (c_s0 % 8 == 0)
+            and (c_s1 % 8 == 0)
+            and (c_s2 % 8 == 0)
+        )
+        v2_stages = 3 if use_bf16_dot else 2
         _ssd_dx_dg_bwd_v2_kernel[(nt, batch * heads)](
             hidden_states,
             dt,
@@ -2114,9 +2290,9 @@ def _ssd_backward_core(
             B,
             C,
             D,
-            dt_bias_c if dt_bias_c is not None else A,
+            dt_bias_arg,
             g_cs,
-            seq_c if seq_c is not None else dt,
+            seq_arg,
             h_starts,
             dh_ends,
             cb,
@@ -2126,24 +2302,24 @@ def _ssd_backward_core(
             dA_part,
             dD_part,
             d_dt_bias_part,
-            hidden_states.stride(0),
-            hidden_states.stride(1),
-            hidden_states.stride(2),
-            dt.stride(0),
-            dt.stride(1),
-            B.stride(0),
-            B.stride(1),
-            B.stride(2),
-            C.stride(0),
-            C.stride(1),
-            C.stride(2),
-            seq_c.stride(0) if seq_c is not None else 0,
-            seq_c.stride(1) if seq_c is not None else 0,
-            dout.stride(0),
-            dout.stride(1),
-            dout.stride(2),
-            dx.stride(0),
-            dx.stride(1),
+            x_s0,
+            x_s1,
+            x_s2,
+            dt_s0,
+            dt_s1,
+            b_s0,
+            b_s1,
+            b_s2,
+            c_s0,
+            c_s1,
+            c_s2,
+            seq_s0,
+            seq_s1,
+            dout_s0,
+            dout_s1,
+            dout_s2,
+            dx_s0,
+            dx_s1,
             seq_len,
             nt,
             H=heads,
@@ -2153,19 +2329,21 @@ def _ssd_backward_core(
             BT=_BT,
             BP=bp,
             BK=bk,
+            TWO_K_TILES=two_k_tiles,
             Q=q_per_group,
             dt_min=float(dt_limit[0]),
             dt_max=dt_max,
             DT_SOFTPLUS=dt_softplus,
-            HAS_DT_BIAS=dt_bias_c is not None,
+            HAS_DT_BIAS=has_dt_bias,
             HAS_DT_MAX=has_dt_max,
-            HAS_SEQ_IDX=seq_c is not None,
+            HAS_SEQ_IDX=has_seq,
             USE_BF16_DOT=use_bf16_dot,
+            ALIGNED_P8=aligned_p8,
+            ALIGNED_N8=aligned_n8,
             num_warps=num_warps_block,
-            num_stages=3,
+            num_stages=v2_stages,
         )
 
-        two_k_tiles = bk < state_size <= 2 * bk
         nk_grid = 1 if state_size <= 2 * bk else triton.cdiv(state_size, bk)
         _ssd_dBC_bwd_v2_kernel[(nt, batch * groups * nk_grid)](
             hidden_states,
@@ -2173,30 +2351,30 @@ def _ssd_backward_core(
             B,
             C,
             g_cs,
-            seq_c if seq_c is not None else dt,
+            seq_arg,
             h_starts,
             dh_ends,
             dout,
             dB,
             dC,
-            hidden_states.stride(0),
-            hidden_states.stride(1),
-            hidden_states.stride(2),
-            B.stride(0),
-            B.stride(1),
-            B.stride(2),
-            C.stride(0),
-            C.stride(1),
-            C.stride(2),
-            seq_c.stride(0) if seq_c is not None else 0,
-            seq_c.stride(1) if seq_c is not None else 0,
-            dout.stride(0),
-            dout.stride(1),
-            dout.stride(2),
-            dB.stride(0),
-            dB.stride(1),
-            dC.stride(0),
-            dC.stride(1),
+            x_s0,
+            x_s1,
+            x_s2,
+            b_s0,
+            b_s1,
+            b_s2,
+            c_s0,
+            c_s1,
+            c_s2,
+            seq_s0,
+            seq_s1,
+            dout_s0,
+            dout_s1,
+            dout_s2,
+            dB_s0,
+            dB_s1,
+            dC_s0,
+            dC_s1,
             seq_len,
             nt,
             H=heads,
@@ -2209,10 +2387,10 @@ def _ssd_backward_core(
             NK=nk_grid,
             TWO_K_TILES=two_k_tiles,
             Q=q_per_group,
-            HAS_SEQ_IDX=seq_c is not None,
+            HAS_SEQ_IDX=has_seq,
             USE_BF16_DOT=use_bf16_dot,
             num_warps=num_warps_block,
-            num_stages=3 if use_bf16_dot else 2,
+            num_stages=v2_stages,
         )
     else:
         _ssd_dx_dg_bwd_kernel[(nt, batch * heads)](
@@ -2223,9 +2401,9 @@ def _ssd_backward_core(
             B,
             C,
             D,
-            dt_bias_c if dt_bias_c is not None else A,
+            dt_bias_arg,
             g_cs,
-            seq_c if seq_c is not None else dt,
+            seq_arg,
             h_starts,
             dh_ends,
             cb,
@@ -2235,24 +2413,24 @@ def _ssd_backward_core(
             dA_part,
             dD_part,
             d_dt_bias_part,
-            hidden_states.stride(0),
-            hidden_states.stride(1),
-            hidden_states.stride(2),
-            dt.stride(0),
-            dt.stride(1),
-            B.stride(0),
-            B.stride(1),
-            B.stride(2),
-            C.stride(0),
-            C.stride(1),
-            C.stride(2),
-            seq_c.stride(0) if seq_c is not None else 0,
-            seq_c.stride(1) if seq_c is not None else 0,
-            dout.stride(0),
-            dout.stride(1),
-            dout.stride(2),
-            dx.stride(0),
-            dx.stride(1),
+            x_s0,
+            x_s1,
+            x_s2,
+            dt_s0,
+            dt_s1,
+            b_s0,
+            b_s1,
+            b_s2,
+            c_s0,
+            c_s1,
+            c_s2,
+            seq_s0,
+            seq_s1,
+            dout_s0,
+            dout_s1,
+            dout_s2,
+            dx_s0,
+            dx_s1,
             seq_len,
             nt,
             H=heads,
@@ -2266,9 +2444,9 @@ def _ssd_backward_core(
             dt_min=float(dt_limit[0]),
             dt_max=dt_max,
             DT_SOFTPLUS=dt_softplus,
-            HAS_DT_BIAS=dt_bias_c is not None,
+            HAS_DT_BIAS=has_dt_bias,
             HAS_DT_MAX=has_dt_max,
-            HAS_SEQ_IDX=seq_c is not None,
+            HAS_SEQ_IDX=has_seq,
             USE_BF16_DOT=use_bf16_dot,
             num_warps=num_warps_block,
         )
@@ -2280,30 +2458,30 @@ def _ssd_backward_core(
             B,
             C,
             g_cs,
-            seq_c if seq_c is not None else dt,
+            seq_arg,
             h_starts,
             dh_ends,
             dout,
             dB,
             dC,
-            hidden_states.stride(0),
-            hidden_states.stride(1),
-            hidden_states.stride(2),
-            B.stride(0),
-            B.stride(1),
-            B.stride(2),
-            C.stride(0),
-            C.stride(1),
-            C.stride(2),
-            seq_c.stride(0) if seq_c is not None else 0,
-            seq_c.stride(1) if seq_c is not None else 0,
-            dout.stride(0),
-            dout.stride(1),
-            dout.stride(2),
-            dB.stride(0),
-            dB.stride(1),
-            dC.stride(0),
-            dC.stride(1),
+            x_s0,
+            x_s1,
+            x_s2,
+            b_s0,
+            b_s1,
+            b_s2,
+            c_s0,
+            c_s1,
+            c_s2,
+            seq_s0,
+            seq_s1,
+            dout_s0,
+            dout_s1,
+            dout_s2,
+            dB_s0,
+            dB_s1,
+            dC_s0,
+            dC_s1,
             seq_len,
             nt,
             H=heads,
@@ -2315,7 +2493,7 @@ def _ssd_backward_core(
             BK=bk,
             NK=nk,
             Q=q_per_group,
-            HAS_SEQ_IDX=seq_c is not None,
+            HAS_SEQ_IDX=has_seq,
             USE_BF16_DOT=use_bf16_dot,
             num_warps=num_warps_block,
         )
@@ -2369,19 +2547,30 @@ class _NemotronSSDChunkScan(torch.autograd.Function):
         return_final_states: bool,
         grad_enabled: bool = False,
     ):
-        hidden_states = _ensure_last_dim_contiguous(hidden_states)
-        dt = _ensure_last_dim_contiguous(dt)
-        B = _ensure_last_dim_contiguous(B)
-        C = _ensure_last_dim_contiguous(C)
-        A = A if A.is_contiguous() else A.contiguous()
-        D = D if D.is_contiguous() else D.contiguous()
+        if hidden_states.stride(-1) != 1:
+            hidden_states = hidden_states.contiguous()
+        if dt.stride(-1) != 1:
+            dt = dt.contiguous()
+        if B.stride(-1) != 1:
+            B = B.contiguous()
+        if C.stride(-1) != 1:
+            C = C.contiguous()
+        if not A.is_contiguous():
+            A = A.contiguous()
+        if not D.is_contiguous():
+            D = D.contiguous()
         dt_bias_c = (dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()) if dt_bias is not None else None
-        init_c = _ensure_last_dim_contiguous(initial_states) if initial_states is not None else None
+        init_c = (
+            (initial_states if initial_states.stride(-1) == 1 else initial_states.contiguous())
+            if initial_states is not None
+            else None
+        )
         seq_c = (seq_idx if seq_idx.is_contiguous() else seq_idx.contiguous()) if seq_idx is not None else None
 
-        cast_free = nemotron_ssd_cast_free_enabled()
-        use_bf16_dot = hidden_states.dtype == torch.bfloat16 and nemotron_ssd_bf16_dot_enabled()
         batch, seq_len = hidden_states.shape[0], hidden_states.shape[1]
+        cast_free, use_bf16_dot, save_states = _read_ssd_forward_flags(
+            grad_enabled, batch, seq_len, hidden_states.dtype == torch.bfloat16
+        )
 
         out, final_state, dt_out, g_cs, h_starts, cb = _ssd_forward_core(
             hidden_states,
@@ -2403,7 +2592,6 @@ class _NemotronSSDChunkScan(torch.autograd.Function):
         # Save dt_out/g_cs/h_starts/cb when grad is enabled and within the token cap so backward skips recomputing them.
         # Under reentrant GC Pass 1 caller grad_enabled is False (0 extra bytes persisted across layers);
         # above HALO_NEMOTRON_SSD_SAVE_STATES_MAX_TOKENS (default 16384), skip saving to avoid 1.61 GiB/layer h_starts.
-        save_states = _should_save_ssd_states(grad_enabled, batch, seq_len)
         ctx.has_saved_states = save_states
         if save_states:
             ctx.save_for_backward(
@@ -2432,12 +2620,13 @@ class _NemotronSSDChunkScan(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_outputs):
-        dout = _ensure_last_dim_contiguous(grad_outputs[0])
-        d_final_state = (
-            _ensure_last_dim_contiguous(grad_outputs[1])
-            if ctx.return_final_states and grad_outputs[1] is not None
-            else None
-        )
+        dout = grad_outputs[0]
+        if dout.stride(-1) != 1:
+            dout = dout.contiguous()
+        d_final_state = None
+        if ctx.return_final_states and grad_outputs[1] is not None:
+            dfs = grad_outputs[1]
+            d_final_state = dfs if dfs.stride(-1) == 1 else dfs.contiguous()
         if ctx.has_saved_states:
             (
                 hidden_states,
@@ -2549,12 +2738,20 @@ class _NemotronSSDSplitAndScan(torch.autograd.Function):
         return_final_states: bool,
         grad_enabled: bool = False,
     ):
-        xBC = _ensure_last_dim_contiguous(xBC)
-        dt = _ensure_last_dim_contiguous(dt)
-        A = A if A.is_contiguous() else A.contiguous()
-        D = D if D.is_contiguous() else D.contiguous()
+        if xBC.stride(-1) != 1:
+            xBC = xBC.contiguous()
+        if dt.stride(-1) != 1:
+            dt = dt.contiguous()
+        if not A.is_contiguous():
+            A = A.contiguous()
+        if not D.is_contiguous():
+            D = D.contiguous()
         dt_bias_c = (dt_bias if dt_bias.is_contiguous() else dt_bias.contiguous()) if dt_bias is not None else None
-        init_c = _ensure_last_dim_contiguous(initial_states) if initial_states is not None else None
+        init_c = (
+            (initial_states if initial_states.stride(-1) == 1 else initial_states.contiguous())
+            if initial_states is not None
+            else None
+        )
         seq_c = (seq_idx if seq_idx.is_contiguous() else seq_idx.contiguous()) if seq_idx is not None else None
 
         batch, seq_len, total_dim = xBC.shape
@@ -2562,12 +2759,13 @@ class _NemotronSSDSplitAndScan(torch.autograd.Function):
         gn = groups * state_size
         if total_dim != d_inner + 2 * gn:
             raise ValueError(f"xBC last dim {total_dim} != heads*head_dim + 2*groups*state_size ({d_inner + 2 * gn})")
-        hidden_states = xBC[..., :d_inner].view(batch, seq_len, heads, head_dim)
-        B = xBC[..., d_inner : d_inner + gn].view(batch, seq_len, groups, state_size)
-        C = xBC[..., d_inner + gn :].view(batch, seq_len, groups, state_size)
+        hidden_states = xBC[:, :, :d_inner].view(batch, seq_len, heads, head_dim)
+        B = xBC[:, :, d_inner : d_inner + gn].view(batch, seq_len, groups, state_size)
+        C = xBC[:, :, d_inner + gn :].view(batch, seq_len, groups, state_size)
 
-        cast_free = nemotron_ssd_cast_free_enabled()
-        use_bf16_dot = xBC.dtype == torch.bfloat16 and nemotron_ssd_bf16_dot_enabled()
+        cast_free, use_bf16_dot, save_states = _read_ssd_forward_flags(
+            grad_enabled, batch, seq_len, xBC.dtype == torch.bfloat16
+        )
 
         out, final_state, dt_out, g_cs, h_starts, cb = _ssd_forward_core(
             hidden_states,
@@ -2586,7 +2784,6 @@ class _NemotronSSDSplitAndScan(torch.autograd.Function):
             use_bf16_dot,
         )
 
-        save_states = _should_save_ssd_states(grad_enabled, batch, seq_len)
         ctx.has_saved_states = save_states
         if save_states:
             ctx.save_for_backward(xBC, dt, A, D, dt_bias_c, init_c, seq_c, dt_out, g_cs, h_starts, cb)
@@ -2605,12 +2802,13 @@ class _NemotronSSDSplitAndScan(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, *grad_outputs):
-        dout = _ensure_last_dim_contiguous(grad_outputs[0])
-        d_final_state = (
-            _ensure_last_dim_contiguous(grad_outputs[1])
-            if ctx.return_final_states and grad_outputs[1] is not None
-            else None
-        )
+        dout = grad_outputs[0]
+        if dout.stride(-1) != 1:
+            dout = dout.contiguous()
+        d_final_state = None
+        if ctx.return_final_states and grad_outputs[1] is not None:
+            dfs = grad_outputs[1]
+            d_final_state = dfs if dfs.stride(-1) == 1 else dfs.contiguous()
         if ctx.has_saved_states:
             xBC, dt, A, D, dt_bias_c, init_c, seq_c, dt_out, g_cs, h_starts, cb = ctx.saved_tensors
         else:
@@ -2621,14 +2819,14 @@ class _NemotronSSDSplitAndScan(torch.autograd.Function):
         heads, head_dim, groups, state_size = ctx.heads, ctx.head_dim, ctx.groups, ctx.state_size
         d_inner = heads * head_dim
         gn = groups * state_size
-        hidden_states = xBC[..., :d_inner].view(batch, seq_len, heads, head_dim)
-        B = xBC[..., d_inner : d_inner + gn].view(batch, seq_len, groups, state_size)
-        C = xBC[..., d_inner + gn :].view(batch, seq_len, groups, state_size)
+        hidden_states = xBC[:, :, :d_inner].view(batch, seq_len, heads, head_dim)
+        B = xBC[:, :, d_inner : d_inner + gn].view(batch, seq_len, groups, state_size)
+        C = xBC[:, :, d_inner + gn :].view(batch, seq_len, groups, state_size)
 
         d_xBC = torch.empty((batch, seq_len, total_dim), device=xBC.device, dtype=xBC.dtype)
-        dx = d_xBC[..., :d_inner].view(batch, seq_len, heads, head_dim)
-        dB = d_xBC[..., d_inner : d_inner + gn].view(batch, seq_len, groups, state_size)
-        dC = d_xBC[..., d_inner + gn :].view(batch, seq_len, groups, state_size)
+        dx = d_xBC[:, :, :d_inner].view(batch, seq_len, heads, head_dim)
+        dB = d_xBC[:, :, d_inner : d_inner + gn].view(batch, seq_len, groups, state_size)
+        dC = d_xBC[:, :, d_inner + gn :].view(batch, seq_len, groups, state_size)
 
         d_dt, dA, dD, d_dt_bias, d_init = _ssd_backward_core(
             hidden_states,

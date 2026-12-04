@@ -312,6 +312,12 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             and nemotron_memopt_ffn_enabled()
         )
 
+    def _should_use_memopt_ffn(self) -> bool:
+        return (
+            getattr(self, "_pre_dispatch_tokens", 0) > env_non_negative_int("HALO_NEMOTRON_MEMOPT_MIN_TOKENS", 8192)
+            and self._can_memopt_ffn()
+        )
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -323,7 +329,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     ) -> torch.Tensor:
         scope = active_recompute_scope()
         if scope is None:
-            if self.training and torch.is_grad_enabled() and tokens.is_cuda and self._can_memopt_ffn():
+            if self.training and torch.is_grad_enabled() and tokens.is_cuda and self._should_use_memopt_ffn():
                 sorted_tokens, offs, sorted_token_idx, sorted_weights, _sorted_expert_ids, inv_map = (
                     self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
                 )
@@ -418,7 +424,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 self.training
                 and torch.is_grad_enabled()
                 and hidden_states.is_cuda
-                and self._can_memopt_ffn()
+                and self._should_use_memopt_ffn()
                 and _is_replayable_shared_mlp(shared)
             ):
                 return nemotron_memopt_shared_mlp(

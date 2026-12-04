@@ -9,12 +9,17 @@
 
 from __future__ import annotations
 
+import copy
+from unittest.mock import patch
+
 import pytest
 import torch
 from transformers import NemotronHConfig, NemotronHForCausalLM
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHRMSNorm
 
+from halo.kernels import fused_relu2 as fused_relu2_mod
+from halo.kernels.fused_relu2 import _is_1d_aligned8, _launch_relu2_bwd, _launch_relu2_fwd, fused_relu2
 from halo.kernels.fused_rmsnorm_residual import (
     fused_add_rmsnorm,
     fused_rmsnorm,
@@ -24,12 +29,15 @@ from halo.kernels.fused_rmsnorm_residual import (
     reset_fused_rmsnorm_hits,
 )
 from halo.models.attention.backend_setup import patch_transformers_flash_posids_memo
+from halo.models.families import nemotron_h as nemotron_h_mod
 from halo.models.families.nemotron_h import (
     ALL_ONES_MASK_VERSION_ATTR,
+    _is_plain_nemotron_rms_norm,
     _maybe_fast_mask,
     apply_nemotron_h_patches,
     get_nemotron_fast_mask_hits,
     nemotron_fast_mask_enabled,
+    nemotron_fused_residual_norm_enabled,
     reset_nemotron_fast_mask_hits,
 )
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
@@ -54,16 +62,29 @@ def _rel_err(actual: torch.Tensor, ref: torch.Tensor) -> float:
 
 
 def test_env_flag_kill_switches_and_hit_counters(monkeypatch):
-    for var in ("HALO_NEMOTRON_FUSED_RMSNORM", "HALO_NEMOTRON_KERNELS", "HALO_NEMOTRON_FAST_MASK"):
+    for var in (
+        "HALO_NEMOTRON_FUSED_RMSNORM",
+        "HALO_NEMOTRON_FUSED_RESIDUAL_NORM",
+        "HALO_NEMOTRON_KERNELS",
+        "HALO_NEMOTRON_FAST_MASK",
+    ):
         monkeypatch.delenv(var, raising=False)
 
     assert fused_rmsnorm_enabled() is True
+    assert nemotron_fused_residual_norm_enabled() is True
+    monkeypatch.setenv("HALO_NEMOTRON_FUSED_RESIDUAL_NORM", "0")
+    assert nemotron_fused_residual_norm_enabled() is False
+    monkeypatch.delenv("HALO_NEMOTRON_FUSED_RESIDUAL_NORM", raising=False)
+
     monkeypatch.setenv("HALO_NEMOTRON_FUSED_RMSNORM", "0")
     assert fused_rmsnorm_enabled() is False
+    assert nemotron_fused_residual_norm_enabled() is False
     monkeypatch.setenv("HALO_NEMOTRON_FUSED_RMSNORM", "1")
     assert fused_rmsnorm_enabled() is True
+    assert nemotron_fused_residual_norm_enabled() is True
     monkeypatch.setenv("HALO_NEMOTRON_KERNELS", "0")
     assert fused_rmsnorm_enabled() is False
+    assert nemotron_fused_residual_norm_enabled() is False
     monkeypatch.delenv("HALO_NEMOTRON_KERNELS", raising=False)
 
     assert nemotron_fast_mask_enabled() is True
@@ -263,6 +284,217 @@ def test_nemotron_model_fast_mask_eager_and_flash_integration(monkeypatch):
         loss2.backward()
     assert get_nemotron_fast_mask_hits() == 2
     assert reads.reads == [], f"expected 0 syncs on version-tagged all-ones mask, got {reads.reads}"
+
+
+def test_nemotron_model_fused_residual_norm_parity_direct_and_checkpointed(monkeypatch):
+    """Multi-layer NemotronHModel fused residual-add + RMSNorm chaining matches unfused reference across
+    all-direct layers, mixed direct+checkpointed layers, and final norm_f (including hook safety)."""
+    monkeypatch.delenv("HALO_NEMOTRON_FUSED_RESIDUAL_NORM", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_FUSED_RMSNORM", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_KERNELS", raising=False)
+    apply_nemotron_h_patches()
+    torch.manual_seed(_SEED)
+
+    cfg = NemotronHConfig(
+        **{
+            **TINY_NEMOTRON_H_CONFIG,
+            "num_hidden_layers": 5,
+            "layers_block_type": ["mamba", "moe", "full_attention", "moe", "full_attention"],
+            "attn_implementation": "eager",
+        }
+    )
+    base = NemotronHForCausalLM(cfg).train()
+    ids = torch.randint(4, cfg.vocab_size, (2, 12))
+
+    # Reference with HALO_NEMOTRON_FUSED_RESIDUAL_NORM=0.
+    ref = copy.deepcopy(base).train()
+    monkeypatch.setenv("HALO_NEMOTRON_FUSED_RESIDUAL_NORM", "0")
+    out_ref = ref(input_ids=ids, labels=ids, use_cache=False)
+    out_ref.loss.backward()
+    monkeypatch.delenv("HALO_NEMOTRON_FUSED_RESIDUAL_NORM", raising=False)
+
+    # 1. All-direct model (no GC): fuses across all 4 consecutive block boundaries + final norm_f = 5 calls.
+    direct = copy.deepcopy(base).train()
+    fused_calls = 0
+    real_fused_add = nemotron_h_mod.fused_add_rmsnorm
+
+    def spy_fused_add(*args, **kwargs):
+        nonlocal fused_calls
+        fused_calls += 1
+        return real_fused_add(*args, **kwargs)
+
+    with (
+        patch.object(nemotron_h_mod, "_is_fused_residual_eligible_tensor", return_value=True),
+        patch.object(nemotron_h_mod, "fused_add_rmsnorm", side_effect=spy_fused_add),
+    ):
+        out_direct = direct(input_ids=ids, labels=ids, use_cache=False)
+        out_direct.loss.backward()
+
+    assert fused_calls == 5, f"expected 5 fused_add_rmsnorm calls (layers 1..4 + norm_f), got {fused_calls}"
+    torch.testing.assert_close(out_direct.logits, out_ref.logits, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_direct.loss, out_ref.loss, atol=1e-5, rtol=1e-5)
+    for (name, p_dir), (_, p_ref) in zip(direct.named_parameters(), ref.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_dir.grad is None, name
+        else:
+            torch.testing.assert_close(p_dir.grad, p_ref.grad, atol=1e-4, rtol=1e-4, msg=name)
+
+    # Static RMSNorm check cache must be populated and still respect dynamic hooks.
+    assert getattr(direct.model.norm_f, "_halo_plain_rms_static_ok", None) is True
+    hook_fired = []
+    handle = direct.model.norm_f.register_forward_hook(lambda _m, _inp, out: hook_fired.append(out.shape))
+    try:
+        assert _is_plain_nemotron_rms_norm(direct.model.norm_f) is False
+        fused_calls = 0
+        with (
+            patch.object(nemotron_h_mod, "_is_fused_residual_eligible_tensor", return_value=True),
+            patch.object(nemotron_h_mod, "fused_add_rmsnorm", side_effect=spy_fused_add),
+        ):
+            direct(input_ids=ids, use_cache=False)
+        assert len(hook_fired) == 1
+        assert fused_calls == 4  # layers 1..4 fused, norm_f stayed hooked
+    finally:
+        handle.remove()
+    assert _is_plain_nemotron_rms_norm(direct.model.norm_f) is True
+
+    # 2. Mixed direct + checkpointed model: layer 0 (mamba) checkpointed; layers 1..4 (moe/attn) direct ->
+    #    boundaries (1->2, 2->3, 3->4, 4->norm_f) fuse (4 calls), checkpointed layer 0 never gets deferred kwargs.
+    mixed = copy.deepcopy(base).train()
+    enable_scoped_gradient_checkpointing(
+        mixed,
+        gradient_checkpointing_kwargs={"use_reentrant": True},
+        direct_max_tokens=8,
+        selective_max_tokens=64,
+    )
+    fused_calls = 0
+    with (
+        patch("halo.models.gradient_checkpointing._is_direct_eligible_tensor", return_value=True),
+        patch.object(nemotron_h_mod, "_is_fused_residual_eligible_tensor", return_value=True),
+        patch.object(nemotron_h_mod, "fused_add_rmsnorm", side_effect=spy_fused_add),
+    ):
+        out_mixed = mixed(input_ids=ids, labels=ids, use_cache=False)
+        out_mixed.loss.backward()
+
+    assert fused_calls == 4, f"expected 4 fused_add_rmsnorm calls on mixed direct+GC model, got {fused_calls}"
+    torch.testing.assert_close(out_mixed.logits, out_ref.logits, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_mixed.loss, out_ref.loss, atol=1e-5, rtol=1e-5)
+    for (name, p_mix), (_, p_ref) in zip(mixed.named_parameters(), ref.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_mix.grad is None, name
+        else:
+            torch.testing.assert_close(p_mix.grad, p_ref.grad, atol=1e-4, rtol=1e-4, msg=name)
+
+    # 3. High-tier budgeted GC: only attention layers (2, 4) are direct; mamba (0) and moe (1, 3) are checkpointed.
+    #    Only boundary (4 -> norm_f) fuses (1 call); checkpointed layers 1 and 3 cleanly receive single tensors.
+    budgeted = copy.deepcopy(base).train()
+    enable_scoped_gradient_checkpointing(
+        budgeted,
+        gradient_checkpointing_kwargs={"use_reentrant": True},
+        direct_max_tokens=4,
+        selective_max_tokens=8,
+        high_max_tokens=64,
+        high_max_layers=2,
+    )
+    fused_calls = 0
+    with (
+        patch("halo.models.gradient_checkpointing._is_direct_eligible_tensor", return_value=True),
+        patch.object(nemotron_h_mod, "_is_fused_residual_eligible_tensor", return_value=True),
+        patch.object(nemotron_h_mod, "fused_add_rmsnorm", side_effect=spy_fused_add),
+    ):
+        out_budgeted = budgeted(input_ids=ids, labels=ids, use_cache=False)
+        out_budgeted.loss.backward()
+
+    assert fused_calls == 1, f"expected 1 fused_add_rmsnorm call (layer 4 -> norm_f), got {fused_calls}"
+    torch.testing.assert_close(out_budgeted.logits, out_ref.logits, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_budgeted.loss, out_ref.loss, atol=1e-5, rtol=1e-5)
+    for (name, p_bud), (_, p_ref) in zip(budgeted.named_parameters(), ref.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_bud.grad is None, name
+        else:
+            torch.testing.assert_close(p_bud.grad, p_ref.grad, atol=1e-4, rtol=1e-4, msg=name)
+
+
+def test_fused_relu2_1d_kernel_dispatch_and_fallback(monkeypatch):
+    """Default-off: contiguous tensors take the 2D tiles. Opt-in ``HALO_FUSED_RELU2_1D=1``: contiguous tensors dispatch to
+    vectorized 1D Triton kernels; non-contiguous tensors fall back to 2D kernels."""
+    launches: list[tuple[str, tuple, dict]] = []
+
+    def _make_spy(name: str):
+        class _SpyKernel:
+            def __getitem__(self, grid):
+                def _call(*_args, **kwargs):
+                    launches.append((name, grid, kwargs))
+
+                return _call
+
+        return _SpyKernel()
+
+    monkeypatch.setattr(fused_relu2_mod, "_relu2_fwd_1d_kernel", _make_spy("fwd_1d"))
+    monkeypatch.setattr(fused_relu2_mod, "_relu2_bwd_1d_kernel", _make_spy("bwd_1d"))
+    monkeypatch.setattr(fused_relu2_mod, "_relu2_fwd_kernel", _make_spy("fwd_2d"))
+    monkeypatch.setattr(fused_relu2_mod, "_relu2_bwd_kernel", _make_spy("bwd_2d"))
+
+    x_contig = torch.randn(16, 128, dtype=torch.bfloat16)
+    g_contig = torch.randn(16, 128, dtype=torch.bfloat16)
+    assert _is_1d_aligned8(x_contig.numel(), x_contig) is (x_contig.data_ptr() % 16 == 0)
+
+    monkeypatch.delenv("HALO_FUSED_RELU2_1D", raising=False)
+    _launch_relu2_fwd(x_contig)
+    _launch_relu2_bwd(x_contig, g_contig)
+    assert [name for name, _, _ in launches] == ["fwd_2d", "bwd_2d"]
+
+    launches.clear()
+    monkeypatch.setenv("HALO_FUSED_RELU2_1D", "1")
+    _launch_relu2_fwd(x_contig)
+    _launch_relu2_bwd(x_contig, g_contig)
+    assert [name for name, _, _ in launches] == ["fwd_1d", "bwd_1d"]
+    assert launches[0][1] == (1,)  # 16 * 128 == 2048 -> 1 block
+    assert launches[0][2]["BLOCK_SIZE"] == 2048
+    assert launches[0][2]["num_warps"] == 8
+    assert launches[1][2]["BLOCK_SIZE"] == 2048
+    assert launches[1][2]["num_warps"] == 8
+
+    # Non-contiguous 2D tensor with unit last stride (row slice) must fall back to 2D kernels.
+    launches.clear()
+    x_strided = torch.randn(32, 128, dtype=torch.bfloat16)[::2]
+    assert not x_strided.is_contiguous() and x_strided.stride(1) == 1
+    _launch_relu2_fwd(x_strided)
+    _launch_relu2_bwd(x_strided, g_contig)
+    assert [name for name, _, _ in launches] == ["fwd_2d", "bwd_2d"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton fused_relu2 1D parity tests")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(13, 37), (64, 1856), (129, 2688)])
+def test_cuda_fused_relu2_1d_bit_exact_parity(dtype, shape, monkeypatch):
+    """Vectorized 1D contiguous Triton relu2 fwd/bwd matches both 2D strided kernel (0.0 bit-exact) and eager."""
+    monkeypatch.setenv("HALO_FUSED_RELU2_1D", "1")
+    torch.manual_seed(_SEED)
+    rows, width = shape
+    x_contig = torch.randn(rows, width, device="cuda", dtype=dtype, requires_grad=True)
+    g_contig = torch.randn(rows, width, device="cuda", dtype=dtype)
+
+    # Contiguous 1D path.
+    y_1d = fused_relu2(x_contig)
+    (dx_1d,) = torch.autograd.grad(y_1d, x_contig, g_contig)
+
+    # Non-contiguous 2D fallback path with identical values.
+    x_buf = torch.empty(rows * 2, width, device="cuda", dtype=dtype)
+    x_buf[::2].copy_(x_contig.detach())
+    x_strided = x_buf[::2]
+    assert not x_strided.is_contiguous()
+    y_2d = _launch_relu2_fwd(x_strided)
+    dx_2d = _launch_relu2_bwd(x_strided, g_contig)
+
+    torch.testing.assert_close(y_1d, y_2d, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(dx_1d, dx_2d, atol=0.0, rtol=0.0)
+
+    # Eager FP32-math reference.
+    x_ref = x_contig.detach().float().requires_grad_(True)
+    y_ref = torch.relu(x_ref).square().to(dtype)
+    (dx_ref,) = torch.autograd.grad(torch.relu(x_ref).square(), x_ref, g_contig.float())
+    torch.testing.assert_close(y_1d, y_ref, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(dx_1d, dx_ref.to(dtype), atol=0.0, rtol=0.0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton kernel parity tests")

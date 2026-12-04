@@ -19,6 +19,7 @@ from halo.distributed.fsdp import (
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
+from halo.env import env_flag
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
@@ -57,6 +58,19 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
         return False
     setattr(trainer, marker_attr, (state, state.global_step))
     return True
+
+
+def _expert_divide_deferring_optimizer(trainer, expert_params: list[nn.Parameter]):
+    """Return the underlying optimizer when it supports ``defer_param_grad_scale`` and owns every expert parameter
+    carrying a gradient; otherwise ``None`` so the sweep divides in place."""
+    optimizer = getattr(trainer, "optimizer", None)
+    optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
+    if optimizer is None or not hasattr(optimizer, "defer_param_grad_scale"):
+        return None
+    stepped = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    if not all(id(p) in stepped for p in expert_params if p.grad is not None):
+        return None
+    return optimizer
 
 
 class GradientSyncMixin:
@@ -179,13 +193,25 @@ class GradientSyncMixin:
 
         if not ep_cfg.sweep_reduces_across_replicas:
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor mul_ by 1.0 / divisor
-            # avoids torch._foreach_mul_ splitting large 3D expert tensors into ~176 multi_tensor_apply launches.
+            # tokens, so the experts take only the divide, with no collective.
             inv_divisor = 1.0 / expert_divisor
+            if (
+                expert_divisor > 1
+                and env_flag("HALO_EP_DEFER_EXPERT_DIVIDE", True)
+                and (opt := _expert_divide_deferring_optimizer(self, expert_params)) is not None
+            ):
+                self._deferred_expert_divide = (self.state, self.state.global_step, float(expert_divisor))
+                opt.defer_param_grad_scale(self._get_sharded_expert_param_ids(), inv_divisor)
+                return
+            self._deferred_expert_divide = None
+            # Per-tensor mul_ by 1.0 / divisor avoids torch._foreach_mul_ splitting large 3D expert tensors into
+            # ~176 multi_tensor_apply launches.
             for param in expert_params:
                 if param.grad is not None:
                     param.grad.mul_(inv_divisor)
             return
+
+        self._deferred_expert_divide = None
 
         if replica_group is not None:
             expert_grads = [p.grad for p in agree_grad_presence(expert_params, replica_group)]

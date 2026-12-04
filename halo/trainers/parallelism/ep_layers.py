@@ -110,9 +110,9 @@ def _resolve_ep_high_gc_budget(
     high_max_tokens = max(0, env_int("HALO_EP_HIGH_GC_MAX_TOKENS", 49152))
     if high_max_tokens <= max(direct_max_tokens, selective_max_tokens):
         return 0, 0
-    # With programmatic expandable_segments + memopt direct MoE FFN/shared MLP + async up_out offload, all 29 non-heavy
-    # layers (6 Attn + 23 MoE) fit direct at 49,152 tokens on >=120 GiB H200 / B200.
-    default_layers = 29
+    # With programmatic expandable_segments + pure-HBM memopt direct MoE FFN/shared MLP (async offload off by default
+    # on multi-rank EP), 20 non-heavy layers (6 Attn + 14 MoE) fit safely on 140 GiB H200 (all 29 on >=170 GiB B200).
+    default_layers = 29 if total_gib >= 170.0 else 20
     high_max_layers = max(0, env_int("HALO_EP_HIGH_GC_MAX_LAYERS", default_layers))
     if high_max_layers <= 0:
         return 0, 0
@@ -135,7 +135,7 @@ def _resolve_ep_high_mamba_budget(ep_config, parallelism_config, high_max_tokens
     total_gib = torch.cuda.get_device_properties(current_device()).total_memory / (1024**3)
     if total_gib < 120.0:
         return 0
-    default_mamba_layers = 23 if total_gib >= 170.0 else 12
+    default_mamba_layers = 23 if total_gib >= 170.0 else 0
     return max(0, env_int("HALO_EP_HIGH_MAMBA_MAX_LAYERS", default_mamba_layers))
 
 

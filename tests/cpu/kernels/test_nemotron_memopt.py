@@ -186,9 +186,18 @@ def test_memopt_ffn_fwd_bwd_parity_and_dtype_restoration(monkeypatch, param_dtyp
 
 
 def test_memopt_kill_switches_and_offload_budget(monkeypatch):
-    """Verify HALO_NEMOTRON_MEMOPT_FFN=0, HALO_NEMOTRON_KERNELS=0, HALO_NEMOTRON_ASYNC_OFFLOAD=0, and layer budget."""
+    """Verify HALO_NEMOTRON_ASYNC_OFFLOAD defaults to False, opt-in offload budget, and memopt kill switches."""
     monkeypatch.setattr(torch.nn.functional, "grouped_mm", _reference_grouped_mm)
     reset_nemotron_memopt_hits()
+
+    # Multi-rank EP8 defaults to pure HBM (HALO_NEMOTRON_ASYNC_OFFLOAD defaults to False when unset).
+    with (
+        env_pinned("HALO_NEMOTRON_MEMOPT_FFN", "1"),
+        env_pinned("HALO_NEMOTRON_KERNELS", "1"),
+        env_pinned("HALO_NEMOTRON_ASYNC_OFFLOAD", ""),
+    ):
+        assert nemotron_memopt_ffn_enabled() is True
+        assert [should_offload_layer(k, 49152) for k in range(23)] == [False] * 23
 
     with (
         env_pinned("HALO_NEMOTRON_MEMOPT_FFN", "1"),
@@ -407,8 +416,46 @@ def test_install_recompute_scopes_high_mamba_max_layers_and_reenable():
     ]
 
 
+def test_ep_nemotron_memopt_min_tokens_gate():
+    """EPNemotronHMoELayer only engages memopt FFN/shared MLP above HALO_NEMOTRON_MEMOPT_MIN_TOKENS (default 8192)."""
+    from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer  # noqa: PLC0415
+
+    stub = SimpleNamespace(
+        _pre_dispatch_tokens=4096,
+        _can_memopt_ffn=lambda: True,
+    )
+    should_use = EPNemotronHMoELayer._should_use_memopt_ffn
+
+    with env_pinned("HALO_NEMOTRON_MEMOPT_MIN_TOKENS", ""):
+        stub._pre_dispatch_tokens = 4096
+        assert should_use(stub) is False
+        stub._pre_dispatch_tokens = 8192
+        assert should_use(stub) is False
+        stub._pre_dispatch_tokens = 8193
+        assert should_use(stub) is True
+        stub._pre_dispatch_tokens = 49152
+        assert should_use(stub) is True
+
+    with env_pinned("HALO_NEMOTRON_MEMOPT_MIN_TOKENS", "0"):
+        stub._pre_dispatch_tokens = 1
+        assert should_use(stub) is True
+        stub._pre_dispatch_tokens = 0
+        assert should_use(stub) is False
+
+    with env_pinned("HALO_NEMOTRON_MEMOPT_MIN_TOKENS", "16384"):
+        stub._pre_dispatch_tokens = 16384
+        assert should_use(stub) is False
+        stub._pre_dispatch_tokens = 16385
+        assert should_use(stub) is True
+
+    stub._can_memopt_ffn = lambda: False
+    with env_pinned("HALO_NEMOTRON_MEMOPT_MIN_TOKENS", "0"):
+        stub._pre_dispatch_tokens = 49152
+        assert should_use(stub) is False
+
+
 def test_resolve_ep_high_budgets_h200_b200_and_kill_switches():
-    """Verify H200 gets 29 non-heavy + 12 Mamba direct layers at 49k, B200 gets 29 + 23, H100 gets 0."""
+    """Verify H200 gets 20 non-heavy + 0 Mamba direct layers at 49k (pure HBM), B200 gets 29 + 23, H100 gets 0."""
     ep8 = SimpleNamespace(ep_size=8)
     ep1 = SimpleNamespace(ep_size=1)
     zero2 = SimpleNamespace(is_pp_mode=False, fsdp_reshard_after_forward=False)
@@ -427,8 +474,8 @@ def test_resolve_ep_high_budgets_h200_b200_and_kill_switches():
         env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", ""),
         env_pinned("HALO_EP_HIGH_MAMBA_MAX_LAYERS", ""),
     ):
-        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (49152, 29)
-        assert _resolve_ep_high_mamba_budget(ep8, zero2, 49152) == 12
+        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (49152, 20)
+        assert _resolve_ep_high_mamba_budget(ep8, zero2, 49152) == 0
         assert _resolve_ep_high_mamba_budget(ep1, zero2, 49152) == 0
         assert _resolve_ep_high_mamba_budget(ep8, zero3, 49152) == 0
         assert _resolve_ep_high_mamba_budget(ep8, pp, 49152) == 0

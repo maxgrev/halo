@@ -1,11 +1,13 @@
-"""Memory-efficient direct-grad Nemotron-H MoE FFN and shared MLP with async pinned-CPU offload.
+"""Memory-efficient direct-grad Nemotron-H MoE FFN and shared MLP with opt-in async pinned-CPU offload.
 
 Eliminates intermediate ``act_out = relu2(up_out)`` activation storage (~1.04 GiB/layer for routed experts and
 ~0.35 GiB/layer for shared MLP at 49k tokens) by recomputing the cheap elementwise ``relu2`` (~0.2 ms) directly
 from ``up_out`` during backward via Triton kernels (no nested ``torch.enable_grad()``).
 
-For long sequences (``> HALO_NEMOTRON_OFFLOAD_MIN_TOKENS``, default 16,384), the first
-``HALO_NEMOTRON_OFFLOAD_MAX_LAYERS`` (default 12) MoE layers asynchronously offload ``up_out`` to a reusable
+Multi-rank EP8 defaults to pure HBM (``HALO_NEMOTRON_ASYNC_OFFLOAD=0``) to avoid rank-skewed PCIe barrier stalls
+and cross-stream allocator fragmentation. For single-GPU or uniform-PCIe workloads at long sequences
+(``> HALO_NEMOTRON_OFFLOAD_MIN_TOKENS``, default 16,384), opting in with ``HALO_NEMOTRON_ASYNC_OFFLOAD=1`` lets the
+first ``HALO_NEMOTRON_OFFLOAD_MAX_LAYERS`` (default 12) MoE layers asynchronously offload ``up_out`` to a reusable
 pinned-CPU buffer pool on a dedicated D2H stream and prefetch it back on a dedicated H2D stream one layer ahead
 during backward, hiding transfers behind compute with zero per-step ``pin_memory()`` allocations after step 1.
 """
@@ -63,11 +65,11 @@ def reset_nemotron_memopt_hits() -> None:
 
 
 def should_offload_layer(layer_key: int, n_tokens: int) -> bool:
-    """Return True when ``layer_key`` is within the first ``HALO_NEMOTRON_OFFLOAD_MAX_LAYERS`` MoE layers and
-    ``n_tokens`` exceeds ``HALO_NEMOTRON_OFFLOAD_MIN_TOKENS``."""
+    """Return True when opt-in ``HALO_NEMOTRON_ASYNC_OFFLOAD=1`` is set, ``layer_key`` is within the first
+    ``HALO_NEMOTRON_OFFLOAD_MAX_LAYERS`` MoE layers, and ``n_tokens`` exceeds ``HALO_NEMOTRON_OFFLOAD_MIN_TOKENS``."""
     if not nemotron_memopt_ffn_enabled():
         return False
-    if not env_flag("HALO_NEMOTRON_ASYNC_OFFLOAD", True):
+    if not env_flag("HALO_NEMOTRON_ASYNC_OFFLOAD", False):
         return False
     max_layers = env_non_negative_int("HALO_NEMOTRON_OFFLOAD_MAX_LAYERS", 12)
     if max_layers <= 0:

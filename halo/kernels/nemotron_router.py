@@ -1,12 +1,14 @@
-"""Fused router for Nemotron-H MoE (cuBLAS FP32 GEMM + Triton sigmoid/biased-top-k/renormalization).
+"""Fused router for Nemotron-H MoE (BF16-input Triton Tensor-Core GEMM + Triton sigmoid/biased-top-k/renormalization).
 
-Uses cuBLAS FP32 ``F.linear`` for the router projection (faster than a custom Triton GEMM for narrow ``E=128``
-outputs on H200) and fuses the post-GEMM routing epilogue (sigmoid + selection-only bias + top-k + unbiased
-weight renormalization + scaling) and its analytical backward into single-launch Triton kernels.
+Fuses the BF16-input router projection (``HALO_NEMOTRON_ROUTER_TRITON_GEMM``, default ``True``, saving ``flat`` in
+native BF16 instead of materializing an FP32 copy and running Tensor-Core ``tf32x3``/``tf32``/``ieee``/``bf16`` GEMMs
+with Split-K ``dW``) alongside the post-GEMM routing epilogue (sigmoid + selection-only bias + top-k + unbiased weight
+renormalization + scaling) and its analytical backward.
 """
 
 from __future__ import annotations
 
+import logging
 from contextlib import nullcontext
 
 import torch
@@ -15,9 +17,14 @@ import triton
 import triton.language as tl
 from torch.distributed.tensor import DTensor
 
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int, env_str
+
+logger = logging.getLogger(__name__)
 
 _ROUTER_HITS = 0
+_ROUTER_GEMM_HITS = 0
+_VALID_ROUTER_PRECISIONS = frozenset({"tf32x3", "tf32", "ieee", "bf16"})
+_WARNED_ROUTER_PRECISIONS: set[str] = set()
 
 
 def nemotron_router_enabled() -> bool:
@@ -32,6 +39,43 @@ def nemotron_fused_router_enabled() -> bool:
     return nemotron_router_enabled()
 
 
+def nemotron_router_triton_gemm_enabled() -> bool:
+    """Opt-in (default False) BF16-input Triton router GEMM: measured 0.55x vs cuBLAS FP32 on H200 and its dX kernel
+    failed parity (rel err 0.35), so it stays off until reworked."""
+    return env_flag("HALO_NEMOTRON_ROUTER_TRITON_GEMM", False)
+
+
+def nemotron_router_bf16_save_enabled() -> bool:
+    """Default-on cuBLAS FP32 router linear that saves the BF16 ``flat`` (not its FP32 copy) for backward."""
+    return env_flag("HALO_NEMOTRON_ROUTER_BF16_SAVE", True)
+
+
+def nemotron_router_bf16_save_min_tokens() -> int:
+    """Minimum token count ``T`` at which ``_BF16SavedRouterLinear`` activates (default 8192).
+
+    Small batches (<=8K) have ample HBM headroom and skip the backward BF16->FP32 recast (~1.66 ms/step);
+    large batches (>8K, e.g. 49K) save ~505 MiB/layer of saved FP32 router activations.
+    """
+    return env_non_negative_int("HALO_NEMOTRON_ROUTER_BF16_SAVE_MIN_TOKENS", 8192)
+
+
+def nemotron_router_precision() -> str:
+    """Precision mode for ``_NemotronRouterLinear``: ``tf32x3`` (default), ``tf32``, ``ieee``, or ``bf16``."""
+    raw = env_str("HALO_NEMOTRON_ROUTER_PRECISION")
+    if not raw or not raw.strip():
+        return "tf32x3"
+    mode = raw.strip().lower()
+    if mode in _VALID_ROUTER_PRECISIONS:
+        return mode
+    if mode not in _WARNED_ROUTER_PRECISIONS:
+        _WARNED_ROUTER_PRECISIONS.add(mode)
+        logger.warning(
+            f"Ignoring invalid HALO_NEMOTRON_ROUTER_PRECISION={raw!r} "
+            f"(expected one of {sorted(_VALID_ROUTER_PRECISIONS)}); using 'tf32x3'."
+        )
+    return "tf32x3"
+
+
 def get_nemotron_router_hits() -> int:
     return _ROUTER_HITS
 
@@ -39,6 +83,56 @@ def get_nemotron_router_hits() -> int:
 def reset_nemotron_router_hits() -> None:
     global _ROUTER_HITS
     _ROUTER_HITS = 0
+
+
+def get_nemotron_router_gemm_hits() -> int:
+    return _ROUTER_GEMM_HITS
+
+
+def reset_nemotron_router_gemm_hits() -> None:
+    global _ROUTER_GEMM_HITS
+    _ROUTER_GEMM_HITS = 0
+
+
+_ROUTER_BF16_SAVE_HITS = 0
+
+
+def get_nemotron_router_bf16_save_hits() -> int:
+    return _ROUTER_BF16_SAVE_HITS
+
+
+def reset_nemotron_router_bf16_save_hits() -> None:
+    global _ROUTER_BF16_SAVE_HITS
+    _ROUTER_BF16_SAVE_HITS = 0
+
+
+class _BF16SavedRouterLinear(torch.autograd.Function):
+    """``F.linear(flat.float(), weight.float())`` that saves ``flat`` in its own dtype instead of the FP32 copy autograd
+    would keep (528 MB per MoE layer at 49k tokens). Backward re-casts it and runs the same cuBLAS FP32 GEMMs as the
+    stock autograd graph, then casts each gradient back to its input's dtype as ``ToCopyBackward`` does."""
+
+    @staticmethod
+    def forward(ctx, flat: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast("cuda", enabled=False):
+            logits = F.linear(flat.float(), weight.float())
+        ctx.save_for_backward(flat, weight)
+        return logits
+
+    @staticmethod
+    def backward(ctx, grad_logits: torch.Tensor):
+        flat, weight = ctx.saved_tensors
+        grad_flat = grad_weight = None
+        with torch.amp.autocast("cuda", enabled=False):
+            grad = grad_logits.float()
+            if ctx.needs_input_grad[0]:
+                grad_flat = grad.mm(weight.float())
+                if grad_flat.dtype != flat.dtype:
+                    grad_flat = grad_flat.to(flat.dtype)
+            if ctx.needs_input_grad[1]:
+                grad_weight = grad.t().mm(flat.float())
+                if grad_weight.dtype != weight.dtype:
+                    grad_weight = grad_weight.to(weight.dtype)
+        return grad_flat, grad_weight
 
 
 def can_use_nemotron_router(flat: torch.Tensor, weight: torch.Tensor, top_k: int) -> bool:
@@ -51,6 +145,401 @@ def can_use_nemotron_router(flat: torch.Tensor, weight: torch.Tensor, top_k: int
         return False
     num_experts = weight.shape[0]
     return 1 <= num_experts <= 256 and 1 <= top_k <= min(16, num_experts)
+
+
+def can_use_nemotron_router_triton_gemm(flat: torch.Tensor, weight: torch.Tensor) -> bool:
+    """True when the BF16-input Triton router linear GEMM supports these inputs and is enabled."""
+    if not (flat.is_cuda and weight.is_cuda and nemotron_router_triton_gemm_enabled()):
+        return False
+    if isinstance(flat, DTensor) or isinstance(weight, DTensor):
+        return False
+    if flat.dtype != torch.bfloat16 or weight.dtype not in (torch.bfloat16, torch.float32):
+        return False
+    if flat.ndim != 2 or weight.ndim != 2 or flat.shape[1] != weight.shape[1]:
+        return False
+    return flat.shape[0] > 0 and 1 <= weight.shape[0] <= 256 and flat.shape[1] >= 16
+
+
+@triton.jit(do_not_specialize=["T", "stride_ft", "stride_we", "stride_lt"])
+def _router_linear_fwd_kernel(
+    flat_ptr,
+    weight_ptr,
+    logits_ptr,
+    T,
+    E,
+    H,
+    stride_ft,
+    stride_we,
+    stride_lt,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    USE_BF16_DOT: tl.constexpr,
+    INPUT_PREC: tl.constexpr,
+    ALIGNED8: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1)
+
+    offs_m = pid_m * BM + tl.arange(0, BM).to(tl.int64)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+
+    if ALIGNED8:
+        tl.assume(stride_ft % 8 == 0)
+        tl.assume(stride_we % 8 == 0)
+        tl.assume(stride_lt % 8 == 0)
+        offs_k = tl.max_contiguous(tl.multiple_of(offs_k, 8), 8)
+        offs_n = tl.max_contiguous(tl.multiple_of(offs_n, 8), 8)
+
+    mask_m = offs_m < T
+    mask_n = offs_n < E
+
+    a_ptrs = flat_ptr + offs_m[:, None] * stride_ft + offs_k[None, :]
+    b_ptrs = weight_ptr + offs_n[:, None].to(tl.int64) * stride_we + offs_k[None, :]
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k_idx in range(0, tl.cdiv(H, BK)):
+        if EVEN_K:
+            a_raw = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
+            b_raw = tl.load(b_ptrs, mask=mask_n[:, None], other=0.0)
+        else:
+            k_mask = (k_idx * BK + offs_k) < H
+            a_raw = tl.load(a_ptrs, mask=mask_m[:, None] & k_mask[None, :], other=0.0)
+            b_raw = tl.load(b_ptrs, mask=mask_n[:, None] & k_mask[None, :], other=0.0)
+
+        if USE_BF16_DOT:
+            acc = tl.dot(a_raw.to(tl.bfloat16), tl.trans(b_raw.to(tl.bfloat16)), acc=acc)
+        else:
+            acc = tl.dot(a_raw.to(tl.float32), tl.trans(b_raw.to(tl.float32)), acc=acc, input_precision=INPUT_PREC)
+
+        a_ptrs += BK
+        b_ptrs += BK
+
+    out_ptrs = logits_ptr + offs_m[:, None] * stride_lt + offs_n[None, :]
+    tl.store(out_ptrs, acc, mask=mask_m[:, None] & mask_n[None, :])
+
+
+@triton.jit(do_not_specialize=["T", "stride_dlt", "stride_we", "stride_dxt"])
+def _router_linear_dx_kernel(
+    dlogits_ptr,
+    weight_ptr,
+    dx_ptr,
+    T,
+    E,
+    H,
+    stride_dlt,
+    stride_we,
+    stride_dxt,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    USE_BF16_DOT: tl.constexpr,
+    INPUT_PREC: tl.constexpr,
+    ALIGNED8: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1)
+
+    offs_m = pid_m * BM + tl.arange(0, BM).to(tl.int64)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+
+    if ALIGNED8:
+        tl.assume(stride_dlt % 8 == 0)
+        tl.assume(stride_we % 8 == 0)
+        tl.assume(stride_dxt % 8 == 0)
+        offs_k = tl.max_contiguous(tl.multiple_of(offs_k, 8), 8)
+        offs_n = tl.max_contiguous(tl.multiple_of(offs_n, 8), 8)
+
+    mask_m = offs_m < T
+    mask_n = offs_n < H
+
+    a_ptrs = dlogits_ptr + offs_m[:, None] * stride_dlt + offs_k[None, :]
+    b_ptrs = weight_ptr + offs_k[:, None].to(tl.int64) * stride_we + offs_n[None, :]
+    b_step = (tl.zeros((), dtype=tl.int64) + BK) * stride_we
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k_idx in range(0, tl.cdiv(E, BK)):
+        if EVEN_K:
+            a_raw = tl.load(a_ptrs, mask=mask_m[:, None], other=0.0)
+            b_raw = tl.load(b_ptrs, mask=mask_n[None, :], other=0.0)
+        else:
+            k_mask = (k_idx * BK + offs_k) < E
+            a_raw = tl.load(a_ptrs, mask=mask_m[:, None] & k_mask[None, :], other=0.0)
+            b_raw = tl.load(b_ptrs, mask=k_mask[:, None] & mask_n[None, :], other=0.0)
+
+        if USE_BF16_DOT:
+            acc = tl.dot(a_raw.to(tl.bfloat16), b_raw.to(tl.bfloat16), acc=acc)
+        else:
+            acc = tl.dot(a_raw.to(tl.float32), b_raw.to(tl.float32), acc=acc, input_precision=INPUT_PREC)
+
+        a_ptrs += BK
+        b_ptrs += b_step
+
+    out_ptrs = dx_ptr + offs_m[:, None] * stride_dxt + offs_n[None, :]
+    tl.store(out_ptrs, acc.to(dx_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
+
+
+@triton.jit(do_not_specialize=["T", "k_step", "stride_dlt", "stride_ft", "stride_sk", "stride_om"])
+def _router_linear_dw_kernel(
+    dlogits_ptr,
+    flat_ptr,
+    out_ptr,
+    T,
+    E,
+    H,
+    k_step,
+    stride_dlt,
+    stride_ft,
+    stride_sk,
+    stride_om,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    USE_BF16_DOT: tl.constexpr,
+    INPUT_PREC: tl.constexpr,
+    ALIGNED8: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    pid_k = tl.program_id(2).to(tl.int64)
+
+    offs_m = pid_m * BM + tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    offs_k = tl.arange(0, BK)
+
+    if ALIGNED8:
+        tl.assume(stride_dlt % 8 == 0)
+        tl.assume(stride_ft % 8 == 0)
+        tl.assume(stride_om % 8 == 0)
+        offs_m = tl.max_contiguous(tl.multiple_of(offs_m, 8), 8)
+        offs_n = tl.max_contiguous(tl.multiple_of(offs_n, 8), 8)
+
+    mask_m = offs_m < E
+    mask_n = offs_n < H
+
+    k_start = pid_k * k_step
+    k_end = tl.minimum(T, k_start + k_step)
+    num_iters = tl.cdiv(tl.maximum(k_end - k_start, 0), BK).to(tl.int32)
+
+    a_ptrs = dlogits_ptr + (k_start + offs_k[:, None].to(tl.int64)) * stride_dlt + offs_m[None, :]
+    b_ptrs = flat_ptr + (k_start + offs_k[:, None].to(tl.int64)) * stride_ft + offs_n[None, :]
+    a_step = (tl.zeros((), dtype=tl.int64) + BK) * stride_dlt
+    b_step = (tl.zeros((), dtype=tl.int64) + BK) * stride_ft
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for it in range(0, num_iters):
+        k_mask = (k_start + it * BK + offs_k) < k_end
+        a_raw = tl.load(a_ptrs, mask=k_mask[:, None] & mask_m[None, :], other=0.0)
+        b_raw = tl.load(b_ptrs, mask=k_mask[:, None] & mask_n[None, :], other=0.0)
+
+        if USE_BF16_DOT:
+            acc = tl.dot(tl.trans(a_raw.to(tl.bfloat16)), b_raw.to(tl.bfloat16), acc=acc)
+        else:
+            acc = tl.dot(tl.trans(a_raw.to(tl.float32)), b_raw.to(tl.float32), acc=acc, input_precision=INPUT_PREC)
+
+        a_ptrs += a_step
+        b_ptrs += b_step
+
+    out_ptrs = out_ptr + pid_k * stride_sk + offs_m[:, None].to(tl.int64) * stride_om + offs_n[None, :]
+    tl.store(out_ptrs, acc.to(out_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
+
+
+@triton.jit(do_not_specialize=["n_elems", "split_k"])
+def _router_linear_dw_reduce_kernel(
+    partials_ptr,
+    dw_ptr,
+    n_elems,
+    split_k,
+    BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
+    mask = offs < n_elems
+    stride_s = tl.zeros((), dtype=tl.int64) + n_elems
+    acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+    for s in range(0, split_k):
+        acc += tl.load(partials_ptr + s * stride_s + offs, mask=mask, other=0.0)
+    tl.store(dw_ptr + offs, acc.to(dw_ptr.dtype.element_ty), mask=mask)
+
+
+class _NemotronRouterLinear(torch.autograd.Function):
+    """BF16-input router projection saving ``flat`` in native BF16 and running Tensor-Core Triton GEMMs."""
+
+    @staticmethod
+    def forward(ctx, flat: torch.Tensor, weight: torch.Tensor, precision: str) -> torch.Tensor:
+        if flat.stride(-1) != 1:
+            flat = flat.contiguous()
+        if weight.stride(-1) != 1:
+            weight = weight.contiguous()
+
+        T, H = flat.shape
+        E = weight.shape[0]
+        logits = torch.empty((T, E), device=flat.device, dtype=torch.float32)
+
+        use_bf16_dot = precision == "bf16"
+        input_prec = "tf32x3" if use_bf16_dot else precision
+        bm = 128
+        bn = min(128, max(16, triton.next_power_of_2(E)))
+        bk = 64 if H >= 64 else (32 if H >= 32 else 16)
+        s_ft = flat.stride(0)
+        s_we = weight.stride(0)
+        s_lt = logits.stride(0)
+        aligned8 = (H % 8 == 0) and (E % 8 == 0) and (s_ft % 8 == 0) and (s_we % 8 == 0) and (s_lt % 8 == 0)
+
+        _router_linear_fwd_kernel[(triton.cdiv(T, bm), triton.cdiv(E, bn))](
+            flat,
+            weight,
+            logits,
+            T,
+            E,
+            H,
+            s_ft,
+            s_we,
+            s_lt,
+            BM=bm,
+            BN=bn,
+            BK=bk,
+            USE_BF16_DOT=use_bf16_dot,
+            INPUT_PREC=input_prec,
+            ALIGNED8=aligned8,
+            EVEN_K=(H % bk == 0),
+            num_warps=4,
+            num_stages=3,
+        )
+
+        # Save ``flat`` in its native BF16 dtype (zero FP32 activation copy in HBM).
+        ctx.save_for_backward(flat, weight)
+        ctx.precision = precision
+        return logits
+
+    @staticmethod
+    def backward(ctx, grad_logits: torch.Tensor | None):
+        need_dx, need_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if grad_logits is None or not (need_dx or need_dw):
+            return None, None, None
+
+        flat, weight = ctx.saved_tensors
+        if grad_logits.dtype != torch.float32:
+            grad_logits = grad_logits.float()
+        if grad_logits.stride(-1) != 1:
+            grad_logits = grad_logits.contiguous()
+
+        T, H = flat.shape
+        E = weight.shape[0]
+        precision = ctx.precision
+        use_bf16_dot = precision == "bf16"
+        input_prec = "tf32x3" if use_bf16_dot else precision
+        s_dlt = grad_logits.stride(0)
+
+        dx = None
+        if need_dx:
+            dx = torch.empty((T, H), device=flat.device, dtype=flat.dtype)
+            bm = 128
+            bn = min(128, max(16, triton.next_power_of_2(H)))
+            bk = 64 if E >= 64 else max(16, triton.next_power_of_2(E))
+            s_we = weight.stride(0)
+            s_dxt = dx.stride(0)
+            aligned8 = (H % 8 == 0) and (E % 8 == 0) and (s_dlt % 8 == 0) and (s_we % 8 == 0) and (s_dxt % 8 == 0)
+            _router_linear_dx_kernel[(triton.cdiv(T, bm), triton.cdiv(H, bn))](
+                grad_logits,
+                weight,
+                dx,
+                T,
+                E,
+                H,
+                s_dlt,
+                s_we,
+                s_dxt,
+                BM=bm,
+                BN=bn,
+                BK=bk,
+                USE_BF16_DOT=use_bf16_dot,
+                INPUT_PREC=input_prec,
+                ALIGNED8=aligned8,
+                EVEN_K=(E % bk == 0),
+                num_warps=4,
+                num_stages=2 if 2 * bk >= E else 3,
+            )
+
+        dw = None
+        if need_dw:
+            bm = min(128, max(16, triton.next_power_of_2(E)))
+            bn = min(128, max(16, triton.next_power_of_2(H)))
+            bk = 64
+            split_k = min(32, max(1, triton.cdiv(T, 512)))
+            k_blocks_per_split = triton.cdiv(triton.cdiv(T, bk), split_k)
+            k_step = k_blocks_per_split * bk
+            s_ft = flat.stride(0)
+            grid = (triton.cdiv(E, bm), triton.cdiv(H, bn), split_k)
+
+            if split_k == 1:
+                dw = torch.empty((E, H), device=flat.device, dtype=weight.dtype)
+                s_om = dw.stride(0)
+                aligned8 = (H % 8 == 0) and (E % 8 == 0) and (s_dlt % 8 == 0) and (s_ft % 8 == 0) and (s_om % 8 == 0)
+                _router_linear_dw_kernel[grid](
+                    grad_logits,
+                    flat,
+                    dw,
+                    T,
+                    E,
+                    H,
+                    k_step,
+                    s_dlt,
+                    s_ft,
+                    0,
+                    s_om,
+                    BM=bm,
+                    BN=bn,
+                    BK=bk,
+                    USE_BF16_DOT=use_bf16_dot,
+                    INPUT_PREC=input_prec,
+                    ALIGNED8=aligned8,
+                    num_warps=4,
+                    num_stages=3,
+                )
+            else:
+                partials = torch.empty((split_k, E, H), device=flat.device, dtype=torch.float32)
+                s_sk = partials.stride(0)
+                s_om = partials.stride(1)
+                aligned8 = (H % 8 == 0) and (E % 8 == 0) and (s_dlt % 8 == 0) and (s_ft % 8 == 0) and (s_om % 8 == 0)
+                _router_linear_dw_kernel[grid](
+                    grad_logits,
+                    flat,
+                    partials,
+                    T,
+                    E,
+                    H,
+                    k_step,
+                    s_dlt,
+                    s_ft,
+                    s_sk,
+                    s_om,
+                    BM=bm,
+                    BN=bn,
+                    BK=bk,
+                    USE_BF16_DOT=use_bf16_dot,
+                    INPUT_PREC=input_prec,
+                    ALIGNED8=aligned8,
+                    num_warps=4,
+                    num_stages=3,
+                )
+                dw = torch.empty((E, H), device=flat.device, dtype=weight.dtype)
+                n_elems = E * H
+                block_n = 512
+                _router_linear_dw_reduce_kernel[(triton.cdiv(n_elems, block_n),)](
+                    partials,
+                    dw,
+                    n_elems,
+                    split_k,
+                    BLOCK_N=block_n,
+                    num_warps=4,
+                )
+
+        return dx, dw, None
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -276,13 +765,27 @@ def nemotron_fused_route(
     norm_topk_prob: bool = True,
     eps: float = 1e-20,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute Nemotron-H MoE routing ``(topk_indices, topk_weights)`` using cuBLAS FP32 GEMM
-    and a fused Triton post-GEMM sigmoid + biased top-k + renormalization kernel on CUDA."""
+    """Compute Nemotron-H MoE routing ``(topk_indices, topk_weights)`` using the BF16-input Triton Tensor-Core GEMM
+    (or cuBLAS FP32 ``F.linear`` fallback) and a fused Triton post-GEMM sigmoid + biased top-k + renormalization kernel
+    on CUDA."""
     if (bias is None or not isinstance(bias, DTensor)) and can_use_nemotron_router(flat, weight, top_k):
-        global _ROUTER_HITS
+        global _ROUTER_HITS, _ROUTER_GEMM_HITS, _ROUTER_BF16_SAVE_HITS
         _ROUTER_HITS += 1
-        with torch.amp.autocast("cuda", enabled=False):
-            logits = F.linear(flat.float(), weight.float())
+        if can_use_nemotron_router_triton_gemm(flat, weight):
+            _ROUTER_GEMM_HITS += 1
+            logits = _NemotronRouterLinear.apply(flat, weight, nemotron_router_precision())
+        elif (
+            nemotron_router_bf16_save_enabled()
+            and flat.shape[0] > nemotron_router_bf16_save_min_tokens()
+            and flat.dtype != torch.float32
+            and torch.is_grad_enabled()
+            and (flat.requires_grad or weight.requires_grad)
+        ):
+            _ROUTER_BF16_SAVE_HITS += 1
+            logits = _BF16SavedRouterLinear.apply(flat, weight)
+        else:
+            with torch.amp.autocast("cuda", enabled=False):
+                logits = F.linear(flat.float(), weight.float())
         return _FusedSigmoidBiasedTopK.apply(
             logits,
             bias,

@@ -63,23 +63,48 @@ def _scatter_reduced_buffer(work: Any, flat_buf: torch.Tensor, params: list[torc
     buf_dtype = flat_buf.dtype
     same_dtype_dst: list[torch.Tensor] = []
     same_dtype_src: list[torch.Tensor] = []
+    bf16_entries: list[tuple[torch.Tensor, int, int]] = []
     offset = 0
     for param in params:
         grad = param.grad
         n = param.numel()
         if grad is not None:
-            src = flat_buf[offset : offset + n].view_as(grad)
             if grad.dtype == buf_dtype:
                 same_dtype_dst.append(grad)
-                same_dtype_src.append(src)
+                same_dtype_src.append(flat_buf[offset : offset + n].view_as(grad))
+            elif buf_dtype == torch.float32 and grad.dtype == torch.bfloat16:
+                bf16_entries.append((grad, offset, n))
             else:
-                grad.copy_(src)
+                grad.copy_(flat_buf[offset : offset + n].view_as(grad))
         offset += n
     if same_dtype_dst:
         if len(same_dtype_dst) == 1:
             same_dtype_dst[0].copy_(same_dtype_src[0])
         else:
             torch._foreach_copy_(same_dtype_dst, same_dtype_src)
+    if bf16_entries:
+        if len(bf16_entries) == 1:
+            grad, start, n = bf16_entries[0]
+            grad.copy_(flat_buf[start : start + n].view_as(grad))
+        else:
+            flat_bf16 = flat_buf.to(torch.bfloat16)
+            bf16_dst = [grad for grad, _start, _n in bf16_entries]
+            bf16_src = [flat_bf16[start : start + n].view_as(grad) for grad, start, n in bf16_entries]
+            torch._foreach_copy_(bf16_dst, bf16_src)
+
+
+def _drain_completed_dp_grad_reductions() -> int:
+    """Scatter any leading in-flight DP-average reductions whose async work has already completed."""
+    drained = 0
+    while _PENDING_DP_GRAD_REDUCTIONS:
+        work = _PENDING_DP_GRAD_REDUCTIONS[0][0]
+        is_completed = getattr(work, "is_completed", None)
+        if not (callable(is_completed) and is_completed()):
+            break
+        work, flat_buf, params, divisor = _PENDING_DP_GRAD_REDUCTIONS.pop(0)
+        _scatter_reduced_buffer(work, flat_buf, params, divisor)
+        drained += 1
+    return drained
 
 
 def _launch_dp_grad_bucket(
@@ -89,6 +114,7 @@ def _launch_dp_grad_bucket(
     group: Any,
     fp32: bool,
 ) -> None:
+    _drain_completed_dp_grad_reductions()
     ready_params = [p for p in params if p.grad is not None]
     if not ready_params:
         return

@@ -1,16 +1,24 @@
 #!/usr/bin/env python
-"""Unit tests for Wave 5A Lane 1: Hopper DeepEP V1 auto-selection & wide SMs, FSDP2 explicit prefetching & ZeRO-2
-unit sizing, and multi-layer bucketed EP replicated grad sync."""
+"""Unit tests for Wave 5A/5B: Hopper DeepEP V1 auto-selection & wide SMs, FSDP2 explicit & async prefetching,
+ZeRO-2 unit sizing, async deferred FSDP2 ReduceScatter, untied lm_head sharding + Liger FLCE hook, and multi-layer
+bucketed EP replicated grad sync with batched BF16 scatter & eager draining."""
 
 from __future__ import annotations
 
+import copy
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
+from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 
 from halo.distributed import fsdp as fsdp_mod
 from halo.distributed.expert_parallel.deepep import backends as backends_mod
@@ -172,22 +180,28 @@ def single_rank_mesh(tmp_path):
         dist.destroy_process_group()
 
 
-def _tiny_qwen(num_layers: int = 6) -> nn.Module:
+def _tiny_qwen(num_layers: int = 6, *, tie_word_embeddings: bool = True) -> nn.Module:
     torch.manual_seed(0)
     return tiny_family_model(
-        TINY_DENSE_FAMILIES["qwen3"], overrides={"num_hidden_layers": num_layers, "vocab_size": 64}
+        TINY_DENSE_FAMILIES["qwen3"],
+        overrides={
+            "num_hidden_layers": num_layers,
+            "vocab_size": 64,
+            "tie_word_embeddings": tie_word_embeddings,
+        },
     )
 
 
 def test_layers_per_shard_group_cuda_default_and_override(monkeypatch):
     monkeypatch.delenv("HALO_FSDP_LAYERS_PER_UNIT", raising=False)
     assert fsdp_mod.LAYERS_PER_UNIT == 2
+    assert fsdp_mod._CUDA_LAYERS_PER_UNIT == 8
     assert fsdp_mod.layers_per_shard_group(True, device_type="cuda") == 1
-    assert fsdp_mod.layers_per_shard_group(False, device_type="cuda") == 4
+    assert fsdp_mod.layers_per_shard_group(False, device_type="cuda") == 8
     assert fsdp_mod.layers_per_shard_group(False, device_type="cpu") == 2
 
     monkeypatch.setattr(fsdp_mod.torch.cuda, "is_available", lambda: True)
-    assert fsdp_mod.layers_per_shard_group(False) == 4
+    assert fsdp_mod.layers_per_shard_group(False) == 8
     monkeypatch.setattr(fsdp_mod.torch.cuda, "is_available", lambda: False)
     assert fsdp_mod.layers_per_shard_group(False) == 2
 
@@ -253,6 +267,329 @@ def test_fsdp2_explicit_prefetch_kill_switch(single_rank_mesh, monkeypatch):
         state = model.model.layers[idx]._get_fsdp_state()
         assert list(state._states_to_forward_prefetch) == []
         assert list(state._states_to_backward_prefetch) == []
+
+
+def test_fsdp2_async_forward_prefetch_flag_and_unshard_behavior(single_rank_mesh, monkeypatch):
+    monkeypatch.delenv("HALO_FSDP_EXPLICIT_PREFETCH", raising=False)
+    monkeypatch.delenv("HALO_FSDP_ASYNC_PREFETCH", raising=False)
+    model = _tiny_qwen(num_layers=4).train()
+    policy = fsdp_mod.mixed_precision_policy(torch.float32, fp32_reduce=True, cast_forward_inputs=True)
+    fsdp_mod.apply_fsdp2_per_layer(
+        model,
+        single_rank_mesh,
+        policy,
+        reshard_after_forward=False,
+        ignored_params=fsdp_mod.IdentityParamSet(),
+        layers_per_unit=2,
+    )
+    unit0, unit1 = model.model.layers[0], model.model.layers[2]
+    g0 = unit0._get_fsdp_state()._fsdp_param_group
+    g1 = unit1._get_fsdp_state()._fsdp_param_group
+    # On CPU, async forward prefetch is off by default.
+    assert not getattr(g1, "_halo_async_forward_prefetch", False)
+    assert g1.unshard_async_op is False
+
+    # Trigger lazy_init via one forward/backward.
+    ids = torch.randint(0, 64, (1, 6))
+    model(input_ids=ids).logits.float().square().mean().backward()
+    groups = fsdp_mod.fsdp2_param_groups(model)
+    fsdp_mod.complete_fsdp2_post_backward(groups)
+    assert g1.is_sharded
+
+    # Spy on the underlying unshard before wrapping with _set_forward_prefetch(..., async_prefetch=True).
+    seen_async_ops: list[bool] = []
+    orig_unshard = g1.unshard
+
+    def spy_unshard(async_op: bool = False):
+        seen_async_ops.append(async_op)
+        return orig_unshard(async_op)
+
+    g1.unshard = spy_unshard
+    fsdp_mod._set_forward_prefetch(unit0, [unit1], async_prefetch=True)
+    assert getattr(g1, "_halo_async_forward_prefetch", False) is True
+    assert g1.unshard_async_op is True
+    assert not getattr(g0, "_halo_async_forward_prefetch", False)
+
+    # Verify _prefetch_unshard(g1, "forward") calls underlying unshard with async_op=True.
+    FSDPParamGroup._prefetch_unshard(g1, "forward")
+    assert seen_async_ops == [True]
+    assert g1._all_gather_result is not None
+    g1.wait_for_unshard()
+    assert g1.is_unsharded
+
+    # Even if unshard(False) is called directly during FORWARD, wrapper promotes it to async_op=True.
+    g1.reshard()
+    seen_async_ops.clear()
+    with g1.use_training_state(TrainingState.FORWARD):
+        g1.unshard(False)
+    assert seen_async_ops == [True]
+    g1.wait_for_unshard()
+    g1.reshard()
+
+    # Outside FORWARD (e.g. IDLE), explicit unshard(False) stays synchronous.
+    seen_async_ops.clear()
+    g1.unshard(False)
+    assert seen_async_ops == [False]
+    g1.wait_for_unshard()
+    g1.reshard()
+
+
+class _TrackingRSWork:
+    def __init__(self) -> None:
+        self.waited = False
+
+    def wait(self) -> None:
+        self.waited = True
+
+
+def test_async_reduce_scatter_defers_wait_keeps_input_alive_and_matches_grads(single_rank_mesh, monkeypatch):
+    ref_model = _tiny_qwen(num_layers=4, tie_word_embeddings=False).train()
+    model = copy.deepcopy(ref_model).train()
+    policy = fsdp_mod.mixed_precision_policy(torch.float32, fp32_reduce=True, cast_forward_inputs=True)
+    fsdp_mod.apply_fsdp2_per_layer(
+        model,
+        single_rank_mesh,
+        policy,
+        reshard_after_forward=False,
+        ignored_params=fsdp_mod.IdentityParamSet(),
+        layers_per_unit=2,
+    )
+    groups = fsdp_mod.fsdp2_param_groups(model)
+    for group in groups:
+        fsdp_mod._install_async_reduce_scatter(group)
+
+    rs_records: list[tuple[bool, _TrackingRSWork, weakref.ref]] = []
+
+    def fake_reduce_scatter(output, input, op=dist.ReduceOp.SUM, group=None, async_op=False):
+        output.copy_(input)
+        work = _TrackingRSWork()
+        rs_records.append((async_op, work, weakref.ref(input)))
+        return work
+
+    monkeypatch.setattr(fsdp_mod.dist, "reduce_scatter_tensor", fake_reduce_scatter)
+
+    ids = torch.randint(0, 64, (1, 6), generator=torch.Generator().manual_seed(11))
+    ref_model(input_ids=ids).logits.float().square().mean().backward()
+    model(input_ids=ids).logits.float().square().mean().backward()
+    fsdp_mod.complete_fsdp2_post_backward(groups)
+    fsdp_mod.reject_unfinished_fsdp2_backward(groups)
+
+    assert len(rs_records) == len(groups)
+    assert all(async_op for async_op, _w, _r in rs_records)
+    assert all(work.waited for _a, work, _r in rs_records)
+    for (name, param), ref_param in zip(model.named_parameters(), ref_model.parameters(), strict=True):
+        assert param.grad is not None, name
+        torch.testing.assert_close(param.grad.full_tensor(), ref_param.grad, msg=name)
+
+    # Now test step-by-step deferral, rs_input lifetime, grad accumulation, post_accumulate hook, and finalize/complete.
+    g0, g1 = (
+        model.model.layers[0]._get_fsdp_state()._fsdp_param_group,
+        model.model.layers[2]._get_fsdp_state()._fsdp_param_group,
+    )
+    comm_ctx = g0.comm_ctx
+    assert comm_ctx is g1.comm_ctx
+    rs_records.clear()
+
+    # Record existing grads before testing accumulation on top of them.
+    prev_g0_grads = [p.sharded_param.grad.full_tensor().clone() for p in g0.fsdp_params]
+    hook_fired: list[int] = []
+    hook_handle = g0.fsdp_params[0].sharded_param.register_post_accumulate_grad_hook(
+        lambda p: hook_fired.append(id(p))
+    )
+    try:
+        # Unshard g0 and g1 and populate deterministic unsharded grads.
+        for g in (g0, g1):
+            g.unshard()
+            g.wait_for_unshard()
+            for p in g.fsdp_params:
+                p.unsharded_param.grad = torch.ones_like(p.unsharded_param)
+
+        g0.post_backward()
+        assert len(rs_records) == 1
+        _async0, work0, input_ref0 = rs_records[0]
+        assert not work0.waited, "g0's async RS must stay deferred until next group or finalize"
+        assert len(comm_ctx._halo_pending_rs) == 1
+        gc.collect()
+        assert input_ref0() is not None, "rs_input must stay alive while async RS is pending"
+        assert hook_fired == [], "post_accumulate hook must not fire before work.wait()"
+        # Unflushed async RS must be flagged by reject_unfinished_fsdp2_backward.
+        with pytest.raises(RuntimeError, match="unflushed async reduce-scatters"):
+            fsdp_mod.reject_unfinished_fsdp2_backward(groups)
+
+        # Calling g1.post_backward() flushes g0 and queues g1.
+        g1.post_backward()
+        assert work0.waited, "g1.post_backward() must flush g0's pending async RS"
+        assert hook_fired == [id(g0.fsdp_params[0].sharded_param)]
+        for prev, p in zip(prev_g0_grads, g0.fsdp_params, strict=True):
+            torch.testing.assert_close(p.sharded_param.grad.full_tensor(), prev + 1.0)
+        assert len(rs_records) == 2
+        _async1, work1, input_ref1 = rs_records[1]
+        assert not work1.waited
+        assert len(comm_ctx._halo_pending_rs) == 1
+        gc.collect()
+        assert input_ref0() is None, "flushed rs_input should be releasable"
+        assert input_ref1() is not None
+
+        # Even when all groups are sharded with no unsharded grads (pending == []), complete_fsdp2_post_backward flushes.
+        assert all(g.is_sharded for g in (g0, g1))
+        fsdp_mod.complete_fsdp2_post_backward(groups)
+        assert work1.waited
+        assert comm_ctx._halo_pending_rs == []
+        fsdp_mod.reject_unfinished_fsdp2_backward(groups)
+        gc.collect()
+        assert input_ref1() is None
+
+        # Verify finalize_backward() also flushes pending async RS directly.
+        g0.unshard()
+        g0.wait_for_unshard()
+        for p in g0.fsdp_params:
+            p.unsharded_param.grad = torch.full_like(p.unsharded_param, 2.0)
+        g0._training_state = TrainingState.PRE_BACKWARD
+        g0.post_backward()
+        _async2, work2, _ref2 = rs_records[-1]
+        assert not work2.waited
+        g0.finalize_backward()
+        assert work2.waited
+        assert comm_ctx._halo_pending_rs == []
+
+        # Verify unsupported fallback (reduce_grads=False) flushes and delegates cleanly.
+        g0.unshard()
+        g0.wait_for_unshard()
+        for p in g0.fsdp_params:
+            p.unsharded_param.grad = torch.ones_like(p.unsharded_param)
+        g0.reduce_grads = False
+        g0._training_state = TrainingState.PRE_BACKWARD
+        count_before = len(rs_records)
+        g0.post_backward()
+        assert len(rs_records) == count_before
+        assert g0.is_sharded
+        assert fsdp_mod._holds_unsharded_grad(g0)
+        g0.reduce_grads = True
+        g0._training_state = TrainingState.IDLE
+        fsdp_mod.complete_fsdp2_post_backward(groups)
+        fsdp_mod.reject_unfinished_fsdp2_backward(groups)
+    finally:
+        hook_handle.remove()
+
+
+def test_find_untied_lm_head_detects_untied_and_skips_tied_or_ignored():
+    untied = _tiny_qwen(num_layers=2, tie_word_embeddings=False)
+    reserved_untied = fsdp_mod._tied_parameters(untied)
+    assert (
+        fsdp_mod._find_untied_lm_head(untied, untied.model, reserved_untied, fsdp_mod.IdentityParamSet())
+        is untied.lm_head
+    )
+
+    # Ignored lm_head weight is skipped.
+    assert (
+        fsdp_mod._find_untied_lm_head(
+            untied, untied.model, reserved_untied, fsdp_mod.IdentityParamSet([untied.lm_head.weight])
+        )
+        is None
+    )
+
+    # Frozen lm_head is skipped.
+    untied.lm_head.weight.requires_grad_(False)
+    assert fsdp_mod._find_untied_lm_head(untied, untied.model, reserved_untied, fsdp_mod.IdentityParamSet()) is None
+
+    # Tied embeddings are reserved for root and must not be sharded separately.
+    tied = _tiny_qwen(num_layers=2, tie_word_embeddings=True)
+    reserved_tied = fsdp_mod._tied_parameters(tied)
+    assert fsdp_mod._find_untied_lm_head(tied, tied.model, reserved_tied, fsdp_mod.IdentityParamSet()) is None
+
+
+def test_lm_head_backbone_hook_unshards_and_fires_post_backward_for_flce(single_rank_mesh):
+    ref_model = _tiny_qwen(num_layers=4, tie_word_embeddings=False).train()
+    model = copy.deepcopy(ref_model).train()
+    policy = fsdp_mod.mixed_precision_policy(torch.float32, fp32_reduce=True, cast_forward_inputs=True)
+
+    # Mirror the CUDA untied lm_head sharding layout on CPU single_rank_mesh.
+    reserved = fsdp_mod._tied_parameters(model)
+    ignored = fsdp_mod.IdentityParamSet()
+    lm_head = fsdp_mod._find_untied_lm_head(model, model.model, reserved, ignored)
+    assert lm_head is model.lm_head
+
+    fsdp_mod.fully_shard(
+        [model.model.layers[0], model.model.layers[1]],
+        mesh=single_rank_mesh,
+        mp_policy=policy,
+        reshard_after_forward=False,
+    )
+    fsdp_mod._install_unit_hooks([model.model.layers[0], model.model.layers[1]])
+    fsdp_mod.fully_shard(
+        [model.model.layers[2], model.model.layers[3]],
+        mesh=single_rank_mesh,
+        mp_policy=policy,
+        reshard_after_forward=False,
+    )
+    fsdp_mod._install_unit_hooks([model.model.layers[2], model.model.layers[3]])
+    fsdp_mod.fully_shard(model.model, mesh=single_rank_mesh, mp_policy=policy, reshard_after_forward=False)
+    fsdp_mod.fully_shard(lm_head, mesh=single_rank_mesh, mp_policy=policy, reshard_after_forward=False)
+    fsdp_mod._set_forward_prefetch(model.model.layers[2], [lm_head], async_prefetch=False)
+    fsdp_mod._install_lm_head_backbone_hook(model.model, lm_head)
+    fsdp_mod.fully_shard(model, mesh=single_rank_mesh, mp_policy=policy, reshard_after_forward=False)
+
+    assert isinstance(lm_head, FSDPModule)
+    lm_group = lm_head._get_fsdp_state()._fsdp_param_group
+    u0_group = model.model.layers[0]._get_fsdp_state()._fsdp_param_group
+    u1_group = model.model.layers[2]._get_fsdp_state()._fsdp_param_group
+    assert lm_group is not None
+    assert model._get_fsdp_state()._fsdp_param_group is None
+
+    # Track post_backward firing order across lm_head and decoder units.
+    pb_order: list[str] = []
+    for name, grp in (("lm_head", lm_group), ("unit1", u1_group), ("unit0", u0_group)):
+        orig_pb = grp.post_backward
+
+        def _wrapped(orig=orig_pb, tag=name):
+            def _fn(*unused):
+                pb_order.append(tag)
+                return orig(*unused)
+
+            return _fn
+
+        grp.post_backward = _wrapped()
+
+    # Simulate Liger FLCE (skip_logits=True): run root pre-forward via model, access lm_head.weight directly without
+    # calling model.lm_head(...).
+    ids = torch.randint(0, 64, (1, 6), generator=torch.Generator().manual_seed(21))
+    ref_hidden = ref_model.model(input_ids=ids).last_hidden_state
+    ref_loss = F.linear(ref_hidden, ref_model.lm_head.weight).float().square().mean()
+    ref_loss.backward()
+
+    # Run through model's root forward by patching forward temporarily to an FLCE-style forward.
+    orig_forward = model.forward
+
+    def flce_like_forward(input_ids):
+        out = model.model(input_ids=input_ids)
+        assert lm_group.is_unsharded, "embed_backbone forward hook must unshard lm_head before FLCE reads weight"
+        return F.linear(out.last_hidden_state, model.lm_head.weight).float().square().mean()
+
+    model.forward = flce_like_forward
+    try:
+        loss = model(input_ids=ids)
+        loss.backward()
+    finally:
+        model.forward = orig_forward
+
+    groups = fsdp_mod.fsdp2_param_groups(model)
+    fsdp_mod.complete_fsdp2_post_backward(groups)
+    fsdp_mod.reject_unfinished_fsdp2_backward(groups)
+
+    assert pb_order[0] == "lm_head", f"expected lm_head post_backward first, got {pb_order}"
+    assert pb_order.index("lm_head") < pb_order.index("unit1") < pb_order.index("unit0")
+    for (name, param), ref_param in zip(model.named_parameters(), ref_model.parameters(), strict=True):
+        assert param.grad is not None, name
+        torch.testing.assert_close(param.grad.full_tensor(), ref_param.grad, msg=name)
+
+    # Also verify _attach_post_backward_hook_to_output handles tuple, list, and bare tensor outputs.
+    t = torch.randn(2, 4, requires_grad=True)
+    out_tuple = fsdp_mod._attach_post_backward_hook_to_output(lm_group, (t, "meta"))
+    assert isinstance(out_tuple, tuple) and out_tuple[1] == "meta" and out_tuple[0] is not t
+    out_list = fsdp_mod._attach_post_backward_hook_to_output(lm_group, [t, "meta"])
+    assert isinstance(out_list, list) and out_list[1] == "meta" and out_list[0] is not t
+    out_tensor = fsdp_mod._attach_post_backward_hook_to_output(lm_group, t)
+    assert torch.is_tensor(out_tensor) and out_tensor is not t
 
 
 # ---------------------------------------------------------------------------
@@ -404,6 +741,104 @@ def test_scatter_reduced_buffer_handles_same_and_mixed_dtypes():
     assert torch.equal(p_f32_a.grad, torch.arange(1, 5, dtype=torch.float32))
     assert torch.equal(p_bf16.grad, torch.arange(5, 10, dtype=torch.bfloat16))
     assert torch.equal(p_f32_b.grad, torch.arange(10, 16, dtype=torch.float32).view(2, 3))
+
+
+def test_scatter_reduced_buffer_bf16_foreach_matches_per_tensor_copy(monkeypatch):
+    g = torch.Generator().manual_seed(123)
+    bf16_shapes = [(4, 6), (3, 5), (8,), (2, 7), (5, 5), (6, 3)]
+    params: list[nn.Parameter] = [nn.Parameter(torch.zeros(7, dtype=torch.float32))]
+    params += [nn.Parameter(torch.zeros(shape, dtype=torch.bfloat16)) for shape in bf16_shapes]
+    params.append(nn.Parameter(torch.zeros(4, dtype=torch.float16)))
+    params.append(nn.Parameter(torch.zeros(3, 3, dtype=torch.float32)))
+    for p in params:
+        p.grad = torch.zeros_like(p)
+
+    total_numel = sum(p.numel() for p in params)
+    raw_flat = torch.randn(total_numel, dtype=torch.float32, generator=g)
+
+    # Reference: naive per-tensor copy after division.
+    ref_flat = raw_flat.clone()
+    ref_flat.mul_(1.0 / 4.0)
+    expected: list[torch.Tensor] = []
+    offset = 0
+    for p in params:
+        n = p.numel()
+        dst = torch.zeros_like(p)
+        dst.copy_(ref_flat[offset : offset + n].view_as(dst))
+        expected.append(dst)
+        offset += n
+
+    foreach_calls: list[tuple[int, torch.dtype]] = []
+    real_foreach_copy = torch._foreach_copy_
+
+    def spy_foreach_copy(dsts, srcs):
+        foreach_calls.append((len(dsts), dsts[0].dtype))
+        return real_foreach_copy(dsts, srcs)
+
+    monkeypatch.setattr(torch, "_foreach_copy_", spy_foreach_copy)
+    work = _FakeWork()
+    grad_sync_mod._scatter_reduced_buffer(work, raw_flat.clone(), params, divisor=4)
+
+    assert work.waited
+    assert (len(bf16_shapes), torch.bfloat16) in foreach_calls
+    assert (2, torch.float32) in foreach_calls
+    for idx, (p, exp) in enumerate(zip(params, expected, strict=True)):
+        assert torch.equal(p.grad, exp), f"param {idx} ({p.dtype}) mismatch"
+
+
+class _CompletableWork:
+    def __init__(self, *, completed: bool = False) -> None:
+        self.completed = completed
+        self.waited = False
+
+    def is_completed(self) -> bool:
+        return self.completed
+
+    def wait(self) -> None:
+        self.waited = True
+
+
+def test_launch_dp_grad_bucket_drains_completed_reductions_eagerly(monkeypatch):
+    grad_sync_mod.flush_pending_dp_average_grads()
+    works = [_CompletableWork(completed=True), _CompletableWork(completed=False), _CompletableWork(completed=False)]
+    work_iter = iter(works)
+
+    def fake_all_reduce(buf, op=None, group=None, async_op=False):
+        buf.mul_(2.0)
+        return next(work_iter)
+
+    monkeypatch.setattr(grad_sync_mod.dist, "all_reduce", fake_all_reduce)
+
+    p0 = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    p1 = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    p2 = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    p0.grad = torch.full((4,), 1.0, dtype=torch.bfloat16)
+    p1.grad = torch.full((4,), 3.0, dtype=torch.bfloat16)
+    p2.grad = torch.full((4,), 5.0, dtype=torch.bfloat16)
+
+    grad_sync_mod._launch_dp_grad_bucket([p0], divisor=2, group=None, fp32=True)
+    assert len(grad_sync_mod._PENDING_DP_GRAD_REDUCTIONS) == 1
+    assert not works[0].waited
+
+    # Launching bucket 2 drains completed bucket 1 immediately.
+    grad_sync_mod._launch_dp_grad_bucket([p1], divisor=2, group=None, fp32=True)
+    assert works[0].waited
+    assert len(grad_sync_mod._PENDING_DP_GRAD_REDUCTIONS) == 1
+    assert not works[1].waited
+
+    # Launching bucket 3 does NOT drain incomplete bucket 2.
+    grad_sync_mod._launch_dp_grad_bucket([p2], divisor=2, group=None, fp32=True)
+    assert not works[1].waited
+    assert not works[2].waited
+    assert len(grad_sync_mod._PENDING_DP_GRAD_REDUCTIONS) == 2
+
+    # Final flush drains remaining buckets.
+    grad_sync_mod.flush_pending_dp_average_grads()
+    assert works[1].waited and works[2].waited
+    assert grad_sync_mod._PENDING_DP_GRAD_REDUCTIONS == []
+    assert torch.equal(p0.grad, torch.full((4,), 1.0, dtype=torch.bfloat16))
+    assert torch.equal(p1.grad, torch.full((4,), 3.0, dtype=torch.bfloat16))
+    assert torch.equal(p2.grad, torch.full((4,), 5.0, dtype=torch.bfloat16))
 
 
 if __name__ == "__main__":

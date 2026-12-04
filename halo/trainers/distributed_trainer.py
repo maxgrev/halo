@@ -2,6 +2,7 @@
 module."""
 
 import logging
+from collections.abc import Mapping
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -21,6 +22,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
+from halo.env import env_flag
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -107,6 +109,8 @@ logger = logging.getLogger(__name__)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
+# Must match halo.models.families.nemotron_h.ALL_ONES_MASK_VERSION_ATTR without eagerly importing model-family patches.
+ALL_ONES_MASK_VERSION_ATTR = "_halo_all_ones_version"
 
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:
@@ -612,6 +616,31 @@ class DistributedTrainerMixin(
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
+
+    def _prepare_inputs(self, inputs):
+        """Pre-check 2D CPU ``attention_mask`` before device transfer and stamp the prepared tensor when all ones,
+        avoiding a per-forward GPU-to-CPU sync in models that check ``ALL_ONES_MASK_VERSION_ATTR``."""
+        all_ones_mask = False
+        mask_shape: tuple[int, ...] | None = None
+        mask_dtype: torch.dtype | None = None
+        if env_flag("HALO_CPU_PRECHECK_ATTENTION_MASK", True) and isinstance(inputs, Mapping):
+            mask = inputs.get("attention_mask")
+            if isinstance(mask, torch.Tensor) and mask.device.type == "cpu" and mask.ndim == 2 and mask.numel() > 0:
+                all_ones_mask = bool(mask.all()) if mask.dtype == torch.bool else bool((mask == 1).all())
+                if all_ones_mask:
+                    mask_shape = tuple(mask.shape)
+                    mask_dtype = mask.dtype
+        prepared = super()._prepare_inputs(inputs)
+        if all_ones_mask and isinstance(prepared, Mapping):
+            gpu_mask = prepared.get("attention_mask")
+            if (
+                isinstance(gpu_mask, torch.Tensor)
+                and not gpu_mask.is_inference()
+                and tuple(gpu_mask.shape) == mask_shape
+                and gpu_mask.dtype == mask_dtype
+            ):
+                setattr(gpu_mask, ALL_ONES_MASK_VERSION_ATTR, gpu_mask._version)
+        return prepared
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
