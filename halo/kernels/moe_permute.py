@@ -191,13 +191,6 @@ def _gather_permute_fwd_v2_kernel(
     ALIGNED8: tl.constexpr,
 ):
     """V2 gather from row-strided ``src`` into contiguous ``[n_dst, hidden]`` with 128-bit IO and L2-friendly store."""
-    row = tl.program_id(0).to(tl.int64)
-    if HAS_ACTIVE_N:  # noqa: SIM102 — compile-time constexpr guard avoids loading active_n_ptr when False
-        if row >= tl.load(active_n_ptr).to(tl.int64):
-            return
-    elif row >= n_dst:
-        return
-    src_row = tl.load(idx_ptr + row).to(tl.int64)
     col_start = tl.program_id(1) * BLOCK_H
     cols = col_start + tl.arange(0, BLOCK_H)
     if ALIGNED8:
@@ -205,6 +198,25 @@ def _gather_permute_fwd_v2_kernel(
         tl.assume(src_stride_row % 8 == 0)
         cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
     mask = cols < hidden
+    if HAS_ACTIVE_N:
+        limit = tl.load(active_n_ptr).to(tl.int64)
+        row = tl.program_id(0).to(tl.int64)
+        step = tl.num_programs(0).to(tl.int64)
+        while row < limit:
+            src_row = tl.load(idx_ptr + row).to(tl.int64)
+            src_off = src_row * src_stride_row
+            dst_off = row * hidden
+            if ALIGNED8:
+                src_off = tl.multiple_of(src_off, 8)
+                dst_off = tl.multiple_of(dst_off, 8)
+            vals = tl.load(src_ptr + src_off + cols, mask=mask)
+            tl.store(dst_ptr + dst_off + cols, vals, mask=mask, eviction_policy="evict_first")
+            row += step
+        return
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_dst:
+        return
+    src_row = tl.load(idx_ptr + row).to(tl.int64)
     src_off = src_row * src_stride_row
     dst_off = row * hidden
     if ALIGNED8:
@@ -231,15 +243,49 @@ def _weighted_unpermute_bwd_v2_kernel(
     ALIGNED8: tl.constexpr,
 ):
     """V2 weighted unpermute backward with BLOCK_H=512, 128-bit IO hints, and L2-preserving eviction policies."""
-    row = tl.program_id(0).to(tl.int64)
-    if HAS_ACTIVE_N:  # noqa: SIM102 — compile-time constexpr guard avoids loading active_n_ptr when False
-        if row >= tl.load(active_n_ptr).to(tl.int64):
-            return
-    token = tl.load(token_idx_ptr + row).to(tl.int64)
-    weight = tl.load(weight_ptr + row).to(tl.float32)
     if ALIGNED8:
         tl.assume(hidden % 8 == 0)
         tl.assume(grad_out_stride % 8 == 0)
+    if HAS_ACTIVE_N:
+        limit = tl.load(active_n_ptr).to(tl.int64)
+        row = tl.program_id(0).to(tl.int64)
+        step = tl.num_programs(0).to(tl.int64)
+        while row < limit:
+            token = tl.load(token_idx_ptr + row).to(tl.int64)
+            weight = tl.load(weight_ptr + row).to(tl.float32)
+            grad_out_row_off = token * grad_out_stride
+            expert_row_off = row * hidden
+            if ALIGNED8:
+                grad_out_row_off = tl.multiple_of(grad_out_row_off, 8)
+                expert_row_off = tl.multiple_of(expert_row_off, 8)
+            dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                if ALIGNED8:
+                    cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+                mask = cols < hidden
+                grad = tl.load(grad_out_ptr + grad_out_row_off + cols, mask=mask, other=0.0).to(tl.float32)
+                tl.store(
+                    grad_expert_ptr + expert_row_off + cols,
+                    grad * weight,
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
+                if weight_grad:
+                    y = tl.load(
+                        expert_out_ptr + expert_row_off + cols,
+                        mask=mask,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    dot += grad * y
+            if weight_grad:
+                tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
+            row += step
+        return
+    row = tl.program_id(0).to(tl.int64)
+    token = tl.load(token_idx_ptr + row).to(tl.int64)
+    weight = tl.load(weight_ptr + row).to(tl.float32)
     grad_out_row_off = token * grad_out_stride
     expert_row_off = row * hidden
     if ALIGNED8:
@@ -408,7 +454,7 @@ class MoEGatherPermute(torch.autograd.Function):
             has_active = active_n_ptr is not None
             if moe_permute_v2_enabled() or has_active:
                 src_stride = tokens.stride(0)
-                grid = (n_dst, triton.cdiv(hidden, _BLOCK_H_V2))
+                grid = (min(n_dst, 1024) if has_active else n_dst, triton.cdiv(hidden, _BLOCK_H_V2))
                 _gather_permute_fwd_v2_kernel[grid](
                     tokens,
                     idx,

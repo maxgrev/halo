@@ -107,15 +107,27 @@ def _relu2_fwd_kernel(
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
-    row0 = tl.program_id(0).to(tl.int64) * ROWS
-    limit = tl.load(active_rows_ptr).to(tl.int64) if HAS_ACTIVE_ROWS else n_rows
-    if row0 >= limit:
+    if HAS_ACTIVE_ROWS:
+        limit = tl.load(active_rows_ptr).to(tl.int64)
+        row0 = tl.program_id(0).to(tl.int64) * ROWS
+        step = tl.num_programs(0).to(tl.int64) * ROWS
+        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        col_mask = cols < width
+        while row0 < limit:
+            for r in tl.static_range(ROWS):
+                row = row0 + r
+                mask = col_mask & (row < limit)
+                x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+                pos = tl.maximum(x, 0.0)
+                tl.store(out_ptr + row * width + cols, pos * pos, mask=mask)
+            row0 += step
         return
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
     col_mask = cols < width
     for r in tl.static_range(ROWS):
         row = row0 + r
-        mask = col_mask & (row < limit)
+        mask = col_mask & (row < n_rows)
         x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
         pos = tl.maximum(x, 0.0)
         tl.store(out_ptr + row * width + cols, pos * pos, mask=mask)
@@ -165,6 +177,8 @@ def _launch_relu2_fwd(x2d: torch.Tensor, active_rows_ptr: torch.Tensor | None = 
         else:
             has_active = active_rows_ptr is not None
             grid, tile = _glu_launch(n_rows, width)
+            if has_active:
+                grid = (min(grid[0], 1024), grid[1])
             _relu2_fwd_kernel[grid](
                 x2d,
                 out,

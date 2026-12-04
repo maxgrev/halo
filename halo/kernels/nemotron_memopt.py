@@ -461,11 +461,53 @@ def _relu2_bwd_and_router_wgrad_kernel(
 
     Eliminates saving and reading ``expert_out`` (~1.48 GiB/layer at 49k) in ``MoEWeightedUnpermute``.
     """
-    row = tl.program_id(0).to(tl.int64)
     if HAS_ACTIVE_N:
-        if row >= tl.load(active_n_ptr).to(tl.int64):
-            return
-    elif row >= n_rows:
+        limit = tl.load(active_n_ptr).to(tl.int64)
+        row = tl.program_id(0).to(tl.int64)
+        step = tl.num_programs(0).to(tl.int64)
+        if SINGLE_PASS:
+            cols = tl.arange(0, BLOCK_M)
+            if ALIGNED8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            mask = cols < width
+            while row < limit:
+                u = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
+                ga = tl.load(ga_ptr + row * stride_ga + cols, mask=mask, other=0.0).to(tl.float32)
+                pos = u > 0.0
+                dx = tl.where(pos, 2.0 * u * ga, 0.0)
+                tl.store(dx_ptr + row * stride_dx + cols, dx, mask=mask)
+                if COMPUTE_WGRAD:
+                    a_bf16 = tl.where(pos, (u * u).to(tl.bfloat16).to(tl.float32), 0.0)
+                    total = tl.sum(a_bf16 * ga, axis=0)
+                    w_j = tl.load(w_ptr + row).to(tl.float32)
+                    gw = tl.where(tl.abs(w_j) > 1e-20, total / w_j, 0.0)
+                    tl.store(gw_ptr + row, gw)
+                row += step
+        else:
+            while row < limit:
+                dot = tl.zeros((BLOCK_M,), dtype=tl.float32)
+                for col_start in range(0, width, BLOCK_M):
+                    cols = col_start + tl.arange(0, BLOCK_M)
+                    if ALIGNED8:
+                        cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+                    mask = cols < width
+                    u = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
+                    ga = tl.load(ga_ptr + row * stride_ga + cols, mask=mask, other=0.0).to(tl.float32)
+                    pos = u > 0.0
+                    dx = tl.where(pos, 2.0 * u * ga, 0.0)
+                    tl.store(dx_ptr + row * stride_dx + cols, dx, mask=mask)
+                    if COMPUTE_WGRAD:
+                        a_bf16 = tl.where(pos, (u * u).to(tl.bfloat16).to(tl.float32), 0.0)
+                        dot += a_bf16 * ga
+                if COMPUTE_WGRAD:
+                    total = tl.sum(dot, axis=0)
+                    w_j = tl.load(w_ptr + row).to(tl.float32)
+                    gw = tl.where(tl.abs(w_j) > 1e-20, total / w_j, 0.0)
+                    tl.store(gw_ptr + row, gw)
+                row += step
+        return
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
         return
     if SINGLE_PASS:
         cols = tl.arange(0, BLOCK_M)
@@ -610,7 +652,8 @@ class _MemOptNemotronFFNAndUnpermute(torch.autograd.Function):
             dummy_gw = torch.empty(0, device=grad_out.device, dtype=torch.float32)
             if n_sorted > 0:
                 has_active = active_n_ptr is not None
-                moe_permute._weighted_unpermute_bwd_v2_kernel[(n_sorted,)](
+                unperm_bwd_grid = (min(n_sorted, 2048),) if has_active else (n_sorted,)
+                moe_permute._weighted_unpermute_bwd_v2_kernel[unperm_bwd_grid](
                     grad_out_w,
                     grad_expert,  # unread when weight_grad=0
                     sw,
@@ -660,7 +703,8 @@ class _MemOptNemotronFFNAndUnpermute(torch.autograd.Function):
                     single_pass = width <= 2048
                     block_m = max(16, triton.next_power_of_2(width)) if single_pass else 1024
                     num_warps = 8 if single_pass and block_m >= 1024 else 4
-                    _relu2_bwd_and_router_wgrad_kernel[(n_sorted,)](
+                    relu2_bwd_grid = (min(n_sorted, 2048),) if has_active else (n_sorted,)
+                    _relu2_bwd_and_router_wgrad_kernel[relu2_bwd_grid](
                         up_out,
                         grad_act,
                         sw,
