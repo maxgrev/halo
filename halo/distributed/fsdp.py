@@ -56,10 +56,10 @@ logger = logging.getLogger(__name__)
 
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
-# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound. On CUDA, 8 layers per unit cuts
-# AllGather/ReduceScatter/chunk_cat launches by 4x vs the 2-layer default with zero extra HBM under ZeRO-2.
+# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound. On CUDA, 16 layers per unit cuts
+# AllGather/ReduceScatter/chunk_cat launches by 8x vs the 2-layer default with zero extra HBM under ZeRO-2.
 LAYERS_PER_UNIT = 2
-_CUDA_LAYERS_PER_UNIT = 8
+_CUDA_LAYERS_PER_UNIT = 16
 
 
 class _ForwardOnlyPrefetchList(list):

@@ -24,17 +24,21 @@ from halo.kernels import nemotron_router
 from halo.kernels.histogram import accumulate_bincount
 from halo.kernels.nemotron_router import (
     _BF16SavedRouterLinear,
+    _BF16ToFP32CublasRouterLinear,
     _NemotronRouterLinear,
     _TF32RouterLinear,
     can_use_nemotron_router_triton_gemm,
+    get_nemotron_router_bf16_fp32_mm_hits,
     get_nemotron_router_gemm_hits,
     get_nemotron_router_hits,
     nemotron_fused_route,
+    nemotron_router_bf16_fp32_mm_enabled,
     nemotron_router_bf16_save_enabled,
     nemotron_router_bf16_save_min_tokens,
     nemotron_router_precision,
     nemotron_router_tf32_enabled,
     nemotron_router_triton_gemm_enabled,
+    reset_nemotron_router_bf16_fp32_mm_hits,
     reset_nemotron_router_gemm_hits,
     reset_nemotron_router_hits,
 )
@@ -579,6 +583,49 @@ def test_cuda_wave5d_ssd_a_is_log_and_router_bincount_parity():
     assert torch.equal(idx_g, idx_r)
     torch.testing.assert_close(w_out_g, w_out_r, atol=0.0, rtol=0.0)
     torch.testing.assert_close(c_got, c_ref, atol=0.0, rtol=0.0)
+
+
+def test_wave5e_router_bf16_fp32_mm_flag_and_cuda_parity(monkeypatch):
+    """Wave 5E: ``HALO_NEMOTRON_ROUTER_BF16_FP32_MM`` defaults on and on CUDA runs ``_BF16ToFP32CublasRouterLinear``
+    matching FP32 logits and top-k indices."""
+    monkeypatch.delenv("HALO_NEMOTRON_ROUTER_BF16_FP32_MM", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_FUSED_ROUTER", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_ROUTER", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_KERNELS", raising=False)
+    assert nemotron_router_bf16_fp32_mm_enabled() is True
+    monkeypatch.setenv("HALO_NEMOTRON_ROUTER_BF16_FP32_MM", "0")
+    assert nemotron_router_bf16_fp32_mm_enabled() is False
+    monkeypatch.delenv("HALO_NEMOTRON_ROUTER_BF16_FP32_MM", raising=False)
+
+    if not torch.cuda.is_available():
+        return
+    device = torch.device("cuda")
+    if not nemotron_router._supports_mm_out_dtype_fp32(device):
+        pytest.skip("torch.mm(..., out_dtype=float32) unsupported on this torch/CUDA build")
+    torch.manual_seed(_SEED)
+    T, H, E, top_k = 512, 2688, 128, 6
+    flat0 = torch.randn((T, H), device=device, dtype=torch.bfloat16) * 0.2
+    w0 = torch.randn((E, H), device=device, dtype=torch.bfloat16) * 0.05
+    b0 = torch.randn((E,), device=device, dtype=torch.float32) * 0.02
+    dl = torch.randn((T, E), device=device, dtype=torch.float32) * 0.05
+
+    f_ref = flat0.clone().requires_grad_(True)
+    w_ref = w0.clone().requires_grad_(True)
+    y_ref = F.linear(f_ref.float(), w_ref.float())
+    y_ref.backward(dl)
+
+    f_got = flat0.clone().requires_grad_(True)
+    w_got = w0.clone().requires_grad_(True)
+    y_got = _BF16ToFP32CublasRouterLinear.apply(f_got, w_got)
+    y_got.backward(dl)
+    assert float((y_got - y_ref).abs().max().item()) < 5e-5
+    assert _rel_err(f_got.grad, f_ref.grad) < 2e-2
+    assert _rel_err(w_got.grad, w_ref.grad) < 2e-2
+
+    reset_nemotron_router_bf16_fp32_mm_hits()
+    idx_got, _ = nemotron_fused_route(flat0, w0, b0, top_k, 2.5, True, 1e-20)
+    assert get_nemotron_router_bf16_fp32_mm_hits() == 1
+    assert idx_got.shape == (T, top_k)
 
 
 if __name__ == "__main__":

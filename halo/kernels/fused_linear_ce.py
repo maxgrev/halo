@@ -837,7 +837,7 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
 
                 if need_d_weight:
                     if use_fp32_dweight and d_weight is not None:
-                        d_weight.add_(torch.mm(logits_chunk.t(), h_chunk).float())
+                        d_weight.add_(torch.mm(logits_chunk.t(), h_chunk))
                     elif d_weight is None:
                         d_weight = torch.mm(logits_chunk.t(), h_chunk)
                     else:
@@ -888,7 +888,7 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
 
                 if need_d_weight:
                     if use_fp32_dweight and d_weight is not None:
-                        d_weight.add_(torch.mm(logits_chunk.t(), h_chunk).float())
+                        d_weight.add_(torch.mm(logits_chunk.t(), h_chunk))
                     elif d_weight is None:
                         d_weight = torch.mm(logits_chunk.t(), h_chunk)
                     else:

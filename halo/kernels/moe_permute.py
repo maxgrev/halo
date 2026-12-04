@@ -182,15 +182,20 @@ def _gather_permute_fwd_v2_kernel(
     src_ptr,
     idx_ptr,
     dst_ptr,
+    active_n_ptr,
     n_dst,
     hidden,
     src_stride_row,
+    HAS_ACTIVE_N: tl.constexpr,
     BLOCK_H: tl.constexpr,
     ALIGNED8: tl.constexpr,
 ):
     """V2 gather from row-strided ``src`` into contiguous ``[n_dst, hidden]`` with 128-bit IO and L2-friendly store."""
     row = tl.program_id(0).to(tl.int64)
-    if row >= n_dst:
+    if HAS_ACTIVE_N:  # noqa: SIM102 — compile-time constexpr guard avoids loading active_n_ptr when False
+        if row >= tl.load(active_n_ptr).to(tl.int64):
+            return
+    elif row >= n_dst:
         return
     src_row = tl.load(idx_ptr + row).to(tl.int64)
     col_start = tl.program_id(1) * BLOCK_H
@@ -217,14 +222,19 @@ def _weighted_unpermute_bwd_v2_kernel(
     token_idx_ptr,
     grad_expert_ptr,
     grad_weight_ptr,
+    active_n_ptr,
     hidden,
     grad_out_stride,
     weight_grad,
+    HAS_ACTIVE_N: tl.constexpr,
     BLOCK_H: tl.constexpr,
     ALIGNED8: tl.constexpr,
 ):
     """V2 weighted unpermute backward with BLOCK_H=512, 128-bit IO hints, and L2-preserving eviction policies."""
     row = tl.program_id(0).to(tl.int64)
+    if HAS_ACTIVE_N:  # noqa: SIM102 — compile-time constexpr guard avoids loading active_n_ptr when False
+        if row >= tl.load(active_n_ptr).to(tl.int64):
+            return
     token = tl.load(token_idx_ptr + row).to(tl.int64)
     weight = tl.load(weight_ptr + row).to(tl.float32)
     if ALIGNED8:
@@ -378,6 +388,7 @@ class MoEGatherPermute(torch.autograd.Function):
         sorted_token_idx: torch.Tensor,
         inv_map: torch.Tensor,
         wire_padded_cols: int = 0,
+        active_n_ptr: torch.Tensor | None = None,
     ):
         ctx.save_for_backward(inv_map)
         ctx.wire_padded_cols = int(wire_padded_cols)
@@ -394,16 +405,19 @@ class MoEGatherPermute(torch.autograd.Function):
             n_dst = idx.shape[0]
             hidden = tokens.shape[1]
             out = torch.empty((n_dst, hidden), device=tokens.device, dtype=tokens.dtype)
-            if moe_permute_v2_enabled():
+            has_active = active_n_ptr is not None
+            if moe_permute_v2_enabled() or has_active:
                 src_stride = tokens.stride(0)
                 grid = (n_dst, triton.cdiv(hidden, _BLOCK_H_V2))
                 _gather_permute_fwd_v2_kernel[grid](
                     tokens,
                     idx,
                     out,
+                    active_n_ptr if has_active else idx,
                     n_dst,
                     hidden,
                     src_stride,
+                    HAS_ACTIVE_N=has_active,
                     BLOCK_H=_BLOCK_H_V2,
                     ALIGNED8=(hidden % 8 == 0 and src_stride % 8 == 0),
                     num_warps=4,
@@ -428,7 +442,7 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_sorted):
         (inv_map,) = ctx.saved_tensors
-        return gather_reduce_rows(grad_sorted, inv_map, wire_padded_cols=ctx.wire_padded_cols), None, None, None
+        return gather_reduce_rows(grad_sorted, inv_map, wire_padded_cols=ctx.wire_padded_cols), None, None, None, None
 
 
 class MoEWeightedUnpermute(torch.autograd.Function):
@@ -475,9 +489,11 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                     sorted_token_idx,
                     grad_expert,
                     grad_weights,
+                    sorted_token_idx,
                     hidden,
                     grad_out_stride,
                     int(ctx.weight_grad),
+                    HAS_ACTIVE_N=False,
                     BLOCK_H=_BLOCK_H,
                     ALIGNED8=(hidden % 8 == 0 and grad_out_stride % 8 == 0),
                     num_warps=4,

@@ -307,14 +307,24 @@ class EPExpertComputeMixin:
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
-        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        sync_free = (
+            self.ep_size > 1
+            and recv_counts is None
+            and bool(getattr(getattr(getattr(self, "dispatcher", None), "backend", None), "_allow_sync_free_counts", False))
+        )
+        counts = None if sync_free else (self._require_recv_counts(recv_counts) if self.ep_size > 1 else None)
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts
+            experts, weights, self.experts_per_rank, counts, allow_nonlocal=sync_free
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
         wire_padded_cols = self._wire_padded_cols(tokens.shape[-1])
-        if wire_padded_cols and getattr(MoEGatherPermute, "_supports_wire_pad", False):
+        active_n_ptr = offs[-1:] if (sync_free and tokens.is_cuda) else None
+        if active_n_ptr is not None:
+            sorted_tokens = MoEGatherPermute.apply(
+                tokens, sorted_token_idx, inv_map, wire_padded_cols if getattr(MoEGatherPermute, "_supports_wire_pad", False) else 0, active_n_ptr
+            )
+        elif wire_padded_cols and getattr(MoEGatherPermute, "_supports_wire_pad", False):
             sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, wire_padded_cols)
         else:
             sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)

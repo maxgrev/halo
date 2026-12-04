@@ -280,6 +280,7 @@ class DeepEPBackend(ABC):
     """A dispatcher's transport: its claim on an arena and the four dispatch/combine ops."""
 
     _is_legacy_v1: bool = False
+    _allow_sync_free_counts: bool = False
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
@@ -521,6 +522,7 @@ class _LegacyBackend(DeepEPBackend):
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)
+        self._enable_async_worst_tokens: bool = False
         if DEEPEP_NUM_QPS:
             warn_once(
                 logger,
@@ -581,10 +583,49 @@ class _LegacyBackend(DeepEPBackend):
                 f"(token-count-independent buffer)"
             )
 
+    def _resolve_async_worst_tokens(self, num_tokens: int, num_topk: int, device: torch.device) -> int:
+        """Return ``ep_size * max_tokens_per_rank`` for zero-CPU-sync intranode dispatch at small batches, else 0."""
+        if not (
+            self._enable_async_worst_tokens
+            and env_flag("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", True)
+            and self._d.ep_size > 1
+            and capacity_scope.open_forwards > 0
+            and EP_CAPACITY_DEDUP
+        ):
+            return 0
+        max_allowed = env_non_negative_int("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", 4096)
+        if max_allowed <= 0:
+            return 0
+        gid = id(self._d.dispatch_group)
+        max_per_rank = capacity_scope.lookup(gid, num_topk)
+        if max_per_rank is None:
+            cap = torch.tensor([num_tokens], device=device, dtype=torch.int64)
+            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=self._d.dispatch_group)
+            max_per_rank = ep_dispatch_capacity(int(cap.item()))
+            capacity_scope.store(self._d.dispatch_group, gid, num_topk, max_per_rank)
+        if 0 < max_per_rank <= max_allowed:
+            return int(self._d.ep_size * max_per_rank)
+        return 0
+
     def dispatch_forward(self, x, topk_idx, topk_weights):
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )
+        num_worst_tokens = self._resolve_async_worst_tokens(x.shape[0], topk_idx.shape[1], x.device)
+        if num_worst_tokens > 0:
+            recv_x, recv_topk_idx, recv_topk_weights, _recv_counts, handle, _ = self.buffer.dispatch(
+                x,
+                topk_idx=topk_idx,
+                topk_weights=topk_weights,
+                num_tokens_per_rank=n_per_rank,
+                num_tokens_per_rdma_rank=n_per_rdma,
+                is_token_in_rank=is_in_rank,
+                num_tokens_per_expert=n_per_expert,
+                num_worst_tokens=num_worst_tokens,
+            )
+            self._allow_sync_free_counts = True
+            return recv_x, recv_topk_idx, recv_topk_weights, handle, None
+        self._allow_sync_free_counts = False
         recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, _ = self.buffer.dispatch(
             x,
             topk_idx=topk_idx,

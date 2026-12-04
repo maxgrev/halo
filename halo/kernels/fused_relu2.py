@@ -99,18 +99,23 @@ def _relu2_bwd_1d_kernel(
 def _relu2_fwd_kernel(
     x_ptr,
     out_ptr,
+    active_rows_ptr,
     n_rows,
     width,
     stride_x,
+    HAS_ACTIVE_ROWS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
+    limit = tl.load(active_rows_ptr).to(tl.int64) if HAS_ACTIVE_ROWS else n_rows
+    if row0 >= limit:
+        return
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
     col_mask = cols < width
     for r in tl.static_range(ROWS):
         row = row0 + r
-        mask = col_mask & (row < n_rows)
+        mask = col_mask & (row < limit)
         x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
         pos = tl.maximum(x, 0.0)
         tl.store(out_ptr + row * width + cols, pos * pos, mask=mask)
@@ -141,12 +146,12 @@ def _relu2_bwd_kernel(
         tl.store(dx_ptr + row * stride_dx + cols, dx, mask=mask)
 
 
-def _launch_relu2_fwd(x2d: torch.Tensor) -> torch.Tensor:
+def _launch_relu2_fwd(x2d: torch.Tensor, active_rows_ptr: torch.Tensor | None = None) -> torch.Tensor:
     n_rows, width = x2d.shape
     out = torch.empty((n_rows, width), device=x2d.device, dtype=x2d.dtype)
     n_elements = n_rows * width
     if n_elements > 0:
-        if x2d.is_contiguous() and fused_relu2_1d_enabled():
+        if active_rows_ptr is None and x2d.is_contiguous() and fused_relu2_1d_enabled():
             grid = (triton.cdiv(n_elements, _RELU2_1D_BLOCK),)
             aligned8 = _is_1d_aligned8(n_elements, x2d, out)
             _relu2_fwd_1d_kernel[grid](
@@ -158,8 +163,18 @@ def _launch_relu2_fwd(x2d: torch.Tensor) -> torch.Tensor:
                 num_warps=8,
             )
         else:
+            has_active = active_rows_ptr is not None
             grid, tile = _glu_launch(n_rows, width)
-            _relu2_fwd_kernel[grid](x2d, out, n_rows, width, x2d.stride(0), **tile)
+            _relu2_fwd_kernel[grid](
+                x2d,
+                out,
+                active_rows_ptr if has_active else out,
+                n_rows,
+                width,
+                x2d.stride(0),
+                HAS_ACTIVE_ROWS=has_active,
+                **tile,
+            )
     return out
 
 

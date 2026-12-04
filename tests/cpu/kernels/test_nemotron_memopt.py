@@ -20,11 +20,15 @@ from torch.utils.checkpoint import checkpoint
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.env import env_pinned
+from halo.kernels import moe_permute
+from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.kernels.nemotron_memopt import (
     _MemOptNemotronFFN,
+    _MemOptNemotronFFNAndUnpermute,
     _MemOptNemotronSharedMLP,
     get_nemotron_memopt_hits,
     nemotron_memopt_ffn,
+    nemotron_memopt_ffn_and_unpermute,
     nemotron_memopt_ffn_enabled,
     nemotron_memopt_shared_mlp,
     reset_nemotron_memopt_hits,
@@ -585,7 +589,7 @@ def test_memopt_recompute_up_and_prealloc_shared_mlp_parity(monkeypatch):
         patch("halo.kernels.nemotron_memopt.torch.cuda.get_device_properties", return_value=h200),
     ):
         assert [should_recompute_up_layer(k, 16384) for k in range(23)] == [False] * 23
-        assert [should_recompute_up_layer(200 + k, 49152) for k in range(23)] == [True] * 16 + [False] * 7
+        assert [should_recompute_up_layer(200 + k, 49152) for k in range(23)] == [True] * 4 + [False] * 19
         with env_pinned("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", "5"):
             assert [should_recompute_up_layer(200 + k, 49152) for k in range(23)] == [True] * 5 + [False] * 18
         with env_pinned("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", "0"):
@@ -658,6 +662,65 @@ def test_wave5d_shared_mlp_recompute_h_parity_and_budget():
         patch("halo.kernels.nemotron_memopt.torch.cuda.get_device_properties", return_value=b200),
     ):
         assert [should_recompute_shared_h_layer(500 + k, 49152) for k in range(23)] == [False] * 23
+
+
+def test_wave5e_memopt_ffn_and_unpermute_cpu_parity_and_allow_nonlocal_sort(monkeypatch):
+    """Wave 5E: ``nemotron_memopt_ffn_and_unpermute`` drops ``expert_out`` while matching separate FFN + unpermute
+    on CPU, and ``sort_routing_by_expert(..., allow_nonlocal=True)`` filters ``-1`` padding without host counts."""
+    monkeypatch.setattr(torch.nn.functional, "grouped_mm", _reference_grouped_mm)
+    torch.manual_seed(123)
+    T, H, M, E, top_k = 6, 16, 24, 3, 2
+    # Include -1 non-local padding slots to exercise allow_nonlocal=True.
+    experts = torch.tensor(
+        [[0, -1], [1, 2], [-1, -1], [2, 0], [0, 1], [-1, 2]],
+        dtype=torch.long,
+    )
+    raw_w = torch.sigmoid(torch.randn(T, top_k, dtype=torch.float32))
+    weights0 = (2.5 * raw_w / raw_w.sum(dim=-1, keepdim=True)).contiguous()
+    tokens0 = torch.randn(T, H, dtype=torch.float32) * 0.2
+    up0 = torch.randn(E, H, M, dtype=torch.float32) * 0.1
+    dn0 = torch.randn(E, M, H, dtype=torch.float32) * 0.1
+    dy = torch.randn(T, H, dtype=torch.float32) * 0.2
+
+    counts = tuple(int((experts == e).sum().item()) for e in range(E))
+    ti_ref, sw_ref0, eid_ref, offs_ref, inv_ref = sort_routing_by_expert(experts, weights0, E, counts)
+    ti_cap, sw_cap0, eid_cap, offs_cap, inv_cap = sort_routing_by_expert(
+        experts, weights0, E, None, allow_nonlocal=True
+    )
+    assert torch.equal(ti_cap, ti_ref)
+    assert torch.equal(eid_cap, eid_ref)
+    assert torch.equal(offs_cap, offs_ref)
+    assert torch.equal(inv_cap, inv_ref)
+    torch.testing.assert_close(sw_cap0, sw_ref0, atol=0.0, rtol=0.0)
+
+    # Compare separate nemotron_memopt_ffn + MoEWeightedUnpermute vs fused nemotron_memopt_ffn_and_unpermute.
+    st_a = tokens0.index_select(0, ti_ref).detach().clone().requires_grad_(True)
+    sw_a = sw_ref0.detach().clone().requires_grad_(True)
+    up_a = up0.clone().requires_grad_(True)
+    dn_a = dn0.clone().requires_grad_(True)
+    eo_a = nemotron_memopt_ffn(st_a, up_a, dn_a, offs_ref, torch.float32)
+    y_a = moe_permute.MoEWeightedUnpermute.apply(eo_a, sw_a, ti_ref, inv_ref)
+    y_a.backward(dy)
+
+    st_b = tokens0.index_select(0, ti_ref).detach().clone().requires_grad_(True)
+    sw_b = sw_ref0.detach().clone().requires_grad_(True)
+    up_b = up0.clone().requires_grad_(True)
+    dn_b = dn0.clone().requires_grad_(True)
+    reset_nemotron_memopt_hits()
+    y_b = nemotron_memopt_ffn_and_unpermute(
+        st_b, sw_b, up_b, dn_b, offs_ref, ti_ref, inv_ref, torch.float32, fixed_cap=False
+    )
+    assert y_b.grad_fn is not None and _MemOptNemotronFFNAndUnpermute.__name__ in type(y_b.grad_fn).__name__
+    assert get_nemotron_memopt_hits()["ffn_unpermute_fwd"] == 1
+    # Only sorted_tokens (1 tensor of shape (N, H)) is saved, NOT expert_out as well.
+    assert sum(1 for t in y_b.grad_fn.saved_tensors if t is not None and tuple(t.shape) == tuple(st_b.shape)) == 1
+    y_b.backward(dy)
+
+    torch.testing.assert_close(y_b, y_a, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(st_b.grad, st_a.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(sw_b.grad, sw_a.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(up_b.grad, up_a.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(dn_b.grad, dn_a.grad, atol=1e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":

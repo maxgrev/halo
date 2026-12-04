@@ -15,7 +15,7 @@ from halo.kernels import moe_permute
 from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.nemotron_memopt import (
-    nemotron_memopt_ffn,
+    nemotron_memopt_ffn_and_unpermute,
     nemotron_memopt_ffn_enabled,
     nemotron_memopt_shared_mlp,
     should_offload_layer,
@@ -312,8 +312,16 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             return out
         return super()._route_hidden_states(flat, **kwargs)
 
+    def _sync_legacy_async_worst_tokens(self) -> None:
+        backend = getattr(getattr(self, "dispatcher", None), "backend", None)
+        if backend is not None and getattr(backend, "_is_legacy_v1", False):
+            backend._enable_async_worst_tokens = bool(
+                self.training and torch.is_grad_enabled() and self._can_memopt_ffn() and active_recompute_scope() is None
+            )
+
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         self._pre_dispatch_tokens = hidden_states.numel() // hidden_states.shape[-1]
+        self._sync_legacy_async_worst_tokens()
         return super().forward(hidden_states, **kwargs)
 
     def _can_scope_replay(self) -> bool:
@@ -363,7 +371,14 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     ) -> torch.Tensor:
         scope = active_recompute_scope()
         if scope is None:
-            if self.training and torch.is_grad_enabled() and tokens.is_cuda and self._should_use_memopt_ffn():
+            sync_free_cap = self.ep_size > 1 and recv_counts is None
+            if (
+                self.training
+                and torch.is_grad_enabled()
+                and tokens.is_cuda
+                and self._can_memopt_ffn()
+                and (self._should_use_memopt_ffn() or sync_free_cap)
+            ):
                 sorted_tokens, offs, sorted_token_idx, sorted_weights, _sorted_expert_ids, inv_map = (
                     self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
                 )
@@ -371,30 +386,21 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 n_tok = getattr(self, "_pre_dispatch_tokens", 0)
                 offload = should_offload_layer(layer_key, n_tok)
                 recompute_up = False if offload else should_recompute_up_layer(layer_key, n_tok)
-                expert_out = nemotron_memopt_ffn(
+                wire_padded_cols = self._wire_padded_cols(tokens.shape[-1])
+                return nemotron_memopt_ffn_and_unpermute(
                     sorted_tokens,
+                    sorted_weights,
                     self.up_proj,
                     self.down_proj,
                     offs.to(torch.int32),
+                    sorted_token_idx,
+                    inv_map,
                     output_dtype,
+                    wire_padded_cols=wire_padded_cols,
                     offload=offload,
                     layer_key=layer_key,
                     recompute_up=recompute_up,
-                )
-                wire_padded_cols = self._wire_padded_cols(tokens.shape[-1])
-                if wire_padded_cols and getattr(moe_permute.MoEWeightedUnpermute, "_supports_wire_pad", False):
-                    return moe_permute.MoEWeightedUnpermute.apply(
-                        expert_out.to(output_dtype).contiguous(),
-                        sorted_weights.to(output_dtype),
-                        sorted_token_idx,
-                        inv_map,
-                        wire_padded_cols,
-                    )
-                return moe_permute.MoEWeightedUnpermute.apply(
-                    expert_out.to(output_dtype).contiguous(),
-                    sorted_weights.to(output_dtype),
-                    sorted_token_idx,
-                    inv_map,
+                    fixed_cap=sync_free_cap,
                 )
             return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         if not scope.grad_enabled or not self._can_scope_replay():
@@ -513,9 +519,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         if not flat.is_cuda:
             return False
         backend = getattr(getattr(self, "dispatcher", None), "backend", None)
-        default_on = bool(getattr(backend, "_is_legacy_v1", False)) and getattr(
-            self, "_pre_dispatch_tokens", 0
-        ) <= env_non_negative_int("HALO_NEMOTRON_SHARED_OVERLAP_MAX_TOKENS", 65536)
+        n_tok = getattr(self, "_pre_dispatch_tokens", 0)
+        min_tokens = env_non_negative_int("HALO_NEMOTRON_SHARED_OVERLAP_MIN_TOKENS", 8192)
+        max_tokens = env_non_negative_int("HALO_NEMOTRON_SHARED_OVERLAP_MAX_TOKENS", 65536)
+        default_on = bool(getattr(backend, "_is_legacy_v1", False)) and min_tokens < n_tok <= max_tokens
         return env_flag("HALO_NEMOTRON_SHARED_OVERLAP", default_on)
 
     def _dispatch_compute_combine_shared(

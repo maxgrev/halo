@@ -23,6 +23,8 @@ from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 
 from halo.distributed import fsdp as fsdp_mod
 from halo.distributed.expert_parallel.deepep import backends as backends_mod
+from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.moe_layer import grad_sync as grad_sync_mod
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
@@ -196,13 +198,13 @@ def _tiny_qwen(num_layers: int = 6, *, tie_word_embeddings: bool = True) -> nn.M
 def test_layers_per_shard_group_cuda_default_and_override(monkeypatch):
     monkeypatch.delenv("HALO_FSDP_LAYERS_PER_UNIT", raising=False)
     assert fsdp_mod.LAYERS_PER_UNIT == 2
-    assert fsdp_mod._CUDA_LAYERS_PER_UNIT == 8
+    assert fsdp_mod._CUDA_LAYERS_PER_UNIT == 16
     assert fsdp_mod.layers_per_shard_group(True, device_type="cuda") == 1
-    assert fsdp_mod.layers_per_shard_group(False, device_type="cuda") == 8
+    assert fsdp_mod.layers_per_shard_group(False, device_type="cuda") == 16
     assert fsdp_mod.layers_per_shard_group(False, device_type="cpu") == 2
 
     monkeypatch.setattr(fsdp_mod.torch.cuda, "is_available", lambda: True)
-    assert fsdp_mod.layers_per_shard_group(False) == 8
+    assert fsdp_mod.layers_per_shard_group(False) == 16
     monkeypatch.setattr(fsdp_mod.torch.cuda, "is_available", lambda: False)
     assert fsdp_mod.layers_per_shard_group(False) == 2
 
@@ -992,6 +994,81 @@ def test_dp_grad_sync_resolve_reduce_op_avg_and_cpu_flush(monkeypatch):
     assert seen_ops == [dist.ReduceOp.SUM]
     torch.testing.assert_close(p1.grad, torch.full_like(p1, 1.0))
     torch.testing.assert_close(p2.grad, torch.full_like(p2, 2.0))
+
+
+def test_wave5e_legacy_async_worst_tokens_and_shared_overlap_gating(monkeypatch):
+    """Wave 5E: `_LegacyBackend` passes `num_worst_tokens = ep_size * cap` with `recv_counts=None` only when opted
+    in, inside a capacity scope, and `cap <= 4096`; `ep_grad_sync_bucket_layers` defaults to 8; `_should_overlap_shared`
+    gates off at 4096 and on at 49152."""
+    monkeypatch.delenv("HALO_EP_GRAD_SYNC_BUCKET_LAYERS", raising=False)
+    assert grad_sync_mod.ep_grad_sync_bucket_layers() == 8
+
+    monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", raising=False)
+
+    seen_calls: list[dict[str, Any]] = []
+
+    class _FakeBuf:
+        def get_dispatch_layout(self, topk_idx, num_experts):
+            return ("npr", "nprd", "npe", "in_rank", None)
+
+        def dispatch(self, x, **kwargs):
+            seen_calls.append(kwargs)
+            nwt = kwargs.get("num_worst_tokens", 0)
+            recv_counts = [] if nwt > 0 else [2, 2]
+            return (x, kwargs["topk_idx"], kwargs["topk_weights"], recv_counts, ("handle",), None)
+
+    fake_group = object()
+    disp = SimpleNamespace(ep_size=8, num_experts=16, dispatch_group=fake_group, spans_domains=False, hidden_dim=2688)
+    backend = backends_mod._LegacyBackend(disp)  # type: ignore[arg-type]
+    backend._arena = SimpleNamespace(buffer=_FakeBuf())  # type: ignore[assignment]
+    backend._enable_async_worst_tokens = True
+
+    x = torch.zeros(4, 16)
+    ti = torch.zeros(4, 6, dtype=torch.long)
+    tw = torch.ones(4, 6, dtype=torch.float32)
+
+    prev_open = capacity_scope.open_forwards
+    try:
+        # Outside capacity scope: stays sync (num_worst_tokens=0).
+        capacity_scope.open_forwards = 0
+        _, _, _, _, rc0 = backend.dispatch_forward(x, ti, tw)
+        assert rc0 == (2, 2)
+        assert backend._allow_sync_free_counts is False
+        assert seen_calls[-1].get("num_worst_tokens", 0) == 0
+
+        # Inside capacity scope with cap=4096: engages num_worst_tokens=32768 and returns recv_counts=None.
+        capacity_scope.open_forwards = 1
+        capacity_scope.bump()
+        capacity_scope.store(fake_group, id(fake_group), 6, 4096)
+        _, _, _, _, rc1 = backend.dispatch_forward(x, ti, tw)
+        assert rc1 is None
+        assert backend._allow_sync_free_counts is True
+        assert seen_calls[-1]["num_worst_tokens"] == 8 * 4096
+
+        # Inside capacity scope with cap=49152 (> 4096): stays sync (num_worst_tokens=0) to preserve tight 49k HBM.
+        capacity_scope.bump()
+        capacity_scope.store(fake_group, id(fake_group), 6, 49152)
+        _, _, _, _, rc2 = backend.dispatch_forward(x, ti, tw)
+        assert rc2 == (2, 2)
+        assert backend._allow_sync_free_counts is False
+        assert seen_calls[-1].get("num_worst_tokens", 0) == 0
+    finally:
+        capacity_scope.open_forwards = prev_open
+        capacity_scope.clear()
+
+    # SharedMLP overlap gating: OFF at 4096, ON at 49152 on legacy V1.
+    monkeypatch.delenv("HALO_NEMOTRON_SHARED_OVERLAP", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_SHARED_OVERLAP_MIN_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_SHARED_OVERLAP_MAX_TOKENS", raising=False)
+    fake_layer = SimpleNamespace(
+        dispatcher=SimpleNamespace(backend=SimpleNamespace(_is_legacy_v1=True)),
+        _pre_dispatch_tokens=4096,
+    )
+    fake_cuda_t = SimpleNamespace(is_cuda=True)
+    assert EPNemotronHMoELayer._should_overlap_shared(fake_layer, fake_cuda_t) is False  # type: ignore[arg-type]
+    fake_layer._pre_dispatch_tokens = 49152
+    assert EPNemotronHMoELayer._should_overlap_shared(fake_layer, fake_cuda_t) is True  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

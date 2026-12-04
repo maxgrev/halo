@@ -20,8 +20,11 @@ import weakref
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from halo.env import env_flag, env_non_negative_int
+from halo.kernels import moe_permute
 from halo.kernels.fused_glu import _as_rows
 from halo.kernels.fused_relu2 import _launch_relu2_bwd, _launch_relu2_fwd, fused_relu2
 from halo.kernels.grouped_mm import grouped_mm, grouped_mm_grads
@@ -31,6 +34,7 @@ _PINNED_HEADROOM = 1.15
 
 _MEMOPT_HITS: dict[str, int] = {
     "ffn_fwd": 0,
+    "ffn_unpermute_fwd": 0,
     "ffn_recompute_up": 0,
     "ffn_offload": 0,
     "ffn_reload": 0,
@@ -75,7 +79,7 @@ def should_recompute_up_layer(layer_key: int, n_tokens: int) -> bool:
     from ``sorted_tokens`` in backward.
 
     Active above ``HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_MIN_TOKENS`` (default 16,384) on the first
-    ``HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS`` MoE layers (default 16 on <170 GiB H200, 0 on >=170 GiB B200),
+    ``HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS`` MoE layers (default 4 on <170 GiB H200, 0 on >=170 GiB B200),
     keeping ``up_out`` resident on the highest-index layers that free first in backward.
     """
     if not nemotron_memopt_ffn_enabled():
@@ -89,7 +93,7 @@ def should_recompute_up_layer(layer_key: int, n_tokens: int) -> bool:
             torch.cuda.is_available()
             and torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024**3) >= 170.0
         )
-        else 16
+        else 4
     )
     max_layers = env_non_negative_int("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", default_recompute)
     if max_layers <= 0:
@@ -421,9 +425,9 @@ def _restore_offloaded_tensor(handle: _OffloadHandle, *, prefetch_hit_key: str |
     return handle.finish_h2d(cur_stream)
 
 
-def _relu2_fwd(x: torch.Tensor) -> torch.Tensor:
+def _relu2_fwd(x: torch.Tensor, *, active_rows_ptr: torch.Tensor | None = None) -> torch.Tensor:
     if x.is_cuda:
-        return _launch_relu2_fwd(_as_rows(x)).view_as(x)
+        return _launch_relu2_fwd(_as_rows(x), active_rows_ptr=active_rows_ptr).view_as(x)
     return F.relu(x.float()).square().to(x.dtype)
 
 
@@ -432,6 +436,283 @@ def _relu2_bwd(x: torch.Tensor, grad_out: torch.Tensor) -> torch.Tensor:
         return _launch_relu2_bwd(_as_rows(x), grad_out).view_as(x)
     x_f = x.float()
     return torch.where(x_f > 0.0, 2.0 * x_f * grad_out.float(), 0.0).to(x.dtype)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _relu2_bwd_and_router_wgrad_kernel(
+    up_ptr,
+    ga_ptr,
+    w_ptr,
+    dx_ptr,
+    gw_ptr,
+    active_n_ptr,
+    n_rows,
+    width,
+    stride_up,
+    stride_ga,
+    stride_dx,
+    COMPUTE_WGRAD: tl.constexpr,
+    HAS_ACTIVE_N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
+    ALIGNED8: tl.constexpr,
+):
+    """Fused ``relu2`` backward + algebraic router weight gradient ``gw[j] = <relu2(up[j]), ga[j]> / w[j]``.
+
+    Eliminates saving and reading ``expert_out`` (~1.48 GiB/layer at 49k) in ``MoEWeightedUnpermute``.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    if HAS_ACTIVE_N:
+        if row >= tl.load(active_n_ptr).to(tl.int64):
+            return
+    elif row >= n_rows:
+        return
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK_M)
+        if ALIGNED8:
+            cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+        mask = cols < width
+        u = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
+        ga = tl.load(ga_ptr + row * stride_ga + cols, mask=mask, other=0.0).to(tl.float32)
+        pos = u > 0.0
+        dx = tl.where(pos, 2.0 * u * ga, 0.0)
+        tl.store(dx_ptr + row * stride_dx + cols, dx, mask=mask)
+        if COMPUTE_WGRAD:
+            a_bf16 = tl.where(pos, (u * u).to(tl.bfloat16).to(tl.float32), 0.0)
+            total = tl.sum(a_bf16 * ga, axis=0)
+            w_j = tl.load(w_ptr + row).to(tl.float32)
+            gw = tl.where(tl.abs(w_j) > 1e-20, total / w_j, 0.0)
+            tl.store(gw_ptr + row, gw)
+    else:
+        dot = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        for col_start in range(0, width, BLOCK_M):
+            cols = col_start + tl.arange(0, BLOCK_M)
+            if ALIGNED8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            mask = cols < width
+            u = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0).to(tl.float32)
+            ga = tl.load(ga_ptr + row * stride_ga + cols, mask=mask, other=0.0).to(tl.float32)
+            pos = u > 0.0
+            dx = tl.where(pos, 2.0 * u * ga, 0.0)
+            tl.store(dx_ptr + row * stride_dx + cols, dx, mask=mask)
+            if COMPUTE_WGRAD:
+                a_bf16 = tl.where(pos, (u * u).to(tl.bfloat16).to(tl.float32), 0.0)
+                dot += a_bf16 * ga
+        if COMPUTE_WGRAD:
+            total = tl.sum(dot, axis=0)
+            w_j = tl.load(w_ptr + row).to(tl.float32)
+            gw = tl.where(tl.abs(w_j) > 1e-20, total / w_j, 0.0)
+            tl.store(gw_ptr + row, gw)
+
+
+class _MemOptNemotronFFNAndUnpermute(torch.autograd.Function):
+    """Fused direct-grad Nemotron-H MoE FFN + weighted unpermute that drops BOTH ``act_out`` and ``expert_out``
+    (~1.48 GiB/layer at 49k, -34 GiB across 23 layers) by recovering ``grad_weights[j] = <act_out[j], grad_act[j]> /
+    w[j]`` inside the ``relu2`` backward kernel with zero extra GEMMs and zero ``expert_out`` reads."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        sorted_tokens: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        up_proj: torch.Tensor,
+        down_proj: torch.Tensor,
+        offs_i32: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        output_dtype: torch.dtype,
+        wire_padded_cols: int = 0,
+        offload: bool = False,
+        layer_key: int = 0,
+        recompute_up: bool = False,
+        fixed_cap: bool = False,
+    ) -> torch.Tensor:
+        offs = offs_i32.to(torch.int32)
+        st = sorted_tokens.to(output_dtype)
+        up_w = up_proj.to(output_dtype)
+        down_w = down_proj.to(output_dtype)
+        sw = sorted_weights.to(output_dtype).contiguous()
+        active_n_ptr = offs[-1:] if (fixed_cap and st.is_cuda) else None
+
+        up_out = F.grouped_mm(st, up_w, offs=offs)
+        act_out = _relu2_fwd(up_out, active_rows_ptr=active_n_ptr)
+        expert_out = F.grouped_mm(act_out, down_w, offs=offs)
+        del act_out
+        unperm = moe_permute.gather_reduce_rows(
+            expert_out.to(output_dtype).contiguous(),
+            inv_map,
+            sw,
+            wire_padded_cols=int(wire_padded_cols),
+        )
+        del expert_out
+
+        ctx.output_dtype = output_dtype
+        ctx.layer_key = layer_key
+        ctx.fixed_cap = bool(fixed_cap)
+
+        if offload and up_out.is_cuda and up_out.numel() > 0:
+            handle = _offload_tensor_async(up_out, kind="ffn")
+            del up_out
+            ctx.save_for_backward(sorted_tokens, None, sw, sorted_token_idx.contiguous(), up_proj, down_proj, offs)
+            ctx._offload_handle = handle
+            ctx.recompute_up = False
+            _MEMOPT_HITS["ffn_offload"] += 1
+        elif recompute_up:
+            del up_out
+            ctx.save_for_backward(sorted_tokens, None, sw, sorted_token_idx.contiguous(), up_proj, down_proj, offs)
+            ctx._offload_handle = None
+            ctx.recompute_up = True
+            _MEMOPT_HITS["ffn_recompute_up"] += 1
+        else:
+            ctx.save_for_backward(sorted_tokens, up_out, sw, sorted_token_idx.contiguous(), up_proj, down_proj, offs)
+            ctx._offload_handle = None
+            ctx.recompute_up = False
+
+        _MEMOPT_HITS["ffn_unpermute_fwd"] += 1
+        _MEMOPT_HITS["ffn_fwd"] += 1
+        return unperm
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        sorted_tokens, up_out, sw, sorted_token_idx, up_proj, down_proj, offs = ctx.saved_tensors
+        handle: _OffloadHandle | None = ctx._offload_handle
+        ctx._offload_handle = None
+
+        needs_sorted = ctx.needs_input_grad[0]
+        needs_weights = ctx.needs_input_grad[1]
+        needs_up = ctx.needs_input_grad[2]
+        needs_down = ctx.needs_input_grad[3]
+        needs_up_stage = needs_sorted or needs_up
+        needs_any = needs_up_stage or needs_weights or needs_down
+
+        if handle is not None:
+            if needs_any:
+                up_out = _restore_offloaded_tensor(handle, prefetch_hit_key="ffn_prefetch")
+                _MEMOPT_HITS["ffn_reload"] += 1
+            else:
+                _pop_and_prefetch_prev(handle.dev_idx, handle, None)
+                handle.release()
+                return (None,) * 13
+
+        if not needs_any:
+            return (None,) * 13
+
+        output_dtype = ctx.output_dtype
+        n_sorted = sorted_token_idx.shape[0]
+        hidden = grad_out.shape[-1]
+        active_n_ptr = offs[-1:] if (ctx.fixed_cap and grad_out.is_cuda) else None
+
+        if grad_out.is_cuda:
+            grad_out_w = grad_out.to(output_dtype)
+            if grad_out_w.stride(-1) != 1:
+                grad_out_w = grad_out_w.contiguous()
+            grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=output_dtype)
+            dummy_gw = torch.empty(0, device=grad_out.device, dtype=torch.float32)
+            if n_sorted > 0:
+                has_active = active_n_ptr is not None
+                moe_permute._weighted_unpermute_bwd_v2_kernel[(n_sorted,)](
+                    grad_out_w,
+                    grad_expert,  # unread when weight_grad=0
+                    sw,
+                    sorted_token_idx,
+                    grad_expert,
+                    dummy_gw,
+                    active_n_ptr if has_active else sorted_token_idx,
+                    hidden,
+                    grad_out_w.stride(0),
+                    0,  # weight_grad=0 -> zero expert_out reads
+                    HAS_ACTIVE_N=has_active,
+                    BLOCK_H=moe_permute._BLOCK_H,
+                    ALIGNED8=(hidden % 8 == 0 and grad_out_w.stride(0) % 8 == 0),
+                    num_warps=4,
+                )
+        else:
+            gathered = grad_out.to(output_dtype).index_select(0, sorted_token_idx)
+            grad_expert = gathered * sw.unsqueeze(-1).to(output_dtype)
+
+        if ctx.recompute_up:
+            up_out = F.grouped_mm(sorted_tokens.to(output_dtype), up_proj.to(output_dtype), offs=offs)
+        act_out = _relu2_fwd(up_out, active_rows_ptr=active_n_ptr)
+        grad_act, grad_down = grouped_mm_grads(
+            act_out,
+            down_proj.to(output_dtype),
+            grad_expert,
+            offs,
+            needs_up_stage or needs_weights,
+            needs_down,
+        )
+        del act_out, grad_expert
+
+        grad_sorted = None
+        grad_weights = None
+        grad_up = None
+        if needs_up_stage or needs_weights:
+            if grad_out.is_cuda:
+                grad_up_out = torch.empty_like(up_out)
+                gw_f32 = (
+                    torch.empty((n_sorted,), device=up_out.device, dtype=torch.float32)
+                    if needs_weights
+                    else torch.empty(0, device=up_out.device, dtype=torch.float32)
+                )
+                if n_sorted > 0:
+                    width = up_out.shape[-1]
+                    has_active = active_n_ptr is not None
+                    single_pass = width <= 2048
+                    block_m = max(16, triton.next_power_of_2(width)) if single_pass else 1024
+                    num_warps = 8 if single_pass and block_m >= 1024 else 4
+                    _relu2_bwd_and_router_wgrad_kernel[(n_sorted,)](
+                        up_out,
+                        grad_act,
+                        sw,
+                        grad_up_out,
+                        gw_f32,
+                        active_n_ptr if has_active else sorted_token_idx,
+                        n_sorted,
+                        width,
+                        up_out.stride(0),
+                        grad_act.stride(0),
+                        grad_up_out.stride(0),
+                        COMPUTE_WGRAD=bool(needs_weights),
+                        HAS_ACTIVE_N=has_active,
+                        BLOCK_M=block_m,
+                        SINGLE_PASS=single_pass,
+                        ALIGNED8=(width % 8 == 0 and up_out.stride(0) % 8 == 0 and grad_act.stride(0) % 8 == 0),
+                        num_warps=num_warps,
+                    )
+                del grad_act, up_out
+                if needs_weights:
+                    grad_weights = gw_f32.to(sw.dtype)
+            else:
+                u_f = up_out.float()
+                ga_f = grad_act.float()
+                grad_up_out = torch.where(u_f > 0.0, 2.0 * u_f * ga_f, 0.0).to(output_dtype)
+                if needs_weights:
+                    a_f = F.relu(u_f).square().to(output_dtype).float()
+                    dot = (a_f * ga_f).sum(dim=-1)
+                    w_f = sw.float()
+                    grad_weights = torch.where(w_f.abs() > 1e-20, dot / w_f, torch.zeros_like(dot)).to(sw.dtype)
+                del grad_act, up_out
+            if needs_up_stage:
+                grad_sorted, grad_up = grouped_mm_grads(
+                    sorted_tokens.to(output_dtype),
+                    up_proj.to(output_dtype),
+                    grad_up_out.to(output_dtype),
+                    offs,
+                    needs_sorted,
+                    needs_up,
+                )
+            del grad_up_out
+
+        if grad_sorted is not None and grad_sorted.dtype != sorted_tokens.dtype:
+            grad_sorted = grad_sorted.to(sorted_tokens.dtype)
+        if grad_weights is not None and grad_weights.dtype != sw.dtype:
+            grad_weights = grad_weights.to(sw.dtype)
+        if grad_up is not None and grad_up.dtype != up_proj.dtype:
+            grad_up = grad_up.to(up_proj.dtype)
+        if grad_down is not None and grad_down.dtype != down_proj.dtype:
+            grad_down = grad_down.to(down_proj.dtype)
+
+        return grad_sorted, grad_weights, grad_up, grad_down, None, None, None, None, None, None, None, None, None
 
 
 class _MemOptNemotronFFN(torch.autograd.Function):
@@ -695,6 +976,71 @@ def nemotron_memopt_ffn(
         bool(offload),
         layer_key,
         bool(recompute_up),
+    )
+
+
+def nemotron_memopt_ffn_and_unpermute(
+    sorted_tokens: torch.Tensor,
+    sorted_weights: torch.Tensor,
+    up_proj: torch.Tensor,
+    down_proj: torch.Tensor,
+    offs_i32: torch.Tensor,
+    sorted_token_idx: torch.Tensor,
+    inv_map: torch.Tensor,
+    output_dtype: torch.dtype,
+    *,
+    wire_padded_cols: int = 0,
+    offload: bool = False,
+    layer_key: int = 0,
+    recompute_up: bool = False,
+    fixed_cap: bool = False,
+) -> torch.Tensor:
+    """Fused direct-grad Nemotron MoE FFN + weighted unpermute dropping both ``act_out`` and ``expert_out``."""
+    if not nemotron_memopt_ffn_enabled():
+        offs = offs_i32.to(torch.int32)
+        up_out = grouped_mm(sorted_tokens.to(output_dtype), up_proj.to(output_dtype), offs=offs)
+        act_out = fused_relu2(up_out).to(output_dtype)
+        expert_out = grouped_mm(act_out, down_proj.to(output_dtype), offs=offs)
+        return moe_permute.MoEWeightedUnpermute.apply(
+            expert_out.to(output_dtype).contiguous(),
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
+            int(wire_padded_cols),
+        )
+
+    if not torch.is_grad_enabled() or not (
+        sorted_tokens.requires_grad
+        or sorted_weights.requires_grad
+        or up_proj.requires_grad
+        or down_proj.requires_grad
+    ):
+        offs = offs_i32.to(torch.int32)
+        active_n_ptr = offs[-1:] if (fixed_cap and sorted_tokens.is_cuda) else None
+        up_out = F.grouped_mm(sorted_tokens.to(output_dtype), up_proj.to(output_dtype), offs=offs)
+        act_out = _relu2_fwd(up_out, active_rows_ptr=active_n_ptr)
+        expert_out = F.grouped_mm(act_out, down_proj.to(output_dtype), offs=offs)
+        return moe_permute.gather_reduce_rows(
+            expert_out.to(output_dtype).contiguous(),
+            inv_map,
+            sorted_weights.to(output_dtype).contiguous(),
+            wire_padded_cols=int(wire_padded_cols),
+        )
+
+    return _MemOptNemotronFFNAndUnpermute.apply(
+        sorted_tokens,
+        sorted_weights,
+        up_proj,
+        down_proj,
+        offs_i32,
+        sorted_token_idx,
+        inv_map,
+        output_dtype,
+        int(wire_padded_cols),
+        bool(offload),
+        layer_key,
+        bool(recompute_up),
+        bool(fixed_cap),
     )
 
 
