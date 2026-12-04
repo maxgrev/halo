@@ -855,7 +855,7 @@ def test_resolve_ep_high_gc_budget_env_and_vram_gates():
         env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", ""),
         env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", ""),
     ):
-        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (49152, 10)
+        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (49152, 29)
         assert _resolve_ep_high_gc_budget(ep1, zero2, 8192, 16384) == (0, 0)
         assert _resolve_ep_high_gc_budget(ep8, zero3, 8192, 16384) == (0, 0)
         assert _resolve_ep_high_gc_budget(ep8, pp, 8192, 16384) == (0, 0)

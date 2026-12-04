@@ -1,0 +1,469 @@
+#!/usr/bin/env python
+"""CPU unit tests for Wave 5A Lane 2:
+- Programmatic CUDA allocator defragmentation (`halo.runtime.allocator.configure_cuda_allocator`)
+- Memory-efficient Nemotron MoE FFN and shared MLP (`halo.kernels.nemotron_memopt`)
+- Async offload layer budget & kill switches (`should_offload_layer`)
+- High-tier Mamba direct-grad budget (`install_recompute_scopes`, `_resolve_ep_high_mamba_budget`)
+"""
+
+from __future__ import annotations
+
+import functools
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+from transformers.modeling_layers import GradientCheckpointingLayer
+
+from halo.env import env_pinned
+from halo.kernels.nemotron_memopt import (
+    _MemOptNemotronFFN,
+    _MemOptNemotronSharedMLP,
+    get_nemotron_memopt_hits,
+    nemotron_memopt_ffn,
+    nemotron_memopt_ffn_enabled,
+    nemotron_memopt_shared_mlp,
+    reset_nemotron_memopt_hits,
+    should_offload_layer,
+)
+from halo.models.gradient_checkpointing import (
+    enable_scoped_gradient_checkpointing,
+    install_recompute_scopes,
+)
+from halo.runtime import allocator as allocator_mod
+from halo.runtime.allocator import configure_cuda_allocator
+from halo.trainers.parallelism.ep_layers import _resolve_ep_high_gc_budget, _resolve_ep_high_mamba_budget
+
+
+def _reference_grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor | None = None) -> torch.Tensor:
+    """CPU stand-in for CUDA-only ``F.grouped_mm``, enforcing matching dtypes and int32 offsets."""
+    if mat_a.dtype != mat_b.dtype:
+        raise RuntimeError(f"grouped_mm requires matching operand dtypes, got {mat_a.dtype} vs {mat_b.dtype}")
+    assert offs is not None and offs.dtype == torch.int32
+    ends = offs.tolist()
+    starts = [0] + ends[:-1]
+    spans = list(zip(starts, ends, strict=True))
+    if mat_a.dim() == 2 and mat_b.dim() == 3:
+        return torch.cat([mat_a[s:e] @ mat_b[g] for g, (s, e) in enumerate(spans)], dim=0)
+    if mat_a.dim() == 2 and mat_b.dim() == 2:
+        return torch.stack([mat_a[:, s:e] @ mat_b[s:e] for s, e in spans], dim=0)
+    raise AssertionError(f"unexpected reference shapes: {mat_a.shape} x {mat_b.shape}")
+
+
+class _FakeBlock(GradientCheckpointingLayer):
+    def __init__(self, hidden: int, block_type: str):
+        super().__init__()
+        self.block_type = block_type
+        self.proj = nn.Linear(hidden, hidden, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return hidden_states + 0.1 * self.proj(hidden_states)
+
+
+class _FakeHybridModel(nn.Module):
+    def __init__(self, block_types: list[str], hidden: int = 4):
+        super().__init__()
+        self.layers = nn.ModuleList([_FakeBlock(hidden, bt) for bt in block_types])
+
+    def gradient_checkpointing_enable(
+        self, gradient_checkpointing_kwargs=None, every_n_layers: int = 1, offload: bool = False
+    ):
+        kwargs = dict(gradient_checkpointing_kwargs or {})
+        fn = functools.partial(checkpoint, **kwargs)
+        for index, layer in enumerate(self.layers):
+            layer.gradient_checkpointing = index % every_n_layers == 0
+            layer._gradient_checkpointing_func = fn
+
+
+@pytest.mark.parametrize(
+    ("dtype", "atol", "rtol"),
+    [
+        (torch.float32, 1e-5, 1e-5),
+        (torch.bfloat16, 2e-2, 2e-2),
+    ],
+)
+def test_memopt_shared_mlp_fwd_bwd_parity(dtype, atol, rtol):
+    """_MemOptNemotronSharedMLP must match eager ``F.linear(F.relu(F.linear(x, up)).square(), down)`` on CPU."""
+    torch.manual_seed(42)
+    x_ref = torch.randn(2, 7, 16, dtype=dtype, requires_grad=True)
+    up_ref = torch.randn(24, 16, dtype=dtype, requires_grad=True)
+    down_ref = torch.randn(16, 24, dtype=dtype, requires_grad=True)
+
+    x_opt = x_ref.detach().clone().requires_grad_(True)
+    up_opt = up_ref.detach().clone().requires_grad_(True)
+    down_opt = down_ref.detach().clone().requires_grad_(True)
+
+    grad_out = torch.randn(2, 7, 16, dtype=dtype)
+
+    y_ref = F.linear(F.relu(F.linear(x_ref, up_ref)).square(), down_ref)
+    y_ref.backward(grad_out)
+
+    reset_nemotron_memopt_hits()
+    with env_pinned("HALO_NEMOTRON_MEMOPT_FFN", "1"), env_pinned("HALO_NEMOTRON_KERNELS", "1"):
+        y_opt = nemotron_memopt_shared_mlp(x_opt, up_opt, down_opt, offload=False, layer_key=3)
+        y_opt.backward(grad_out)
+
+    assert get_nemotron_memopt_hits()["shared_mlp_fwd"] == 1
+    assert y_opt.dtype == dtype
+    torch.testing.assert_close(y_opt, y_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(x_opt.grad, x_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(up_opt.grad, up_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(down_opt.grad, down_ref.grad, atol=atol, rtol=rtol)
+
+    # Direct autograd Function invocation with offload=True on CPU cleanly stays on CPU (no CUDA offload).
+    x_cpu = x_ref.detach().clone().requires_grad_(True)
+    up_cpu = up_ref.detach().clone().requires_grad_(True)
+    down_cpu = down_ref.detach().clone().requires_grad_(True)
+    y_cpu = _MemOptNemotronSharedMLP.apply(x_cpu, up_cpu, down_cpu, True, 0)
+    y_cpu.backward(grad_out)
+    torch.testing.assert_close(y_cpu, y_opt, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(x_cpu.grad, x_opt.grad, atol=0.0, rtol=0.0)
+    assert get_nemotron_memopt_hits()["shared_mlp_offload"] == 0
+
+
+@pytest.mark.parametrize(
+    ("param_dtype", "output_dtype", "atol", "rtol"),
+    [
+        (torch.float32, torch.float32, 1e-5, 1e-5),
+        (torch.bfloat16, torch.bfloat16, 2e-2, 2e-2),
+        (torch.float32, torch.bfloat16, 2e-2, 2e-2),
+    ],
+)
+def test_memopt_ffn_fwd_bwd_parity_and_dtype_restoration(monkeypatch, param_dtype, output_dtype, atol, rtol):
+    """_MemOptNemotronFFN matches grouped_mm + relu2 + grouped_mm and restores input/param grad dtypes."""
+    monkeypatch.setattr(torch.nn.functional, "grouped_mm", _reference_grouped_mm)
+    torch.manual_seed(7)
+
+    # 3 experts receiving 4, 0, and 5 tokens (exercises empty expert span too).
+    offs_i32 = torch.tensor([4, 4, 9], dtype=torch.int32)
+    st_ref = torch.randn(9, 16, dtype=output_dtype, requires_grad=True)
+    up_ref = torch.randn(3, 16, 24, dtype=param_dtype, requires_grad=True)
+    down_ref = torch.randn(3, 24, 16, dtype=param_dtype, requires_grad=True)
+
+    st_opt = st_ref.detach().clone().requires_grad_(True)
+    up_opt = up_ref.detach().clone().requires_grad_(True)
+    down_opt = down_ref.detach().clone().requires_grad_(True)
+    grad_out = torch.randn(9, 16, dtype=output_dtype)
+
+    # Eager reference per expert.
+    up_slices = []
+    for g, (s, e) in enumerate([(0, 4), (4, 4), (4, 9)]):
+        h = st_ref[s:e].to(output_dtype) @ up_ref[g].to(output_dtype)
+        a = F.relu(h.float()).square().to(output_dtype)
+        up_slices.append(a @ down_ref[g].to(output_dtype))
+    y_ref = torch.cat(up_slices, dim=0)
+    y_ref.backward(grad_out)
+
+    reset_nemotron_memopt_hits()
+    with env_pinned("HALO_NEMOTRON_MEMOPT_FFN", "1"), env_pinned("HALO_NEMOTRON_KERNELS", "1"):
+        y_opt = nemotron_memopt_ffn(st_opt, up_opt, down_opt, offs_i32, output_dtype, offload=True, layer_key=5)
+        y_opt.backward(grad_out)
+
+    assert get_nemotron_memopt_hits()["ffn_fwd"] == 1
+    assert get_nemotron_memopt_hits()["ffn_offload"] == 0  # CPU never triggers CUDA offload
+    assert y_opt.dtype == output_dtype
+    assert st_opt.grad is not None and st_opt.grad.dtype == st_opt.dtype
+    assert up_opt.grad is not None and up_opt.grad.dtype == up_opt.dtype
+    assert down_opt.grad is not None and down_opt.grad.dtype == down_opt.dtype
+    torch.testing.assert_close(y_opt, y_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(st_opt.grad, st_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(up_opt.grad, up_ref.grad, atol=atol, rtol=rtol)
+    torch.testing.assert_close(down_opt.grad, down_ref.grad, atol=atol, rtol=rtol)
+
+    # Partial requires_grad: only down_proj trainable -> up stage skipped cleanly.
+    st_frozen = st_ref.detach().clone()
+    up_frozen = up_ref.detach().clone()
+    down_only = down_ref.detach().clone().requires_grad_(True)
+    y_partial = _MemOptNemotronFFN.apply(st_frozen, up_frozen, down_only, offs_i32, output_dtype, False, 0)
+    y_partial.backward(grad_out)
+    assert st_frozen.grad is None and up_frozen.grad is None
+    assert down_only.grad is not None and down_only.grad.dtype == param_dtype
+    torch.testing.assert_close(down_only.grad, down_opt.grad, atol=0.0, rtol=0.0)
+
+
+def test_memopt_kill_switches_and_offload_budget(monkeypatch):
+    """Verify HALO_NEMOTRON_MEMOPT_FFN=0, HALO_NEMOTRON_KERNELS=0, HALO_NEMOTRON_ASYNC_OFFLOAD=0, and layer budget."""
+    monkeypatch.setattr(torch.nn.functional, "grouped_mm", _reference_grouped_mm)
+    reset_nemotron_memopt_hits()
+
+    with (
+        env_pinned("HALO_NEMOTRON_MEMOPT_FFN", "1"),
+        env_pinned("HALO_NEMOTRON_KERNELS", "1"),
+        env_pinned("HALO_NEMOTRON_ASYNC_OFFLOAD", "1"),
+        env_pinned("HALO_NEMOTRON_OFFLOAD_MIN_TOKENS", ""),
+        env_pinned("HALO_NEMOTRON_OFFLOAD_MAX_LAYERS", ""),
+    ):
+        assert nemotron_memopt_ffn_enabled() is True
+
+        # At or below default min_tokens (16384): no layer offloads.
+        assert [should_offload_layer(k, 16384) for k in range(23)] == [False] * 23
+
+        # Above 16384 (e.g. 49152): first 12 layers offload, remaining 11 stay on GPU.
+        step1 = [should_offload_layer(100 + k, 49152) for k in range(23)]
+        assert step1 == [True] * 12 + [False] * 11
+
+        # Second step preserves identical layer selection.
+        step2 = [should_offload_layer(100 + k, 49152) for k in range(23)]
+        assert step2 == step1
+
+        # Lowering HALO_NEMOTRON_OFFLOAD_MAX_LAYERS shrinks selection dynamically.
+        with env_pinned("HALO_NEMOTRON_OFFLOAD_MAX_LAYERS", "4"):
+            assert [should_offload_layer(100 + k, 49152) for k in range(23)] == [True] * 4 + [False] * 19
+
+        with env_pinned("HALO_NEMOTRON_OFFLOAD_MAX_LAYERS", "0"):
+            assert [should_offload_layer(100 + k, 49152) for k in range(23)] == [False] * 23
+
+        # Kill switch HALO_NEMOTRON_ASYNC_OFFLOAD=0 disables offloading.
+        with env_pinned("HALO_NEMOTRON_ASYNC_OFFLOAD", "0"):
+            assert [should_offload_layer(100 + k, 49152) for k in range(23)] == [False] * 23
+
+        # Kill switch HALO_NEMOTRON_MEMOPT_FFN=0 disables both memopt and offloading, keeping eager autograd working.
+        with env_pinned("HALO_NEMOTRON_MEMOPT_FFN", "0"):
+            assert nemotron_memopt_ffn_enabled() is False
+            assert should_offload_layer(100, 49152) is False
+            reset_nemotron_memopt_hits()
+
+            x = torch.randn(4, 8, requires_grad=True)
+            up_w = torch.randn(12, 8, requires_grad=True)
+            down_w = torch.randn(8, 12, requires_grad=True)
+            y_s = nemotron_memopt_shared_mlp(x, up_w, down_w)
+            y_s.sum().backward()
+            assert x.grad is not None and up_w.grad is not None and down_w.grad is not None
+
+            st = torch.randn(4, 8, requires_grad=True)
+            up_e = torch.randn(2, 8, 12, requires_grad=True)
+            down_e = torch.randn(2, 12, 8, requires_grad=True)
+            offs = torch.tensor([2, 4], dtype=torch.int32)
+            y_f = nemotron_memopt_ffn(st, up_e, down_e, offs, torch.float32)
+            y_f.sum().backward()
+            assert st.grad is not None and up_e.grad is not None and down_e.grad is not None
+            assert get_nemotron_memopt_hits()["ffn_fwd"] == 0
+            assert get_nemotron_memopt_hits()["shared_mlp_fwd"] == 0
+
+        # Master kernel kill switch HALO_NEMOTRON_KERNELS=0 disables memopt too.
+        with env_pinned("HALO_NEMOTRON_KERNELS", "0"):
+            assert nemotron_memopt_ffn_enabled() is False
+            assert should_offload_layer(100, 49152) is False
+
+
+def test_configure_cuda_allocator_idempotence_overrides_and_fallbacks(monkeypatch):
+    """Verify configure_cuda_allocator() idempotence, env overrides, kill switch, and graceful error handling."""
+    monkeypatch.setattr(allocator_mod, "_CONFIGURED", False)
+
+    # 1. Primary API: called once, idempotent on second call.
+    primary_setter = MagicMock()
+    with (
+        env_pinned("HALO_CUDA_EXPANDABLE_SEGMENTS", "1"),
+        env_pinned("PYTORCH_CUDA_ALLOC_CONF", ""),
+        env_pinned("PYTORCH_ALLOC_CONF", ""),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch._C, "_accelerator_setAllocatorSettings", primary_setter, create=True),
+    ):
+        assert configure_cuda_allocator() is True
+        assert configure_cuda_allocator() is True
+        primary_setter.assert_called_once_with("expandable_segments:True")
+
+    # 2. Respects existing PYTORCH_CUDA_ALLOC_CONF.
+    monkeypatch.setattr(allocator_mod, "_CONFIGURED", False)
+    primary_setter.reset_mock()
+    with (
+        env_pinned("HALO_CUDA_EXPANDABLE_SEGMENTS", "1"),
+        env_pinned("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:256"),
+        env_pinned("PYTORCH_ALLOC_CONF", ""),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch._C, "_accelerator_setAllocatorSettings", primary_setter, create=True),
+    ):
+        assert configure_cuda_allocator() is False
+        primary_setter.assert_not_called()
+
+    # 3. Respects existing PYTORCH_ALLOC_CONF.
+    monkeypatch.setattr(allocator_mod, "_CONFIGURED", False)
+    with (
+        env_pinned("HALO_CUDA_EXPANDABLE_SEGMENTS", "1"),
+        env_pinned("PYTORCH_CUDA_ALLOC_CONF", ""),
+        env_pinned("PYTORCH_ALLOC_CONF", "expandable_segments:False"),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch._C, "_accelerator_setAllocatorSettings", primary_setter, create=True),
+    ):
+        assert configure_cuda_allocator() is False
+        primary_setter.assert_not_called()
+
+    # 4. Respects HALO_CUDA_EXPANDABLE_SEGMENTS=0 kill switch.
+    monkeypatch.setattr(allocator_mod, "_CONFIGURED", False)
+    with (
+        env_pinned("HALO_CUDA_EXPANDABLE_SEGMENTS", "0"),
+        env_pinned("PYTORCH_CUDA_ALLOC_CONF", ""),
+        env_pinned("PYTORCH_ALLOC_CONF", ""),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch._C, "_accelerator_setAllocatorSettings", primary_setter, create=True),
+    ):
+        assert configure_cuda_allocator() is False
+        primary_setter.assert_not_called()
+
+    # 5. Fallback to torch.cuda.memory._set_allocator_settings when _accelerator_setAllocatorSettings is absent.
+    monkeypatch.setattr(allocator_mod, "_CONFIGURED", False)
+    fallback_setter = MagicMock()
+    with (
+        env_pinned("HALO_CUDA_EXPANDABLE_SEGMENTS", "1"),
+        env_pinned("PYTORCH_CUDA_ALLOC_CONF", ""),
+        env_pinned("PYTORCH_ALLOC_CONF", ""),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch._C, "_accelerator_setAllocatorSettings", None, create=True),
+        patch.object(torch.cuda.memory, "_set_allocator_settings", fallback_setter, create=True),
+    ):
+        assert configure_cuda_allocator() is True
+        fallback_setter.assert_called_once_with("expandable_segments:True")
+
+    # 6. RuntimeError (e.g. allocator already initialized) is caught non-fatally and does not latch _CONFIGURED.
+    monkeypatch.setattr(allocator_mod, "_CONFIGURED", False)
+    failing_setter = MagicMock(side_effect=RuntimeError("already initialized"))
+    with (
+        env_pinned("HALO_CUDA_EXPANDABLE_SEGMENTS", "1"),
+        env_pinned("PYTORCH_CUDA_ALLOC_CONF", ""),
+        env_pinned("PYTORCH_ALLOC_CONF", ""),
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch._C, "_accelerator_setAllocatorSettings", failing_setter, create=True),
+    ):
+        assert configure_cuda_allocator() is False
+        assert allocator_mod._CONFIGURED is False
+
+
+def test_install_recompute_scopes_high_mamba_max_layers_and_reenable():
+    """install_recompute_scopes(..., high_mamba_max_layers=12) selects exact first 12 Mamba layers + 29 non-heavy."""
+    # Mirror Nemotron-H 52-layer composition: 23 mamba, 23 moe, 6 attention.
+    block_types = []
+    for i in range(23):
+        block_types.append("mamba")
+        block_types.append("moe")
+        if i in (3, 7, 11, 15, 19, 22):
+            block_types.append("attention")
+    assert len(block_types) == 52
+
+    model = _FakeHybridModel(block_types).train()
+    enable_scoped_gradient_checkpointing(
+        model,
+        gradient_checkpointing_kwargs={"use_reentrant": True},
+        direct_max_tokens=8192,
+        selective_max_tokens=16384,
+        high_max_tokens=49152,
+        high_max_layers=29,
+        high_mamba_max_layers=12,
+    )
+
+    def _check_selection():
+        mamba_high = [
+            getattr(layer._gradient_checkpointing_func, "_high_max_tokens", 0)
+            for layer in model.layers
+            if layer.block_type == "mamba"
+        ]
+        non_heavy_high = [
+            getattr(layer._gradient_checkpointing_func, "_high_max_tokens", 0)
+            for layer in model.layers
+            if layer.block_type != "mamba"
+        ]
+        assert mamba_high == [49152] * 12 + [0] * 11
+        assert non_heavy_high == [49152] * 29
+
+    _check_selection()
+
+    # Re-enable (as TRL does) must preserve high_mamba_max_layers=12.
+    model.gradient_checkpointing_enable({"use_reentrant": True})
+    _check_selection()
+
+    # Default high_mamba_max_layers=0 selects zero Mamba layers (full backward compatibility).
+    install_recompute_scopes(
+        model,
+        direct_max_tokens=8192,
+        selective_max_tokens=16384,
+        high_max_tokens=49152,
+        high_max_layers=10,
+    )
+    mamba_high_default = [
+        getattr(layer._gradient_checkpointing_func, "_high_max_tokens", 0)
+        for layer in model.layers
+        if layer.block_type == "mamba"
+    ]
+    assert mamba_high_default == [0] * 23
+
+    # Non-hybrid model (no Mamba layers) never enables high-tier even with high_mamba_max_layers=12.
+    dense_model = _FakeHybridModel(["attention", "moe", "attention"]).train()
+    dense_model.gradient_checkpointing_enable({"use_reentrant": True})
+    install_recompute_scopes(
+        dense_model,
+        direct_max_tokens=8192,
+        selective_max_tokens=16384,
+        high_max_tokens=49152,
+        high_max_layers=2,
+        high_mamba_max_layers=12,
+    )
+    assert [getattr(layer._gradient_checkpointing_func, "_high_max_tokens", 0) for layer in dense_model.layers] == [
+        0,
+        0,
+        0,
+    ]
+
+
+def test_resolve_ep_high_budgets_h200_b200_and_kill_switches():
+    """Verify H200 gets 29 non-heavy + 12 Mamba direct layers at 49k, B200 gets 29 + 23, H100 gets 0."""
+    ep8 = SimpleNamespace(ep_size=8)
+    ep1 = SimpleNamespace(ep_size=1)
+    zero2 = SimpleNamespace(is_pp_mode=False, fsdp_reshard_after_forward=False)
+    zero3 = SimpleNamespace(is_pp_mode=False, fsdp_reshard_after_forward=True)
+    pp = SimpleNamespace(is_pp_mode=True, fsdp_reshard_after_forward=False)
+    h200 = SimpleNamespace(total_memory=140 * (1024**3))
+    b200 = SimpleNamespace(total_memory=180 * (1024**3))
+    h100 = SimpleNamespace(total_memory=80 * (1024**3))
+
+    with (
+        patch("halo.trainers.parallelism.ep_layers.torch.cuda.is_available", return_value=True),
+        patch("halo.trainers.parallelism.ep_layers.current_device", return_value=0),
+        patch("halo.trainers.parallelism.ep_layers.torch.cuda.get_device_properties", return_value=h200),
+        env_pinned("HALO_EP_ADAPTIVE_GC", "1"),
+        env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", ""),
+        env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", ""),
+        env_pinned("HALO_EP_HIGH_MAMBA_MAX_LAYERS", ""),
+    ):
+        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (49152, 29)
+        assert _resolve_ep_high_mamba_budget(ep8, zero2, 49152) == 12
+        assert _resolve_ep_high_mamba_budget(ep1, zero2, 49152) == 0
+        assert _resolve_ep_high_mamba_budget(ep8, zero3, 49152) == 0
+        assert _resolve_ep_high_mamba_budget(ep8, pp, 49152) == 0
+        assert _resolve_ep_high_mamba_budget(ep8, zero2, 0) == 0
+
+        with env_pinned("HALO_EP_HIGH_MAMBA_MAX_LAYERS", "0"):
+            assert _resolve_ep_high_mamba_budget(ep8, zero2, 49152) == 0
+
+        with env_pinned("HALO_EP_HIGH_MAMBA_MAX_LAYERS", "6"):
+            assert _resolve_ep_high_mamba_budget(ep8, zero2, 49152) == 6
+
+        with env_pinned("HALO_EP_ADAPTIVE_GC", "0"):
+            assert _resolve_ep_high_mamba_budget(ep8, zero2, 49152) == 0
+
+    with (
+        patch("halo.trainers.parallelism.ep_layers.torch.cuda.is_available", return_value=True),
+        patch("halo.trainers.parallelism.ep_layers.current_device", return_value=0),
+        patch("halo.trainers.parallelism.ep_layers.torch.cuda.get_device_properties", return_value=b200),
+        env_pinned("HALO_EP_ADAPTIVE_GC", "1"),
+        env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", ""),
+        env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", ""),
+        env_pinned("HALO_EP_HIGH_MAMBA_MAX_LAYERS", ""),
+    ):
+        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 24576) == (49152, 29)
+        assert _resolve_ep_high_mamba_budget(ep8, zero2, 49152) == 23
+
+    with (
+        patch("halo.trainers.parallelism.ep_layers.torch.cuda.is_available", return_value=True),
+        patch("halo.trainers.parallelism.ep_layers.current_device", return_value=0),
+        patch("halo.trainers.parallelism.ep_layers.torch.cuda.get_device_properties", return_value=h100),
+        env_pinned("HALO_EP_ADAPTIVE_GC", "1"),
+        env_pinned("HALO_EP_HIGH_MAMBA_MAX_LAYERS", ""),
+    ):
+        assert _resolve_ep_high_mamba_budget(ep8, zero2, 49152) == 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

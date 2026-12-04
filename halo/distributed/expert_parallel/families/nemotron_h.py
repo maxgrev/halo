@@ -13,6 +13,12 @@ from halo.env import env_flag, env_non_negative_int
 from halo.kernels import moe_permute
 from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation
 from halo.kernels.grouped_mm import grouped_mm_grads
+from halo.kernels.nemotron_memopt import (
+    nemotron_memopt_ffn,
+    nemotron_memopt_ffn_enabled,
+    nemotron_memopt_shared_mlp,
+    should_offload_layer,
+)
 from halo.kernels.nemotron_router import can_use_nemotron_router, nemotron_fused_route
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import NEMOTRON_H
@@ -291,6 +297,21 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             and env_flag("HALO_NEMOTRON_MOE_SCOPE_REPLAY", True)
         )
 
+    def _can_memopt_ffn(self) -> bool:
+        return (
+            self.ep_size >= 1
+            and not self.ep_config.experts_fsdp_managed
+            and self._use_grouped_mm
+            and self._lowp is None
+            and not self._expert_lora_attrs
+            and getattr(self, "_uses_fused_relu2", False)
+            and self.act_fn is getattr(self, "_latched_act_fn", None)
+            and fused_relu2_enabled()
+            and isinstance(self.fc1_latent_proj, nn.Identity)
+            and isinstance(self.fc2_latent_proj, nn.Identity)
+            and nemotron_memopt_ffn_enabled()
+        )
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -301,7 +322,39 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         recv_counts: tuple[int, ...] | None,
     ) -> torch.Tensor:
         scope = active_recompute_scope()
-        if scope is None or not scope.grad_enabled or not self._can_scope_replay():
+        if scope is None:
+            if self.training and torch.is_grad_enabled() and tokens.is_cuda and self._can_memopt_ffn():
+                sorted_tokens, offs, sorted_token_idx, sorted_weights, _sorted_expert_ids, inv_map = (
+                    self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
+                )
+                layer_key = id(self)
+                offload = should_offload_layer(layer_key, getattr(self, "_pre_dispatch_tokens", 0))
+                expert_out = nemotron_memopt_ffn(
+                    sorted_tokens,
+                    self.up_proj,
+                    self.down_proj,
+                    offs.to(torch.int32),
+                    output_dtype,
+                    offload=offload,
+                    layer_key=layer_key,
+                )
+                wire_padded_cols = self._wire_padded_cols(tokens.shape[-1])
+                if wire_padded_cols and getattr(moe_permute.MoEWeightedUnpermute, "_supports_wire_pad", False):
+                    return moe_permute.MoEWeightedUnpermute.apply(
+                        expert_out.to(output_dtype).contiguous(),
+                        sorted_weights.to(output_dtype),
+                        sorted_token_idx,
+                        inv_map,
+                        wire_padded_cols,
+                    )
+                return moe_permute.MoEWeightedUnpermute.apply(
+                    expert_out.to(output_dtype).contiguous(),
+                    sorted_weights.to(output_dtype),
+                    sorted_token_idx,
+                    inv_map,
+                )
+            return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+        if not scope.grad_enabled or not self._can_scope_replay():
             return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
         slot = scope.slot(self, "nemotron_moe_ffn")
@@ -360,12 +413,23 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _shared_expert_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
         scope = active_recompute_scope()
         shared = getattr(self, self._shared_expert_attr, None)
-        if (
-            scope is None
-            or not scope.grad_enabled
-            or not self._can_scope_replay()
-            or not _is_replayable_shared_mlp(shared)
-        ):
+        if scope is None:
+            if (
+                self.training
+                and torch.is_grad_enabled()
+                and hidden_states.is_cuda
+                and self._can_memopt_ffn()
+                and _is_replayable_shared_mlp(shared)
+            ):
+                return nemotron_memopt_shared_mlp(
+                    hidden_states,
+                    shared.up_proj.weight,
+                    shared.down_proj.weight,
+                    offload=False,
+                    layer_key=id(self),
+                )
+            return super()._shared_expert_output(hidden_states)
+        if not scope.grad_enabled or not self._can_scope_replay() or not _is_replayable_shared_mlp(shared):
             return super()._shared_expert_output(hidden_states)
 
         slot = scope.slot(self, "nemotron_shared_mlp")
@@ -374,7 +438,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 hidden_states.is_cuda
                 and not torch.is_grad_enabled()
                 and getattr(self, "_pre_dispatch_tokens", 0)
-                <= env_non_negative_int("HALO_NEMOTRON_SCOPE_REPLAY_MAX_TOKENS", 16384)
+                <= env_non_negative_int("HALO_NEMOTRON_SHARED_REPLAY_MAX_TOKENS", 49152)
             )
             slot["replayed"] = allow
             if not allow:

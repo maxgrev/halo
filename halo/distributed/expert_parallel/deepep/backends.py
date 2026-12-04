@@ -17,6 +17,8 @@ import torch.distributed as dist
 
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.expert_parallel.deepep.capacity import (
+    DEEPEP_V1_CONFIG_RANKS,
+    DEEPEP_V1_MAX_NVL_PEERS,
     arena_capacity,
     capacity_scope,
     ep_dispatch_capacity,
@@ -32,7 +34,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -398,9 +400,10 @@ class _ElasticBackend(DeepEPBackend):
             and self._padded_hidden >= 2048
             and torch.cuda.is_available()
             and torch.cuda.get_device_capability() == (9, 0)
-            and env_flag("HALO_DEEPEP_HOPPER_WIDE_SMS", False)
+            and env_flag("HALO_DEEPEP_HOPPER_WIDE_SMS", True)
         ):
-            return max(theoretical, 24)
+            wide_sms = env_non_negative_int("HALO_DEEPEP_HOPPER_WIDE_SMS_COUNT", 48)
+            return max(theoretical, wide_sms)
         return theoretical
 
     def _log_built(self, capacity: int, deterministic: bool) -> None:
@@ -547,6 +550,7 @@ class _LegacyBackend(DeepEPBackend):
         hidden_bytes = d.hidden_dim * 2
         num_nvl_bytes = 0
         buffer_cls = deep_ep().Buffer
+        resolved_sms = 0
         if DEEPEP_NUM_SMS:
             # V1 carries the SM count in its per-rank-count Config tables, so the pin lands before they
             # are read; DeepEP asserts an even count, surfaced here as a config error.
@@ -555,15 +559,22 @@ class _LegacyBackend(DeepEPBackend):
                     f"HALO_DEEPEP_NUM_SMS={DEEPEP_NUM_SMS} must be even on ep_buffer_backend='legacy' "
                     f"(DeepEP V1 splits SMs into send/recv channel pairs)."
                 )
-            buffer_cls.set_num_sms(DEEPEP_NUM_SMS)
+            resolved_sms = DEEPEP_NUM_SMS
+            buffer_cls.set_num_sms(resolved_sms)
+        elif torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0):
+            hopper_sms = env_non_negative_int("HALO_DEEPEP_HOPPER_LEGACY_SMS", 48)
+            if hopper_sms > 0 and hasattr(buffer_cls, "set_num_sms"):
+                resolved_sms = max(2, hopper_sms - (hopper_sms % 2))
+                buffer_cls.set_num_sms(resolved_sms)
         for cfg in (buffer_cls.get_dispatch_config(d.ep_size), buffer_cls.get_combine_config(d.ep_size)):
             num_nvl_bytes = max(num_nvl_bytes, cfg.get_nvl_buffer_size_hint(hidden_bytes, d.ep_size))
         # The byte size is the whole shape: it already folds in hidden, ep_size and the SM pin.
         self._arena = _LegacyArena.acquire(d.dispatch_group, num_nvl_bytes)
         if self._arena.ensure():
+            sms_info = f", num_sms={resolved_sms}" if resolved_sms else ""
             logger.info(
                 f"DeepEP legacy Buffer (intranode CUDA-IPC, shared by every MoE layer): "
-                f"ep_size={d.ep_size}, hidden={d.hidden_dim}, num_nvl_bytes={num_nvl_bytes:,} "
+                f"ep_size={d.ep_size}, hidden={d.hidden_dim}{sms_info}, num_nvl_bytes={num_nvl_bytes:,} "
                 f"(token-count-independent buffer)"
             )
 
@@ -595,11 +606,36 @@ class _LegacyBackend(DeepEPBackend):
         return grad_x
 
 
+def _can_auto_select_hopper_legacy(dispatcher: DeepEPDispatcher) -> bool:
+    """True when Hopper intranode NVLink can safely auto-select the faster V1 CUDA-IPC ``Buffer``."""
+    if (
+        not env_flag("HALO_DEEPEP_HOPPER_LEGACY_V1", True)
+        or dispatcher.spans_domains
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() != (9, 0)
+        or dispatcher.ep_size not in DEEPEP_V1_CONFIG_RANKS
+        or dispatcher.ep_size > min(DEEPEP_V1_MAX_NVL_PEERS, get_local_world_size())
+    ):
+        return False
+    try:
+        return getattr(deep_ep(), "Buffer", None) is not None
+    except (ImportError, OSError):
+        return False
+
+
 def build_ep_backend(dispatcher: DeepEPDispatcher, backend: str) -> DeepEPBackend:
     """A legacy one is checked against the dispatch group first, the backstop for a hand-built ``EPConfig``."""
     if backend not in get_args(EPBufferBackend):
         expected = ", ".join(repr(name) for name in sorted(get_args(EPBufferBackend)))
         raise ValueError(f"Unknown ep_buffer_backend={backend!r}; expected one of {expected}.")
+    if backend == "auto" and _can_auto_select_hopper_legacy(dispatcher):
+        if is_global_main_process():
+            logger.info(
+                f"DeepEP auto-selected legacy V1 CUDA-IPC backend on Hopper intranode "
+                f"(ep_size={dispatcher.ep_size}, hidden={dispatcher.hidden_dim}; "
+                f"set HALO_DEEPEP_HOPPER_LEGACY_V1=0 or ep_buffer_backend='elastic' to force V2)"
+            )
+        return _LegacyBackend(dispatcher)
     if backend != "legacy":
         return _ElasticBackend(dispatcher)
     reject_legacy_backend_topology(

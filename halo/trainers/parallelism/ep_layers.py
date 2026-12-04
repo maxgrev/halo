@@ -13,6 +13,7 @@ from halo.env import env_flag, env_int
 from halo.hardware import current_device
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.moe.config_fields import has_routed_experts
+from halo.runtime.allocator import configure_cuda_allocator
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_ep_gradient_checkpointing
 
@@ -109,12 +110,33 @@ def _resolve_ep_high_gc_budget(
     high_max_tokens = max(0, env_int("HALO_EP_HIGH_GC_MAX_TOKENS", 49152))
     if high_max_tokens <= max(direct_max_tokens, selective_max_tokens):
         return 0, 0
-    # Verified on 140 GiB H200 @ 49,152 tokens: 10 layers (6 Attn + 4 MoE) peaks at 97.99 GiB reserved (vs 123.13 GiB at 14).
-    default_layers = 29 if total_gib >= 170.0 else 10
+    # With programmatic expandable_segments + memopt direct MoE FFN/shared MLP + async up_out offload, all 29 non-heavy
+    # layers (6 Attn + 23 MoE) fit direct at 49,152 tokens on >=120 GiB H200 / B200.
+    default_layers = 29
     high_max_layers = max(0, env_int("HALO_EP_HIGH_GC_MAX_LAYERS", default_layers))
     if high_max_layers <= 0:
         return 0, 0
     return high_max_tokens, high_max_layers
+
+
+def _resolve_ep_high_mamba_budget(ep_config, parallelism_config, high_max_tokens: int) -> int:
+    """Return ``high_mamba_max_layers`` for budgeted Mamba-2 direct-grad up to ``high_max_tokens`` on >=120 GiB
+    ZeRO-2 EP GPUs, else ``0``."""
+    if not (
+        high_max_tokens > 0
+        and env_flag("HALO_EP_ADAPTIVE_GC", True)
+        and ep_config is not None
+        and getattr(ep_config, "ep_size", 0) > 1
+        and not parallelism_config.is_pp_mode
+        and not parallelism_config.fsdp_reshard_after_forward
+        and torch.cuda.is_available()
+    ):
+        return 0
+    total_gib = torch.cuda.get_device_properties(current_device()).total_memory / (1024**3)
+    if total_gib < 120.0:
+        return 0
+    default_mamba_layers = 23 if total_gib >= 170.0 else 12
+    return max(0, env_int("HALO_EP_HIGH_MAMBA_MAX_LAYERS", default_mamba_layers))
 
 
 class EPLayersMixin:
@@ -159,6 +181,7 @@ class EPLayersMixin:
     def _install_ep_gradient_checkpointing(self) -> None:
         """Enabled here rather than by HF: EP's recompute must replay the checkpoint frame's dispatch/combine results
         rather than issue a second DeepEP cycle."""
+        configure_cuda_allocator()
         ep_layers = self._ep_layers()
         if not ep_layers:
             return
@@ -186,6 +209,7 @@ class EPLayersMixin:
         high_max_tokens, high_max_layers = _resolve_ep_high_gc_budget(
             self._ep_config, config, direct_max_tokens, selective_max_tokens
         )
+        high_mamba_max_layers = _resolve_ep_high_mamba_budget(self._ep_config, config, high_max_tokens)
         gc_extra: dict[str, object] = {}
         if direct_max_tokens > 0:
             gc_extra["direct_max_tokens"] = direct_max_tokens
@@ -194,6 +218,8 @@ class EPLayersMixin:
         if high_max_tokens > 0 and high_max_layers > 0:
             gc_extra["high_max_tokens"] = high_max_tokens
             gc_extra["high_max_layers"] = high_max_layers
+            if high_mamba_max_layers > 0:
+                gc_extra["high_mamba_max_layers"] = high_mamba_max_layers
         if gc_extra:
             first_disp = getattr(ep_layers[0], "dispatcher", None)
             first_group = getattr(first_disp, "dispatch_group", None)

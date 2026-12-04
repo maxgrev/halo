@@ -14,6 +14,7 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from transformers import masking_utils
 
 from halo.env import env_flag
 from halo.kernels.fused_relu2 import (
@@ -22,6 +23,7 @@ from halo.kernels.fused_relu2 import (
     fused_relu2_op,
     is_relu2_activation,
 )
+from halo.kernels.fused_rmsnorm_residual import fused_rmsnorm, fused_rmsnorm_enabled
 from halo.kernels.nemotron_ssd import (
     can_use_nemotron_ssd,
     fast_split3_last_dim,
@@ -430,9 +432,134 @@ def set_composite_head_accessors(module: ModuleType) -> None:
 set_composite_head_accessors(omni_modeling)
 
 
+_STOCK_RMS_NORM_CLS = nemotron_modeling.NemotronHRMSNorm
+_STOCK_RMS_NORM_FORWARD = nemotron_modeling.NemotronHRMSNorm.forward
+_STOCK_BLOCK_FORWARD = nemotron_modeling.NemotronHBlock.forward
 _STOCK_GATED_NORM_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
 _STOCK_MLP_FORWARD = nemotron_modeling.NemotronHMLP.forward
 _STOCK_MODEL_FORWARD = nemotron_modeling.NemotronHModel.forward
+
+ALL_ONES_MASK_VERSION_ATTR = "_halo_all_ones_version"
+_ALL_ONES_MASK_MEMO_ATTR = "_halo_all_ones_mask_memo"
+_FAST_MASK_HITS = 0
+_FAST_MASK_FLASH_IMPLS = frozenset(
+    {
+        "flash_attention_2",
+        "flash_attention_3",
+        "flash_attention_4",
+        "kernels-community/flash-attn2",
+        "kernels-community/flash-attn3",
+    }
+)
+
+
+def nemotron_fast_mask_enabled() -> bool:
+    """Fast-path mask mapping in ``NemotronHModel.forward`` to avoid redundant GPU-blocking host syncs."""
+    return env_flag("HALO_NEMOTRON_FAST_MASK", True)
+
+
+def get_nemotron_fast_mask_hits() -> int:
+    return _FAST_MASK_HITS
+
+
+def reset_nemotron_fast_mask_hits() -> None:
+    global _FAST_MASK_HITS
+    _FAST_MASK_HITS = 0
+
+
+def _is_plain_nemotron_rms_norm(norm: object) -> bool:
+    if not isinstance(norm, _STOCK_RMS_NORM_CLS):
+        return False
+    if norm._forward_hooks or norm._forward_pre_hooks or norm._backward_hooks or norm._backward_pre_hooks:
+        return False
+    if (
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_backward_hooks
+        or nn.modules.module._global_backward_pre_hooks
+    ):
+        return False
+    if not getattr(norm, "with_scale", True):
+        return False
+    if getattr(norm, "offset", 0.0) != 0.0:
+        return False
+    if getattr(norm, "native_rms_casting_mode", "gemma") != "gemma":
+        return False
+    return hasattr(norm, "weight") and hasattr(norm, "variance_epsilon")
+
+
+def _patch_rms_norm() -> None:
+    norm_cls = nemotron_modeling.NemotronHRMSNorm
+    if getattr(norm_cls.forward, "_halo_nemotron_patched", False):
+        return
+    original_forward = _STOCK_RMS_NORM_FORWARD if norm_cls is _STOCK_RMS_NORM_CLS else norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if hidden_states.is_cuda and fused_rmsnorm_enabled():
+            return fused_rmsnorm(hidden_states, self.weight, self.variance_epsilon)
+        return original_forward(self, hidden_states)
+
+    forward._halo_nemotron_patched = True
+    forward._halo_original = original_forward
+    patch_layer_forward(norm_cls, forward)
+
+
+def _patch_block_forward() -> None:
+    block_cls = nemotron_modeling.NemotronHBlock
+    if getattr(block_cls.forward, "_halo_nemotron_patched", False):
+        return
+    original_forward = _STOCK_BLOCK_FORWARD
+
+    @functools.wraps(original_forward)
+    def forward(
+        self,
+        hidden_states,
+        cache=None,
+        attention_mask=None,
+        position_ids=None,
+        use_cache=False,
+        **kwargs,
+    ):
+        if not (hidden_states.is_cuda and fused_rmsnorm_enabled()):
+            return original_forward(
+                self,
+                hidden_states,
+                cache=cache,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        residual = hidden_states
+        norm = self.norm
+        norm_input = (
+            hidden_states if hidden_states.dtype == norm.weight.dtype else hidden_states.to(dtype=norm.weight.dtype)
+        )
+        if _is_plain_nemotron_rms_norm(norm):
+            hidden_states = fused_rmsnorm(norm_input, norm.weight, norm.variance_epsilon)
+        else:
+            hidden_states = norm(norm_input)
+        if self.block_type == "linear_attention":
+            hidden_states = self.mixer(hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
+        elif self.block_type == "full_attention":
+            hidden_states, _ = self.mixer(
+                hidden_states=hidden_states,
+                cache=cache,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        else:
+            hidden_states = self.mixer(hidden_states)
+        return residual + hidden_states
+
+    forward._halo_nemotron_patched = True
+    forward._halo_original = original_forward
+    patch_layer_forward(block_cls, forward)
+    block_cls.forward._halo_nemotron_patched = True
+    block_cls.forward._halo_original = original_forward
 
 
 def _patch_gated_norm() -> None:
@@ -444,9 +571,7 @@ def _patch_gated_norm() -> None:
     @functools.wraps(original_forward)
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor | None = None):
         if hidden_states.is_cuda and nemotron_gated_norm_enabled():
-            return nemotron_rms_norm_gated(
-                hidden_states, self.weight, gate, self.group_size, self.variance_epsilon
-            )
+            return nemotron_rms_norm_gated(hidden_states, self.weight, gate, self.group_size, self.variance_epsilon)
         return original_forward(self, hidden_states, gate=gate)
 
     forward._halo_nemotron_patched = True
@@ -593,6 +718,77 @@ def _patch_moe_experts() -> None:
     patch_layer_forward(experts_cls, forward)
 
 
+def _attn_impl_allows_none_causal_mask(config, position_ids, *, synthesized_posids: bool) -> bool:
+    if getattr(config, "sliding_window", None) is not None:
+        return False
+    impl = getattr(config, "_attn_implementation", None)
+    if impl in _FAST_MASK_FLASH_IMPLS:
+        return True
+    interfaces = masking_utils.ALL_MASK_ATTENTION_FUNCTIONS
+    if impl in interfaces._global_mapping and interfaces[impl] is masking_utils.flash_attention_mask:
+        return True
+    return impl == "sdpa" and (position_ids is None or synthesized_posids)
+
+
+def _maybe_fast_mask(
+    config,
+    hidden_source: torch.Tensor | None,
+    attention_mask,
+    position_ids,
+    cache,
+    use_cache,
+    kwargs: dict,
+    *,
+    synthesized_posids: bool,
+):
+    """Build ``{"full_attention": None, "linear_attention": None}`` directly when provably equivalent to
+    ``create_causal_mask`` + ``create_recurrent_attention_mask``, avoiding redundant GPU-blocking ``.all()`` syncs."""
+    global _FAST_MASK_HITS
+    if (
+        not nemotron_fast_mask_enabled()
+        or cache is not None
+        or use_cache is True
+        or "past_key_values" in kwargs
+        or "cache_params" in kwargs
+        or isinstance(attention_mask, dict)
+        or not _attn_impl_allows_none_causal_mask(config, position_ids, synthesized_posids=synthesized_posids)
+    ):
+        return attention_mask
+
+    if attention_mask is None:
+        _FAST_MASK_HITS += 1
+        return {"full_attention": None, "linear_attention": None}
+
+    if not (isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2):
+        return attention_mask
+    if hidden_source is None or attention_mask.shape != (hidden_source.shape[0], hidden_source.shape[1]):
+        return attention_mask
+
+    is_inference = attention_mask.is_inference()
+    version = None if is_inference else attention_mask._version
+    if not is_inference and getattr(attention_mask, ALL_ONES_MASK_VERSION_ATTR, None) == version:
+        _FAST_MASK_HITS += 1
+        return {"full_attention": None, "linear_attention": None}
+
+    ptr = None if is_inference else attention_mask.data_ptr()
+    memo = None if is_inference else getattr(attention_mask, _ALL_ONES_MASK_MEMO_ATTR, None)
+    if memo is not None and memo[0] == ptr and memo[1] == version:
+        is_all_ones = memo[2]
+    else:
+        is_all_ones = (
+            bool(attention_mask.all()) if attention_mask.dtype == torch.bool else bool((attention_mask == 1).all())
+        )
+        if not is_inference:
+            setattr(attention_mask, _ALL_ONES_MASK_MEMO_ATTR, (ptr, version, is_all_ones))
+            if is_all_ones:
+                setattr(attention_mask, ALL_ONES_MASK_VERSION_ATTR, version)
+
+    if is_all_ones:
+        _FAST_MASK_HITS += 1
+        return {"full_attention": None, "linear_attention": None}
+    return attention_mask
+
+
 def _patch_model_forward() -> None:
     model_cls = nemotron_modeling.NemotronHModel
     if getattr(model_cls.forward, "_halo_nemotron_patched", False):
@@ -610,22 +806,34 @@ def _patch_model_forward() -> None:
         attention_mask=None,
         **kwargs,
     ):
+        hidden_source = inputs_embeds if inputs_embeds is not None else input_ids
+        synthesized_posids = False
         if (
             position_ids is None
             and "past_key_values" not in kwargs
             and flash_posids_memo_enabled()
             and ((input_ids is not None) ^ (inputs_embeds is not None))
         ):
-            hidden_source = inputs_embeds if inputs_embeds is not None else input_ids
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(hidden_source.shape[1], device=hidden_source.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
+            synthesized_posids = True
             if not position_ids.is_inference():
                 setattr(
                     position_ids,
                     POSIDS_PACKED_MEMO_ATTR,
                     (position_ids.data_ptr(), position_ids._version, 1, False),
                 )
+        attention_mask = _maybe_fast_mask(
+            self.config,
+            hidden_source,
+            attention_mask,
+            position_ids,
+            cache,
+            use_cache,
+            kwargs,
+            synthesized_posids=synthesized_posids,
+        )
         return original_forward(
             self,
             input_ids=input_ids,
@@ -670,6 +878,16 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
+    rms_norm_cls = nemotron_modeling.NemotronHRMSNorm
+    verify_upstream_parameters(
+        getattr(rms_norm_cls.forward, "_halo_original", rms_norm_cls.forward), ("self", "hidden_states"), patch
+    )
+    block_cls = nemotron_modeling.NemotronHBlock
+    verify_upstream_parameters(
+        getattr(block_cls.forward, "_halo_original", block_cls.forward),
+        ("self", "hidden_states", "cache", "attention_mask", "position_ids", "use_cache", "kwargs"),
+        patch,
+    )
     norm_cls = nemotron_modeling.NemotronHRMSNormGated
     verify_upstream_parameters(
         getattr(norm_cls.forward, "_halo_original", norm_cls.forward), ("self", "hidden_states", "gate"), patch
@@ -688,6 +906,8 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_rms_norm()
+    _patch_block_forward()
     _patch_gated_norm()
     _patch_mlp()
     _patch_moe_experts()
@@ -696,6 +916,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan (SSD kernel + doc isolation), gated RMSNorm, relu2 MLP/experts, "
-            "position_ids memo, time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan (SSD kernel + doc isolation), fused RMSNorm/block, gated RMSNorm, "
+            "relu2 MLP/experts, fast mask/position_ids memo, time-step limit, Radio's lambda1, and PEFT's Mamba "
+            "target check to admit out_proj"
         )

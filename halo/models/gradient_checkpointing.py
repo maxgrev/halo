@@ -268,6 +268,7 @@ def install_recompute_scopes(
     selective_max_tokens: int = 0,
     high_max_tokens: int = 0,
     high_max_layers: int = 0,
+    high_mamba_max_layers: int = 0,
     token_sync_spec: tuple[object, int] | None = None,
 ) -> int:
     """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
@@ -279,13 +280,21 @@ def install_recompute_scopes(
     # checkpointed; pure-Transformer models have no heavy subset to separate and must not silently bypass GC.
     has_heavy = any(_is_heavy_checkpoint_layer(m) for m in checkpointed)
     apply_selective = selective_max_tokens > 0 and has_heavy
-    apply_high = has_heavy and high_max_tokens > max(direct_max_tokens, selective_max_tokens) and high_max_layers > 0
+    apply_high = (
+        has_heavy
+        and high_max_tokens > max(direct_max_tokens, selective_max_tokens)
+        and (high_max_layers > 0 or high_mamba_max_layers > 0)
+    )
     high_selected: set[int] = set()
     if apply_high:
-        non_heavy = [m for m in checkpointed if not _is_heavy_checkpoint_layer(m)]
-        attn_layers = [m for m in non_heavy if _is_attention_layer(m)]
-        other_layers = [m for m in non_heavy if not _is_attention_layer(m)]
-        high_selected = {id(m) for m in (attn_layers + other_layers)[:high_max_layers]}
+        if high_max_layers > 0:
+            non_heavy = [m for m in checkpointed if not _is_heavy_checkpoint_layer(m)]
+            attn_layers = [m for m in non_heavy if _is_attention_layer(m)]
+            other_layers = [m for m in non_heavy if not _is_attention_layer(m)]
+            high_selected.update(id(m) for m in (attn_layers + other_layers)[:high_max_layers])
+        if high_mamba_max_layers > 0:
+            heavy_layers = [m for m in checkpointed if _is_heavy_checkpoint_layer(m)]
+            high_selected.update(id(m) for m in heavy_layers[:high_mamba_max_layers])
 
     for module in checkpointed:
         inner = module._gradient_checkpointing_func
@@ -322,6 +331,7 @@ def _scoped_enable(
     selective_max_tokens: int = 0,
     high_max_tokens: int = 0,
     high_max_layers: int = 0,
+    high_mamba_max_layers: int = 0,
     token_sync_spec: tuple[object, int] | None = None,
 ) -> Callable:
     """``enable`` followed by the scope install, taking the checkpoint kwargs first or as ``kwargs_name``."""
@@ -337,6 +347,7 @@ def _scoped_enable(
             selective_max_tokens=selective_max_tokens,
             high_max_tokens=high_max_tokens,
             high_max_layers=high_max_layers,
+            high_mamba_max_layers=high_mamba_max_layers,
             token_sync_spec=token_sync_spec,
         )
         return result
@@ -346,6 +357,7 @@ def _scoped_enable(
     enable_with_scopes._selective_max_tokens = selective_max_tokens
     enable_with_scopes._high_max_tokens = high_max_tokens
     enable_with_scopes._high_max_layers = high_max_layers
+    enable_with_scopes._high_mamba_max_layers = high_mamba_max_layers
     enable_with_scopes._token_sync_spec = token_sync_spec
     return enable_with_scopes
 
@@ -357,6 +369,7 @@ def _rescope_on_reenable(
     selective_max_tokens: int = 0,
     high_max_tokens: int = 0,
     high_max_layers: int = 0,
+    high_mamba_max_layers: int = 0,
     token_sync_spec: tuple[object, int] | None = None,
 ) -> None:
     """A re-enable installs HF's bare checkpoint function, and online GRPO re-enables every step. Both spellings are
@@ -374,6 +387,7 @@ def _rescope_on_reenable(
                 and getattr(enable, "_selective_max_tokens", 0) == selective_max_tokens
                 and getattr(enable, "_high_max_tokens", 0) == high_max_tokens
                 and getattr(enable, "_high_max_layers", 0) == high_max_layers
+                and getattr(enable, "_high_mamba_max_layers", 0) == high_mamba_max_layers
                 and getattr(enable, "_token_sync_spec", None) == token_sync_spec
             ):
                 continue
@@ -389,6 +403,7 @@ def _rescope_on_reenable(
                 selective_max_tokens=selective_max_tokens,
                 high_max_tokens=high_max_tokens,
                 high_max_layers=high_max_layers,
+                high_mamba_max_layers=high_mamba_max_layers,
                 token_sync_spec=token_sync_spec,
             ),
         )
@@ -402,6 +417,7 @@ def enable_scoped_gradient_checkpointing(
     selective_max_tokens: int = 0,
     high_max_tokens: int = 0,
     high_max_layers: int = 0,
+    high_mamba_max_layers: int = 0,
     token_sync_spec: tuple[object, int] | None = None,
 ) -> None:
     """An EP layer replays its DeepEP dispatch/combine from the scope, as a fresh all-to-all in the recompute would
@@ -424,6 +440,7 @@ def enable_scoped_gradient_checkpointing(
         selective_max_tokens=selective_max_tokens,
         high_max_tokens=high_max_tokens,
         high_max_layers=high_max_layers,
+        high_mamba_max_layers=high_mamba_max_layers,
         token_sync_spec=token_sync_spec,
     )
     if scoped == 0:
@@ -438,6 +455,7 @@ def enable_scoped_gradient_checkpointing(
         selective_max_tokens=selective_max_tokens,
         high_max_tokens=high_max_tokens,
         high_max_layers=high_max_layers,
+        high_mamba_max_layers=high_mamba_max_layers,
         token_sync_spec=token_sync_spec,
     )
     selective_layers = sum(
@@ -450,13 +468,20 @@ def enable_scoped_gradient_checkpointing(
         for module in model.modules()
         if getattr(getattr(module, "_gradient_checkpointing_func", None), "_high_max_tokens", 0) > 0
     )
+    high_mamba_layers = sum(
+        1
+        for module in model.modules()
+        if _is_heavy_checkpoint_layer(module)
+        and getattr(getattr(module, "_gradient_checkpointing_func", None), "_high_max_tokens", 0) > 0
+    )
     extras = ""
     if direct_max_tokens > 0:
         extras += f", direct_max_tokens={direct_max_tokens}"
     if selective_max_tokens > 0 and selective_layers > 0:
         extras += f", selective_max_tokens={selective_max_tokens} ({selective_layers}/{scoped} layers)"
     if high_max_tokens > 0 and high_layers > 0:
-        extras += f", high_max_tokens={high_max_tokens} ({high_layers}/{scoped} layers)"
+        mamba_note = f", {high_mamba_layers} mamba" if high_mamba_layers > 0 else ""
+        extras += f", high_max_tokens={high_max_tokens} ({high_layers}/{scoped} layers{mamba_note})"
     logger.info(
         f"Gradient checkpointing enabled on {scoped} modules "
         f"(kwargs={kwargs}, every_n_layers={every_n_layers}{extras})"

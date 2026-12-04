@@ -24,6 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_flag, env_int
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -43,8 +44,22 @@ logger = logging.getLogger(__name__)
 
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
-# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
+# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound. On CUDA, 4 layers per unit halves
+# AllGather/ReduceScatter/chunk_cat launches with zero extra HBM under ZeRO-2.
 LAYERS_PER_UNIT = 2
+_CUDA_LAYERS_PER_UNIT = 4
+
+
+class _ForwardOnlyPrefetchList(list):
+    """Forward-prefetch target list that yields nothing during backward (reentrant ``__call__`` recompute).
+
+    Without this guard, a reentrant checkpoint wrapping ``layer.__call__`` re-enters ``state._pre_forward`` during
+    backward with ``_training_state == IDLE`` and would re-unshard an already-resharded later unit."""
+
+    def __iter__(self):
+        if is_bw():
+            return iter(())
+        return super().__iter__()
 
 
 class IdentityParamSet:
@@ -218,8 +233,15 @@ def _layer_units(
     return units
 
 
-def layers_per_shard_group(reshard_after_forward: bool) -> int:
-    return 1 if reshard_after_forward else LAYERS_PER_UNIT
+def layers_per_shard_group(reshard_after_forward: bool, *, device_type: str | None = None) -> int:
+    if reshard_after_forward:
+        return 1
+    override = env_int("HALO_FSDP_LAYERS_PER_UNIT", None)
+    if override is not None and override > 0:
+        return override
+    if device_type is not None:
+        return _CUDA_LAYERS_PER_UNIT if device_type == "cuda" else LAYERS_PER_UNIT
+    return _CUDA_LAYERS_PER_UNIT if torch.cuda.is_available() else LAYERS_PER_UNIT
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
@@ -374,11 +396,16 @@ def apply_fsdp2_per_layer(
         layers = trunk if head is None else [*trunk, head]
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
-        per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
+        per_unit = (
+            layers_per_shard_group(reshard_after_forward, device_type=getattr(dp_mesh, "device_type", None))
+            if layers_per_unit is None
+            else layers_per_unit
+        )
         layer_calls = module_calls(model)
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
             units.append([len(trunk)])
+        unit_roots: list[nn.Module] = []
         for unit in units:
             unit_layers = [layers[index] for index in unit]
             for index in unit:
@@ -388,10 +415,21 @@ def apply_fsdp2_per_layer(
             _shard(*unit_layers, reserved=root_reserved)
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
+            unit_roots.append(unit_layers[0])
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        if env_flag("HALO_FSDP_EXPLICIT_PREFETCH", True) and len(unit_roots) > 1:
+            for i in range(len(unit_roots) - 1):
+                if hasattr(unit_roots[i], "set_modules_to_forward_prefetch"):
+                    unit_roots[i].set_modules_to_forward_prefetch([unit_roots[i + 1]])
+                    if hasattr(unit_roots[i], "_get_fsdp_state"):
+                        state = unit_roots[i]._get_fsdp_state()
+                        state._states_to_forward_prefetch = _ForwardOnlyPrefetchList(state._states_to_forward_prefetch)
+            for i in range(1, len(unit_roots)):
+                if hasattr(unit_roots[i], "set_modules_to_backward_prefetch"):
+                    unit_roots[i].set_modules_to_backward_prefetch([unit_roots[i - 1]])
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():
@@ -433,7 +471,10 @@ def _apply_fsdp2(
         logger.info(f"    - DP group size: {dp_mesh.size()}")
         logger.info(f"    - Mixed precision: {mp_policy.param_dtype}")
         logger.info(f"    - reshard_after_forward: {reshard_after_forward}")
-        logger.info(f"    - Decoder layers per shard group: {layers_per_shard_group(reshard_after_forward)}")
+        logger.info(
+            f"    - Decoder layers per shard group: "
+            f"{layers_per_shard_group(reshard_after_forward, device_type=getattr(dp_mesh, 'device_type', None))}"
+        )
         if not mp_policy.cast_forward_inputs:
             logger.info("    - cast_forward_inputs: False (model maintains an fp32 inter-layer residual)")
         if ignored_params:

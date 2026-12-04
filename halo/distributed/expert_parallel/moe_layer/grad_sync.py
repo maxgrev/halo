@@ -13,10 +13,13 @@ from accelerate.state import GradientState
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.grad_reduce import reduce_grad
-from halo.env import env_flag
+from halo.env import env_flag, env_positive_int
 
-# In-flight per-layer coalesced DP-average reductions: (work, flat_buf, params, divisor).
+# In-flight coalesced DP-average reductions: (work, flat_buf, params, divisor).
 _PENDING_DP_GRAD_REDUCTIONS: list[tuple[Any, torch.Tensor, list[torch.nn.Parameter], int]] = []
+# Open multi-layer buckets waiting to hit ``ep_grad_sync_bucket_layers()`` or end-of-backward flush.
+# Keyed by (id(group), divisor, fp32, device) -> [group, layer_count, params, param_ids].
+_READY_BUCKETS: dict[tuple[int, int, bool, torch.device], list[Any]] = {}
 # Layers with partially accumulated slots that did not yet launch (straggler safety net).
 _PENDING_LAYERS: list[Any] = []
 # Outer backward GraphTask id with an armed flush callback (spans reentrant checkpoint blocks).
@@ -28,6 +31,11 @@ _FLUSH_CALLBACK_QUEUED: bool = False
 def ep_async_dp_grad_sync_enabled() -> bool:
     """Coalesce each EP layer's DP-averaged router/replicated grads into one ``async_op=True`` all-reduce."""
     return env_flag("HALO_EP_ASYNC_DP_GRAD_SYNC", True)
+
+
+def ep_grad_sync_bucket_layers() -> int:
+    """Number of completed MoE layers to coalesce into one async DP-average all-reduce (1 = per-layer)."""
+    return env_positive_int("HALO_EP_GRAD_SYNC_BUCKET_LAYERS", 4)
 
 
 def should_sync_gradients() -> bool:
@@ -47,36 +55,99 @@ def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], 
     return router_grad_hook
 
 
-def _scatter_reduced_buffer(
-    work: Any, flat_buf: torch.Tensor, params: list[torch.nn.Parameter], divisor: int
-) -> None:
+def _scatter_reduced_buffer(work: Any, flat_buf: torch.Tensor, params: list[torch.nn.Parameter], divisor: int) -> None:
     if work is not None:
         work.wait()
     if divisor != 1:
         flat_buf.mul_(1.0 / divisor)
+    buf_dtype = flat_buf.dtype
+    same_dtype_dst: list[torch.Tensor] = []
+    same_dtype_src: list[torch.Tensor] = []
     offset = 0
     for param in params:
         grad = param.grad
         n = param.numel()
         if grad is not None:
-            grad.copy_(flat_buf[offset : offset + n].view_as(grad))
+            src = flat_buf[offset : offset + n].view_as(grad)
+            if grad.dtype == buf_dtype:
+                same_dtype_dst.append(grad)
+                same_dtype_src.append(src)
+            else:
+                grad.copy_(src)
         offset += n
+    if same_dtype_dst:
+        if len(same_dtype_dst) == 1:
+            same_dtype_dst[0].copy_(same_dtype_src[0])
+        else:
+            torch._foreach_copy_(same_dtype_dst, same_dtype_src)
+
+
+def _launch_dp_grad_bucket(
+    params: list[torch.nn.Parameter],
+    *,
+    divisor: int,
+    group: Any,
+    fp32: bool,
+) -> None:
+    ready_params = [p for p in params if p.grad is not None]
+    if not ready_params:
+        return
+    flat_buf = torch.cat([(p.grad.detach().float() if fp32 else p.grad.detach()).reshape(-1) for p in ready_params])
+    work = dist.all_reduce(flat_buf, op=dist.ReduceOp.SUM, group=group, async_op=True)
+    _PENDING_DP_GRAD_REDUCTIONS.append((work, flat_buf, ready_params, divisor))
+
+
+def _enqueue_completed_layer_params(
+    params: list[torch.nn.Parameter],
+    *,
+    divisor: int,
+    group: Any,
+    fp32: bool,
+) -> None:
+    ready_params = [p for p in params if p.grad is not None]
+    if not ready_params:
+        return
+    bucket_layers = ep_grad_sync_bucket_layers()
+    if bucket_layers <= 1:
+        _launch_dp_grad_bucket(ready_params, divisor=divisor, group=group, fp32=fp32)
+        return
+    key = (id(group), divisor, fp32, ready_params[0].grad.device)
+    bucket = _READY_BUCKETS.get(key)
+    new_ids = {id(p) for p in ready_params}
+    if bucket is not None and not bucket[3].isdisjoint(new_ids):
+        # Same parameter fired again (e.g. multi-segment recompute): flush the open bucket before re-queuing.
+        _READY_BUCKETS.pop(key, None)
+        _launch_dp_grad_bucket(bucket[2], divisor=divisor, group=bucket[0], fp32=fp32)
+        bucket = None
+    if bucket is None:
+        bucket = [group, 0, [], set()]
+        _READY_BUCKETS[key] = bucket
+    bucket[1] += 1
+    bucket[2].extend(ready_params)
+    bucket[3].update(new_ids)
+    if bucket[1] >= bucket_layers:
+        _READY_BUCKETS.pop(key, None)
+        _launch_dp_grad_bucket(bucket[2], divisor=divisor, group=bucket[0], fp32=fp32)
+
+
+def _flush_ready_buckets() -> None:
+    if not _READY_BUCKETS:
+        return
+    buckets = list(_READY_BUCKETS.items())
+    _READY_BUCKETS.clear()
+    for (_group_id, divisor, fp32, _device), (group, _layer_count, params, _param_ids) in buckets:
+        _launch_dp_grad_bucket(params, divisor=divisor, group=group, fp32=fp32)
 
 
 def flush_pending_dp_average_grads(
     ep_layers: Iterable[Any] | None = None,
     ep_config: EPConfig | None = None,
 ) -> None:
-    """Wait on all in-flight per-layer DP-average reductions, scale by ``1 / divisor``, and scatter back into
-    ``param.grad``. Also flushes any partial-layer stragglers whose slots did not all fire. Idempotent."""
+    """Wait on all in-flight DP-average reductions, scale by ``1 / divisor``, and scatter back into
+    ``param.grad``. Also flushes any open layer buckets and partial-layer stragglers whose slots did not all fire.
+    Idempotent."""
     global _OUTER_FLUSH_TASK_ID, _FLUSH_CALLBACK_QUEUED
     try:
-        if _PENDING_DP_GRAD_REDUCTIONS:
-            pending = list(_PENDING_DP_GRAD_REDUCTIONS)
-            _PENDING_DP_GRAD_REDUCTIONS.clear()
-            for work, flat_buf, params, divisor in pending:
-                _scatter_reduced_buffer(work, flat_buf, params, divisor)
-
         candidates: list[Any] = list(_PENDING_LAYERS)
         _PENDING_LAYERS.clear()
         if ep_layers is not None:
@@ -86,7 +157,6 @@ def flush_pending_dp_average_grads(
                     candidates.append(layer)
                     seen.add(id(layer))
 
-        stragglers: list[tuple[Any, torch.Tensor, list[torch.nn.Parameter], int]] = []
         for layer in candidates:
             ready_slots = getattr(layer, "_dp_avg_ready_slots", None)
             if not ready_slots:
@@ -101,14 +171,20 @@ def flush_pending_dp_average_grads(
             cfg = getattr(layer, "ep_config", ep_config)
             if cfg is None:
                 continue
-            divisor, group, fp32 = cfg.stage_world_size, cfg.dp_scope_group, cfg.fp32_grad_reduce
-            flat_buf = torch.cat(
-                [(p.grad.detach().float() if fp32 else p.grad.detach()).reshape(-1) for p in ready_params]
+            _enqueue_completed_layer_params(
+                ready_params,
+                divisor=cfg.stage_world_size,
+                group=cfg.dp_scope_group,
+                fp32=cfg.fp32_grad_reduce,
             )
-            work = dist.all_reduce(flat_buf, op=dist.ReduceOp.SUM, group=group, async_op=True)
-            stragglers.append((work, flat_buf, ready_params, divisor))
-        for work, flat_buf, params, divisor in stragglers:
-            _scatter_reduced_buffer(work, flat_buf, params, divisor)
+
+        _flush_ready_buckets()
+
+        if _PENDING_DP_GRAD_REDUCTIONS:
+            pending = list(_PENDING_DP_GRAD_REDUCTIONS)
+            _PENDING_DP_GRAD_REDUCTIONS.clear()
+            for work, flat_buf, params, divisor in pending:
+                _scatter_reduced_buffer(work, flat_buf, params, divisor)
     finally:
         _OUTER_FLUSH_TASK_ID = None
         _FLUSH_CALLBACK_QUEUED = False
@@ -125,7 +201,7 @@ def _arm_outer_flush_callback() -> None:
     global _OUTER_FLUSH_TASK_ID
     task_id = torch._C._current_graph_task_id()
     if task_id == -1:
-        if not _PENDING_DP_GRAD_REDUCTIONS and not _PENDING_LAYERS:
+        if not _PENDING_DP_GRAD_REDUCTIONS and not _PENDING_LAYERS and not _READY_BUCKETS:
             _OUTER_FLUSH_TASK_ID = None
         return
     if task_id != _OUTER_FLUSH_TASK_ID:
@@ -208,11 +284,7 @@ class EPGradSyncMixin:
                     _ensure_flush_callback_queued()
                     if len(self._dp_avg_ready_slots) == len(trainable):
                         self._dp_avg_ready_slots.clear()
-                        flat_buf = torch.cat(
-                            [(tp.grad.detach().float() if fp32 else tp.grad.detach()).reshape(-1) for tp in trainable]
-                        )
-                        work = dist.all_reduce(flat_buf, op=dist.ReduceOp.SUM, group=group, async_op=True)
-                        _PENDING_DP_GRAD_REDUCTIONS.append((work, flat_buf, trainable, divisor))
+                        _enqueue_completed_layer_params(trainable, divisor=divisor, group=group, fp32=fp32)
                     elif not any(layer is self for layer in _PENDING_LAYERS):
                         _PENDING_LAYERS.append(self)
 
