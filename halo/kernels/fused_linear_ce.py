@@ -803,7 +803,16 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
         )
         active_rows = k_aligned if use_compaction else n_rows
         multi_chunk = active_rows > slab_rows
-        use_fp32_dweight = compute_dtype == torch.float16 or (multi_chunk and compute_dtype == torch.bfloat16)
+        bf16_addmm_ok = (
+            device.type == "cuda"
+            and compute_dtype == torch.bfloat16
+            and slab_rows >= 4096
+            and multi_chunk
+            and env_flag("HALO_FLCE_BF16_ADDMM", True)
+        )
+        use_fp32_dweight = compute_dtype == torch.float16 or (
+            multi_chunk and compute_dtype == torch.bfloat16 and not bf16_addmm_ok
+        )
         use_triton = _HAS_TRITON and device.type == "cuda"
 
         if need_d_weight:

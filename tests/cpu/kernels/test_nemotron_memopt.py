@@ -726,8 +726,8 @@ def test_wave5e_memopt_ffn_and_unpermute_cpu_parity_and_allow_nonlocal_sort(monk
 
 
 def test_wave5f_mamba_memopt_mode_resolution(monkeypatch):
-    """Wave 5F: tiered Mamba-2 memopt selects 'full' <=16k, Mode A on last 5 layers (or 23 on B200) >16k, and Mode B
-    on bottom layers on <170 GiB GPUs."""
+    """Wave 5F.1: tiered Mamba-2 memopt selects 'full' <=16k, all Mode B on <170 GiB H200 >16k, and all Mode A on
+    >=170 GiB B200 >16k (with env override)."""
     from halo.kernels.nemotron_mamba_memopt import (
         nemotron_mamba_memopt_enabled,
         resolve_mamba_memopt_mode,
@@ -741,16 +741,225 @@ def test_wave5f_mamba_memopt_mode_resolution(monkeypatch):
     dev = torch.device("cpu")
     assert resolve_mamba_memopt_mode(4096, 10, dev, vram_gib_override=141.0) == "full"
     assert resolve_mamba_memopt_mode(16384, 10, dev, vram_gib_override=141.0) == "full"
-    # H200 (141 GiB) @ 49k: last 5 layers (rank_from_top 0..4) -> Mode A, bottom 18 (5..22) -> Mode B.
+    # H200 (141 GiB) @ 49k: all 23 layers default to Mode B (recompute_proj_conv_norm).
+    assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
+    assert resolve_mamba_memopt_mode(49152, 4, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
+    assert resolve_mamba_memopt_mode(49152, 22, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
+    # B200 (180 GiB) @ 49k: all 23 layers -> Mode A (recompute_conv_norm).
+    assert resolve_mamba_memopt_mode(49152, 22, dev, vram_gib_override=180.0) == "recompute_conv_norm"
+    # Env override to 5 restores Mode A on last 5 layers on H200.
+    monkeypatch.setenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", "5")
     assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=141.0) == "recompute_conv_norm"
     assert resolve_mamba_memopt_mode(49152, 4, dev, vram_gib_override=141.0) == "recompute_conv_norm"
     assert resolve_mamba_memopt_mode(49152, 5, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
-    assert resolve_mamba_memopt_mode(49152, 22, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
-    # B200 (180 GiB) @ 49k: all 23 layers -> Mode A.
-    assert resolve_mamba_memopt_mode(49152, 22, dev, vram_gib_override=180.0) == "recompute_conv_norm"
-    # Env override to 0 forces all layers to Mode B.
-    monkeypatch.setenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", "0")
-    assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
+
+
+def test_wave5f1_triton_fast_launch_cache_and_const_stripping(monkeypatch):
+    """Wave 5F.1: ``fast_launch`` caches compiled handles, strips Triton ``== 1`` constants, and respects kill switch."""
+    from halo.kernels import triton_launch as tl_mod
+
+    tl_mod.clear_triton_fast_launch_cache()
+    tl_mod.reset_triton_fast_launch_hits()
+
+    assert tl_mod.int_spec_key(1) == 1
+    assert tl_mod.int_spec_key(16) == 16
+    assert tl_mod.int_spec_key(17) == 0
+    assert tl_mod.int_spec_mask((1, 16, 7)) == (1 | (2 << 2) | (0 << 4))
+
+    t0 = torch.empty(16, dtype=torch.float32)
+    mask = tl_mod.tensor_spec_mask((t0,))
+    assert mask in (0, 1)
+
+    run_calls: list[tuple] = []
+    compile_calls: list[tuple] = []
+
+    class _FakeCompiled:
+        def __init__(self, constants: dict, signature: dict | None = None):
+            self.function = "fn_handle"
+            self.packed_metadata = "packed_meta"
+            self.src = SimpleNamespace(constants=constants, signature=signature)
+
+        def _run(self, *args):
+            run_calls.append(args)
+            return "ran"
+
+    class _FakeJIT:
+        def __init__(self, constants: dict, signature: dict | None = None):
+            self._constants = constants
+            self._signature = signature
+            self.params = [
+                SimpleNamespace(name="x_ptr", do_not_specialize=False),
+                SimpleNamespace(name="stride_seq_t", do_not_specialize=False),
+                SimpleNamespace(name="T", do_not_specialize=True),
+            ]
+
+        def __getitem__(self, grid):
+            def _launcher(*args, **kwargs):
+                compile_calls.append((grid, args, kwargs))
+                return _FakeCompiled(self._constants, self._signature)
+
+            return _launcher
+
+    monkeypatch.setattr(tl_mod, "_GET_RAW_STREAM", lambda dev_idx: 12345 + dev_idx)
+    monkeypatch.delenv("HALO_TRITON_FAST_LAUNCH", raising=False)
+
+    # Case 1: first call compiles & caches; second call with matching specialization key hits _run with all runtime_args.
+    jit_const = _FakeJIT(constants={(1,): 1, (3,): 64})
+    res1 = tl_mod.fast_launch(jit_const, ("k1", tl_mod.int_spec_mask((1,))), (4, 2), (t0, 1, 1), {"BLOCK": 64}, dev_idx=0)
+    assert res1 is not None
+    assert len(compile_calls) == 1 and len(run_calls) == 0
+    assert tl_mod.get_triton_fast_launch_stats()["misses"] == 1
+    assert tl_mod.get_triton_fast_launch_stats()["hits"] == 0
+
+    res2 = tl_mod.fast_launch(jit_const, ("k1", tl_mod.int_spec_mask((1,))), (8, 2), (t0, 1, 99), {"BLOCK": 64}, dev_idx=0)
+    assert res2 == "ran"
+    assert len(compile_calls) == 1 and len(run_calls) == 1
+    assert tl_mod.get_triton_fast_launch_hits() == 1
+    # Triton 3.6's C launcher parses all non-constexpr runtime_args in Python, including == 1 specialized ints.
+    assert run_calls[0][:9] == (8, 2, 1, 12345, "fn_handle", "packed_meta", None, None, None)
+    assert run_calls[0][9:] == (t0, 1, 99)
+
+    # Case 1b: different int_spec_mask (16 vs 1) compiles a distinct cached specialization entry.
+    tl_mod.fast_launch(jit_const, ("k1", tl_mod.int_spec_mask((16,))), (4, 1), (t0, 16, 7), {"BLOCK": 64}, dev_idx=0)
+    tl_mod.fast_launch(jit_const, ("k1", tl_mod.int_spec_mask((16,))), (4, 1), (t0, 16, 13), {"BLOCK": 64}, dev_idx=0)
+    assert len(compile_calls) == 2 and len(run_calls) == 2
+    assert run_calls[-1][9:] == (t0, 16, 13)
+
+    # Case 2: kill switch HALO_TRITON_FAST_LAUNCH=0 bypasses cache.
+    with env_pinned("HALO_TRITON_FAST_LAUNCH", "0"):
+        tl_mod.fast_launch(jit_const, ("k1", tl_mod.int_spec_mask((1,))), (4, 2), (t0, 1, 1), {"BLOCK": 64}, dev_idx=0)
+    assert len(compile_calls) == 3 and len(run_calls) == 2
+    tl_mod.clear_triton_fast_launch_cache()
+
+
+def test_wave5f1_fsdp_later_pre_forward_fast_check(monkeypatch):
+    """Wave 5F.1: ``later_pre_forward`` skips ``_apply_to_tensors`` when inputs already match ``param_dtype``."""
+    from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
+
+    from halo.distributed import fsdp as fsdp_mod
+
+    class _DummyGroup:
+        def __init__(self):
+            self.is_unsharded = True
+            self.unshard_calls = 0
+
+        def unshard(self):
+            self.unshard_calls += 1
+
+        def wait_for_unshard(self):
+            pass
+
+    class _DummyHandle:
+        def remove(self):
+            pass
+
+    class _DummyMod(nn.Module):
+        def __init__(self, state):
+            super().__init__()
+            self._state = state
+
+        def _get_fsdp_state(self):
+            return self._state
+
+    group = _DummyGroup()
+    state = SimpleNamespace(
+        _fsdp_param_group=group,
+        _pre_forward_hook_handle=_DummyHandle(),
+        _mp_policy=SimpleNamespace(cast_forward_inputs=True, param_dtype=torch.bfloat16),
+        _training_state=TrainingState.FORWARD,
+        _pre_forward=lambda m, a, k: (a, k),
+        _post_forward=lambda m, a, o: o,
+    )
+    first, second = _DummyMod(state), _DummyMod(state)
+    fsdp_mod._install_unit_hooks([first, second])
+    later_hook = next(iter(second._forward_pre_hooks.values()))
+
+    apply_calls = 0
+    orig_apply = fsdp_mod._apply_to_tensors
+
+    def _counting_apply(fn, container):
+        nonlocal apply_calls
+        apply_calls += 1
+        return orig_apply(fn, container)
+
+    monkeypatch.setattr(fsdp_mod, "_apply_to_tensors", _counting_apply)
+
+    # Matching BF16 + int64 + None + bool -> skips _apply_to_tensors completely.
+    bf16_x = torch.randn(2, 4, dtype=torch.bfloat16)
+    pos = torch.arange(4, dtype=torch.long)
+    out_a, out_k = later_hook(
+        second,
+        (bf16_x,),
+        {"attention_mask": None, "position_ids": pos, "use_cache": False, "_halo_prev_residual": bf16_x},
+    )
+    assert apply_calls == 0
+    assert out_a[0].dtype == torch.bfloat16
+
+    # Float32 tensor -> triggers _apply_to_tensors and casts to BF16.
+    fp32_x = torch.randn(2, 4, dtype=torch.float32)
+    out_a2, _ = later_hook(second, (fp32_x,), {"attention_mask": None})
+    assert apply_calls == 2
+    assert out_a2[0].dtype == torch.bfloat16
+
+    # Nested container -> falls back to _apply_to_tensors and casts inner float32 tensor.
+    out_a3, out_k3 = later_hook(second, (bf16_x,), {"nested": [fp32_x]})
+    assert apply_calls == 4
+    assert out_k3["nested"][0].dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("exclude_last_slot", [False, True])
+def test_wave5f1_balancing_callback_vectorized_parity(exclude_last_slot):
+    """Wave 5F.1: vectorized ``BalancingBiasCallback`` matches scalar bias updates, live ``_run_counts``, and resume."""
+    from halo.callbacks.balancing import _DISCARD_SLOT_BIAS, BalancingBiasCallback
+
+    class _FakeRouter(nn.Module):
+        def __init__(self, width: int):
+            super().__init__()
+            self.register_buffer("balancing_biases", torch.zeros(width, dtype=torch.float32))
+            self.expert_load_counter: torch.Tensor | None = None
+            self.balancing_active = False
+
+    class _FakeModel(nn.Module):
+        def __init__(self, n_layers: int, width: int):
+            super().__init__()
+            self.routers = nn.ModuleList([_FakeRouter(width) for _ in range(n_layers)])
+
+    width = 9 if exclude_last_slot else 8
+    model = _FakeModel(4, width)
+    cb = BalancingBiasCallback(update_rate=1e-2, exclude_last_slot=exclude_last_slot, log_every_n_steps=1)
+    cb.on_train_begin(None, SimpleNamespace(global_step=0), None, model=model)
+
+    torch.manual_seed(99)
+    step1_counts = [torch.randint(0, 50, (width,), dtype=torch.float32) for _ in range(4)]
+    step2_counts = [torch.randint(0, 50, (width,), dtype=torch.float32) for _ in range(4)]
+
+    expected_biases = [torch.zeros(width, dtype=torch.float32) for _ in range(4)]
+    for step_idx, sc in enumerate((step1_counts, step2_counts), start=1):
+        for r, c in zip(model.routers, sc, strict=True):
+            r.expert_load_counter = c.clone()
+        cb.on_step_end(None, SimpleNamespace(global_step=step_idx), None, model=model)
+        for idx, c in enumerate(sc):
+            real = c[:-1] if exclude_last_slot else c
+            upd = 1e-2 * torch.sign(real.mean() - real)
+            if exclude_last_slot:
+                expected_biases[idx][:-1].add_(upd)
+                expected_biases[idx][-1] = _DISCARD_SLOT_BIAS
+            else:
+                expected_biases[idx].add_(upd)
+            torch.testing.assert_close(model.routers[idx].balancing_biases, expected_biases[idx], atol=0.0, rtol=0.0)
+            assert float(model.routers[idx].expert_load_counter.sum()) == 0.0
+
+    # Live _run_counts views stay exact int64 totals across steps.
+    expected_totals = [(c1 + c2).round().to(torch.int64).tolist() for c1, c2 in zip(step1_counts, step2_counts, strict=True)]
+    assert [t.tolist() for t in cb._run_counts] == expected_totals
+    assert all(t.dtype == torch.int64 for t in cb._run_counts)
+    rec = cb.run_counts_record(2, token_replicas=1)
+    assert rec is not None and rec["counts"] == expected_totals
+
+    # restore_run_counts resets _run_counts_tensor cleanly.
+    cb.restore_run_counts(rec)
+    assert cb._run_counts_tensor is None
+    assert cb._run_counts == []
 
 
 if __name__ == "__main__":

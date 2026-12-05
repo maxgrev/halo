@@ -10,6 +10,7 @@ import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map, moe_fused_wire_pad_enabled
+from halo.kernels.triton_launch import fast_launch, int_spec_mask, tensor_spec_mask
 
 _UNSORT_WEIGHTS_BWD_HITS = 0
 
@@ -68,28 +69,37 @@ def _histogram_kernel(
     tl.store(hist_ptr + tl.program_id(0).to(tl.int64) * E_PAD + tl.arange(0, E_PAD), counts)
 
 
-@triton.jit(do_not_specialize=["n_blocks", "n_valid"])
+@triton.jit(do_not_specialize=["n_blocks", "n_valid", "n_rows"])
 def _scan_kernel(
     hist_ptr,
     offs_ptr,
     shift_ptr,
     ok_ptr,
+    active_rows_ptr,
     n_blocks,
     n_local,
     n_valid,
+    n_rows,
     E_PAD: tl.constexpr,
     CHUNK: tl.constexpr,
+    ROWS: tl.constexpr = 1,
     ALLOW_CAP_BOUND: tl.constexpr = False,
+    TRACK_ACTIVE_ROWS: tl.constexpr = False,
 ):
     # offs[e] = the end of expert e's group, its slots and every lower expert's summed over the blocks.
     # shift[b, e] = where block b's first expert-e slot lands, minus that slot's position in the block's sorted order.
     # ok = the local slots match n_valid (or <= n_valid under fixed-capacity async dispatch).
     e = tl.arange(0, E_PAD)
     totals = tl.zeros((E_PAD,), dtype=tl.int32)
+    max_blk = tl.full((), -1, dtype=tl.int32)
     for b0 in range(0, n_blocks, CHUNK):
         b = b0 + tl.arange(0, CHUNK)
         h = tl.load(hist_ptr + b[:, None] * E_PAD + e[None, :], mask=(b < n_blocks)[:, None], other=0)
         totals += tl.sum(h, axis=0)
+        if TRACK_ACTIVE_ROWS:
+            has_any = (tl.sum(h, axis=1) > 0) & (b < n_blocks)
+            blk_max = tl.max(tl.where(has_any, b, -1), axis=0)
+            max_blk = tl.maximum(max_blk, blk_max)
     end = tl.cumsum(totals, axis=0)
     tl.store(offs_ptr + e, end, mask=e < n_local)
     running = end - totals
@@ -105,6 +115,13 @@ def _scan_kernel(
     total_valid = tl.sum(totals, axis=0)
     ok_val = (total_valid <= n_valid) if ALLOW_CAP_BOUND else (total_valid == n_valid)
     tl.store(ok_ptr, ok_val.to(tl.int32))
+    if TRACK_ACTIVE_ROWS:
+        active_rows = tl.where(
+            max_blk >= 0,
+            tl.minimum((max_blk.to(tl.int64) + 1) * ROWS, n_rows.to(tl.int64)),
+            0,
+        )
+        tl.store(active_rows_ptr, active_rows.to(tl.int32))
 
 
 @triton.jit(do_not_specialize=["n_rows", "n_valid"])
@@ -117,6 +134,7 @@ def _place_kernel(
     sorted_weight_ptr,
     sorted_expert_ptr,
     inv_map_ptr,
+    active_rows_ptr,
     n_rows,
     n_local,
     n_valid,
@@ -125,9 +143,14 @@ def _place_kernel(
     ROWS: tl.constexpr,
     E_PAD: tl.constexpr,
     LANE_BITS: tl.constexpr,
+    HAS_ACTIVE_ROWS: tl.constexpr = False,
 ):
-    lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
     pid = tl.program_id(0).to(tl.int64)
+    if HAS_ACTIVE_ROWS:
+        active_rows = tl.load(active_rows_ptr).to(tl.int64)
+        if pid * ROWS >= active_rows:
+            return
+    lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
     # The block's slots by expert, in slot order within one: (expert, lane) packed in one int64 and sorted, the
     # non-local slots keyed past every expert. A sorted lane's position is its index ``lane``.
     key = tl.where(local, expert, n_local).to(tl.int64)
@@ -155,15 +178,24 @@ def _unsort_weights_bwd_kernel(
     sorted_grad_ptr,
     dest_ptr,
     grad_out_ptr,
+    active_rows_ptr,
     n_slots,
     n_valid,
     BLOCK: tl.constexpr,
+    TOP_K: tl.constexpr = 1,
+    HAS_ACTIVE_ROWS: tl.constexpr = False,
 ):
-    """Gather each routing slot's weight gradient from ``sorted_grad_ptr[dest[idx]]``, zeroing sentinel slots."""
+    """Gather each routing slot's weight gradient from ``sorted_grad_ptr[dest[idx]]``, zeroing sentinel/inactive slots."""
     idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     in_range = idx < n_slots
-    d = tl.load(dest_ptr + idx, mask=in_range, other=n_valid).to(tl.int64)
-    val = tl.load(sorted_grad_ptr + d, mask=in_range & (d >= 0) & (d < n_valid), other=0.0)
+    if HAS_ACTIVE_ROWS:
+        active_slots = tl.load(active_rows_ptr).to(tl.int64) * TOP_K
+        in_active = in_range & (idx < active_slots)
+        d = tl.load(dest_ptr + idx, mask=in_active, other=n_valid).to(tl.int64)
+        val = tl.load(sorted_grad_ptr + d, mask=in_active & (d >= 0) & (d < n_valid), other=0.0)
+    else:
+        d = tl.load(dest_ptr + idx, mask=in_range, other=n_valid).to(tl.int64)
+        val = tl.load(sorted_grad_ptr + d, mask=in_range & (d >= 0) & (d < n_valid), other=0.0)
     tl.store(grad_out_ptr + idx, val, mask=in_range)
 
 
@@ -175,66 +207,141 @@ def counting_sort_forward_cuda(
     *,
     allow_nonlocal: bool = False,
     zero_init_token_idx: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    out_weight_dtype: torch.dtype | None = None,
+    return_active_rows: bool = False,
+):
     """Run the 3-launch CUDA counting sort without creating an autograd node.
 
-    Returns ``(sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest)``.
+    Returns ``(sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest)``, or a 7-tuple appending
+    ``active_rows`` (1-element int32 GPU tensor upper-bounding active received rows) when ``return_active_rows=True``.
     """
     n_rows, top_k = experts.shape
     device = experts.device
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     k_pad = triton.next_power_of_2(top_k)
     rows = _BLOCK_SLOTS // k_pad
     e_pad = triton.next_power_of_2(num_local_experts)
     n_blocks = triton.cdiv(n_rows, rows)
     fixed_cap = counts is None and bool(allow_nonlocal)
     n_valid = n_rows * top_k if counts is None else sum(counts)
-    experts, weights = experts.contiguous(), weights.contiguous()
+    if not experts.is_contiguous():
+        experts = experts.contiguous()
+    if not weights.is_contiguous():
+        weights = weights.contiguous()
     hist = torch.empty((n_blocks, e_pad), dtype=torch.int32, device=device)
     shift = torch.empty_like(hist)
     offs = torch.empty(num_local_experts, dtype=torch.int32, device=device)
     ok = torch.empty(1, dtype=torch.int32, device=device)
+    track_active = bool(return_active_rows)
+    active_rows = torch.empty(1, dtype=torch.int32, device=device) if track_active else ok
     dest = torch.empty(n_rows * top_k, dtype=torch.int32, device=device)
     sorted_token_idx = (
         torch.zeros(n_valid, dtype=torch.long, device=device)
         if (fixed_cap and zero_init_token_idx)
         else torch.empty(n_valid, dtype=torch.long, device=device)
     )
-    sorted_weights = torch.empty(n_valid, dtype=weights.dtype, device=device)
+    sw_dtype = out_weight_dtype if out_weight_dtype is not None else weights.dtype
+    sorted_weights = torch.empty(n_valid, dtype=sw_dtype, device=device)
     sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
     inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
     block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-    _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
-    _scan_kernel[(1,)](
-        hist,
-        offs,
-        shift,
-        ok,
-        n_blocks,
-        num_local_experts,
-        n_valid,
-        E_PAD=e_pad,
-        CHUNK=max(1, _SCAN_TILE // e_pad),
-        ALLOW_CAP_BOUND=fixed_cap,
+    n_local_spec = int_spec_mask((num_local_experts,))
+    if n_blocks > 0:
+        fast_launch(
+            _histogram_kernel,
+            (
+                experts.dtype,
+                top_k,
+                k_pad,
+                rows,
+                e_pad,
+                n_local_spec,
+                tensor_spec_mask((experts, hist)),
+            ),
+            (n_blocks,),
+            (experts, hist, n_rows, num_local_experts),
+            block,
+            dev_idx=dev_idx,
+        )
+    scan_chunk = max(1, _SCAN_TILE // e_pad)
+    fast_launch(
+        _scan_kernel,
+        (
+            e_pad,
+            scan_chunk,
+            rows,
+            fixed_cap,
+            track_active,
+            n_local_spec,
+            tensor_spec_mask((hist, offs, shift, ok, active_rows)),
+        ),
+        (1,),
+        (hist, offs, shift, ok, active_rows, n_blocks, num_local_experts, n_valid, n_rows),
+        {
+            "E_PAD": e_pad,
+            "CHUNK": scan_chunk,
+            "ROWS": rows,
+            "ALLOW_CAP_BOUND": fixed_cap,
+            "TRACK_ACTIVE_ROWS": track_active,
+        },
+        dev_idx=dev_idx,
     )
     # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
-    torch._assert_async(
-        ok, NONLOCAL_EXPERT_ID_MESSAGE if (counts is None and not fixed_cap) else RECEIVE_COUNTS_DISAGREE
-    )
-    _place_kernel[(n_blocks,)](
-        experts,
-        weights,
-        shift,
-        dest,
-        sorted_token_idx,
-        sorted_weights,
-        sorted_expert_ids,
-        inv_map,
-        n_rows,
-        num_local_experts,
-        n_valid,
-        LANE_BITS=_LANE_BITS,
-        **block,
-    )
+    # Under fixed_cap, n_valid == n_rows * top_k >= total_valid always holds by construction.
+    if not fixed_cap:
+        torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
+    if n_blocks > 0:
+        fast_launch(
+            _place_kernel,
+            (
+                experts.dtype,
+                weights.dtype,
+                sw_dtype,
+                top_k,
+                k_pad,
+                rows,
+                e_pad,
+                _LANE_BITS,
+                track_active,
+                n_local_spec,
+                tensor_spec_mask(
+                    (
+                        experts,
+                        weights,
+                        shift,
+                        dest,
+                        sorted_token_idx,
+                        sorted_weights,
+                        sorted_expert_ids,
+                        inv_map,
+                        active_rows,
+                    )
+                ),
+            ),
+            (n_blocks,),
+            (
+                experts,
+                weights,
+                shift,
+                dest,
+                sorted_token_idx,
+                sorted_weights,
+                sorted_expert_ids,
+                inv_map,
+                active_rows,
+                n_rows,
+                num_local_experts,
+                n_valid,
+            ),
+            {
+                "LANE_BITS": _LANE_BITS,
+                "HAS_ACTIVE_ROWS": track_active,
+                **block,
+            },
+            dev_idx=dev_idx,
+        )
+    if track_active:
+        return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest, active_rows
     return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest
 
 
@@ -242,21 +349,41 @@ def counting_sort_backward_cuda(
     sorted_weights_grad: torch.Tensor,
     dest: torch.Tensor,
     weights_shape: torch.Size | tuple[int, ...],
+    *,
+    active_rows_ptr: torch.Tensor | None = None,
+    top_k: int = 1,
 ) -> torch.Tensor:
     """Unsort routing weight gradients using the single-launch Triton kernel."""
     if sorted_weights_grad.is_cuda and moe_fused_wire_pad_enabled():
         n_slots = dest.numel()
         grad_out = torch.empty(n_slots, dtype=sorted_weights_grad.dtype, device=sorted_weights_grad.device)
         if n_slots > 0:
-            sorted_grad = sorted_weights_grad.contiguous()
+            sorted_grad = sorted_weights_grad if sorted_weights_grad.is_contiguous() else sorted_weights_grad.contiguous()
+            dest_c = dest if dest.is_contiguous() else dest.contiguous()
             n_valid = sorted_grad.shape[0]
-            _unsort_weights_bwd_kernel[(triton.cdiv(n_slots, _BLOCK_SLOTS),)](
-                sorted_grad,
-                dest.contiguous(),
-                grad_out,
-                n_slots,
-                n_valid,
-                BLOCK=_BLOCK_SLOTS,
+            has_active = active_rows_ptr is not None
+            act_arg = active_rows_ptr if has_active else dest_c
+            dev_idx = sorted_grad.device.index if sorted_grad.device.index is not None else torch.cuda.current_device()
+            fast_launch(
+                _unsort_weights_bwd_kernel,
+                (
+                    sorted_grad.dtype,
+                    dest_c.dtype,
+                    grad_out.dtype,
+                    act_arg.dtype,
+                    _BLOCK_SLOTS,
+                    top_k,
+                    has_active,
+                    tensor_spec_mask((sorted_grad, dest_c, grad_out, act_arg)),
+                ),
+                (triton.cdiv(n_slots, _BLOCK_SLOTS),),
+                (sorted_grad, dest_c, grad_out, act_arg, n_slots, n_valid),
+                {
+                    "BLOCK": _BLOCK_SLOTS,
+                    "TOP_K": top_k,
+                    "HAS_ACTIVE_ROWS": has_active,
+                },
+                dev_idx=dev_idx,
             )
             global _UNSORT_WEIGHTS_BWD_HITS
             _UNSORT_WEIGHTS_BWD_HITS += 1

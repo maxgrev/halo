@@ -15,6 +15,7 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from transformers import masking_utils
+from transformers.modeling_layers import GradientCheckpointingLayer
 
 import halo.models.gradient_checkpointing as _gc_mod
 from halo.env import env_flag
@@ -27,6 +28,7 @@ from halo.kernels.fused_relu2 import (
 from halo.kernels.fused_rmsnorm_residual import fused_add_rmsnorm, fused_rmsnorm, fused_rmsnorm_enabled
 from halo.kernels.nemotron_mamba_memopt import (
     can_use_nemotron_mamba_memopt,
+    nemotron_add_rmsnorm_mamba_memopt_forward,
     nemotron_mamba_memopt_forward,
 )
 from halo.kernels.nemotron_ssd import (
@@ -537,35 +539,33 @@ def _block_can_fuse_residual_norm(mixer_block: nn.Module) -> bool:
     )
 
 
-def _block_will_run_direct(
+def _block_direct_bucket(
     mixer_block: nn.Module,
     hidden_states: torch.Tensor,
     token_cache: dict[tuple[int, int] | None, int],
-) -> bool:
-    """True when ``mixer_block`` will execute directly without wrapping in ``CheckpointFunction``."""
+) -> str | None:
+    """Return the direct-execution bucket name when ``mixer_block`` will run without ``CheckpointFunction``, else ``None``."""
     if not (
         mixer_block.training and getattr(mixer_block, "gradient_checkpointing", False) and torch.is_grad_enabled()
     ):
-        return True
+        return "no_gc"
     if in_backward_pass():
-        return False
+        return None
     if (
         not _gc_mod._is_direct_eligible_tensor(hidden_states)
         or hidden_states.ndim < 2
         or not hidden_states.is_floating_point()
         or hidden_states.shape[-1] <= 0
     ):
-        return False
+        return None
     gc_func = getattr(mixer_block, "_gradient_checkpointing_func", None)
     if gc_func is None or not getattr(gc_func, "_ep_scoped", False):
-        return False
-    max_tok = max(
-        getattr(gc_func, "_direct_max_tokens", 0),
-        getattr(gc_func, "_selective_max_tokens", 0),
-        getattr(gc_func, "_high_max_tokens", 0),
-    )
-    if max_tok <= 0:
-        return False
+        return None
+    direct_max = getattr(gc_func, "_direct_max_tokens", 0)
+    selective_max = getattr(gc_func, "_selective_max_tokens", 0)
+    high_max = getattr(gc_func, "_high_max_tokens", 0)
+    if max(direct_max, selective_max, high_max) <= 0:
+        return None
     token_sync_spec = getattr(gc_func, "_token_sync_spec", None)
     cache_key = (id(token_sync_spec[0]), token_sync_spec[1]) if token_sync_spec is not None else None
     num_tokens = token_cache.get(cache_key)
@@ -573,7 +573,22 @@ def _block_will_run_direct(
         local_tokens = hidden_states.numel() // hidden_states.shape[-1]
         num_tokens = _gc_mod._resolve_rank_uniform_tokens(local_tokens, hidden_states.device, token_sync_spec)
         token_cache[cache_key] = num_tokens
-    return num_tokens <= max_tok
+    if direct_max > 0 and num_tokens <= direct_max:
+        return "direct_hits"
+    if selective_max > 0 and num_tokens <= selective_max:
+        return "selective_direct_hits"
+    if high_max > 0 and num_tokens <= high_max:
+        return "high_direct_hits"
+    return None
+
+
+def _block_will_run_direct(
+    mixer_block: nn.Module,
+    hidden_states: torch.Tensor,
+    token_cache: dict[tuple[int, int] | None, int],
+) -> bool:
+    """True when ``mixer_block`` will execute directly without wrapping in ``CheckpointFunction``."""
+    return _block_direct_bucket(mixer_block, hidden_states, token_cache) is not None
 
 
 def _patch_rms_norm() -> None:
@@ -628,6 +643,53 @@ def _patch_block_forward() -> None:
         norm = self.norm
         in_recompute = active_recompute_scope() is not None
         plain_norm = _is_plain_nemotron_rms_norm(norm)
+
+        if (
+            self.block_type == "linear_attention"
+            and not in_recompute
+            and plain_norm
+            and torch.is_grad_enabled()
+            and cache is None
+            and attention_mask is None
+            and "cache_params" not in kwargs
+            and (not kwargs or (len(kwargs) == 1 and "seq_idx" in kwargs))
+            and hidden_states.dtype == norm.weight.dtype
+            and (
+                prev_residual is None
+                or (
+                    _is_fused_residual_eligible_tensor(prev_residual)
+                    and prev_residual.shape == hidden_states.shape
+                    and prev_residual.dtype == hidden_states.dtype
+                )
+            )
+            and env_flag("HALO_NEMOTRON_FUSED_ADD_RMSNORM_MAMBA", True)
+            and nemotron_mamba_zero_cat_enabled()
+            and nemotron_ssd_enabled()
+            and env_flag("HALO_NEMOTRON_SSD_FUSE_A_LOG", True)
+        ):
+            mixer = self.mixer
+            if (
+                not (
+                    mixer._forward_hooks
+                    or mixer._forward_pre_hooks
+                    or mixer._backward_hooks
+                    or mixer._backward_pre_hooks
+                )
+                and not hasattr(getattr(mixer, "conv1d", None), "_hf_hook")
+                and _can_use_mamba_zero_cat(mixer, hidden_states, kwargs.get("seq_idx"))
+                and can_use_nemotron_mamba_memopt(mixer)
+            ):
+                residual, delta = nemotron_add_rmsnorm_mamba_memopt_forward(
+                    mixer,
+                    prev_residual,
+                    hidden_states,
+                    norm.weight,
+                    norm.variance_epsilon,
+                    seq_idx=kwargs.get("seq_idx"),
+                )
+                if defer_residual:
+                    return (residual, delta)
+                return residual + delta
 
         if prev_residual is not None:
             if (
@@ -1014,17 +1076,20 @@ def _patch_model_forward() -> None:
                             mamba_rank += 1
                 self._halo_mamba_ranks_tagged = True
             token_cache: dict[tuple[int, int] | None, int] = {}
+            layer_direct_buckets = [_block_direct_bucket(blk, hidden_states, token_cache) for blk in layers]
             layer_fusable = [
-                _block_can_fuse_residual_norm(blk) and _block_will_run_direct(blk, hidden_states, token_cache)
-                for blk in layers
+                layer_direct_buckets[i] is not None and _block_can_fuse_residual_norm(blk)
+                for i, blk in enumerate(layers)
             ]
             norm_f_fusable = _is_plain_nemotron_rms_norm(self.norm_f)
+            direct_fast_call_enabled = env_flag("HALO_NEMOTRON_DIRECT_LAYER_FAST_CALL", True)
 
             pending_res: torch.Tensor | None = None
             pending_delta: torch.Tensor | None = None
             has_layer_kwargs = bool(layer_kwargs)
             for layer_idx, mixer_block in enumerate(layers):
                 can_fuse_here = layer_fusable[layer_idx]
+                direct_bucket = layer_direct_buckets[layer_idx]
                 next_can_accept = layer_fusable[layer_idx + 1] if layer_idx + 1 < n_layers else norm_f_fusable
                 prev_res_arg: torch.Tensor | None = None
                 defer_res_arg = False
@@ -1041,9 +1106,44 @@ def _patch_model_forward() -> None:
                     block_input = hidden_states
                     defer_res_arg = can_fuse_here and next_can_accept
 
+                use_direct_fast_call = (
+                    direct_fast_call_enabled
+                    and can_fuse_here
+                    and direct_bucket is not None
+                    and direct_bucket != "no_gc"
+                    and type(mixer_block).__call__ is GradientCheckpointingLayer.__call__
+                )
+                if use_direct_fast_call:
+                    _gc_mod._GC_HITS[direct_bucket] += 1
+
                 if prev_res_arg is not None or defer_res_arg:
                     if has_layer_kwargs:
-                        out = mixer_block(
+                        if use_direct_fast_call:
+                            out = nn.Module.__call__(
+                                mixer_block,
+                                block_input,
+                                attention_mask=causal_mask_mapping.get(mixer_block.block_type),
+                                position_ids=position_ids,
+                                cache=None,
+                                use_cache=False,
+                                _halo_prev_residual=prev_res_arg,
+                                _halo_defer_residual=defer_res_arg,
+                                **layer_kwargs,
+                            )
+                        else:
+                            out = mixer_block(
+                                block_input,
+                                attention_mask=causal_mask_mapping.get(mixer_block.block_type),
+                                position_ids=position_ids,
+                                cache=None,
+                                use_cache=False,
+                                _halo_prev_residual=prev_res_arg,
+                                _halo_defer_residual=defer_res_arg,
+                                **layer_kwargs,
+                            )
+                    elif use_direct_fast_call:
+                        out = nn.Module.__call__(
+                            mixer_block,
                             block_input,
                             attention_mask=causal_mask_mapping.get(mixer_block.block_type),
                             position_ids=position_ids,
@@ -1051,7 +1151,6 @@ def _patch_model_forward() -> None:
                             use_cache=False,
                             _halo_prev_residual=prev_res_arg,
                             _halo_defer_residual=defer_res_arg,
-                            **layer_kwargs,
                         )
                     else:
                         out = mixer_block(
@@ -1064,13 +1163,33 @@ def _patch_model_forward() -> None:
                             _halo_defer_residual=defer_res_arg,
                         )
                 elif has_layer_kwargs:
-                    out = mixer_block(
+                    if use_direct_fast_call:
+                        out = nn.Module.__call__(
+                            mixer_block,
+                            block_input,
+                            attention_mask=causal_mask_mapping.get(mixer_block.block_type),
+                            position_ids=position_ids,
+                            cache=None,
+                            use_cache=False,
+                            **layer_kwargs,
+                        )
+                    else:
+                        out = mixer_block(
+                            block_input,
+                            attention_mask=causal_mask_mapping.get(mixer_block.block_type),
+                            position_ids=position_ids,
+                            cache=None,
+                            use_cache=False,
+                            **layer_kwargs,
+                        )
+                elif use_direct_fast_call:
+                    out = nn.Module.__call__(
+                        mixer_block,
                         block_input,
                         attention_mask=causal_mask_mapping.get(mixer_block.block_type),
                         position_ids=position_ids,
                         cache=None,
                         use_cache=False,
-                        **layer_kwargs,
                     )
                 else:
                     out = mixer_block(

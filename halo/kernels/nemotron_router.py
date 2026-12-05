@@ -20,6 +20,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.env import env_flag, env_non_negative_int, env_str
 from halo.kernels.histogram import accumulate_bincount
+from halo.kernels.triton_launch import fast_launch, int_spec_mask, tensor_spec_mask
 
 logger = logging.getLogger(__name__)
 
@@ -830,31 +831,59 @@ class _FusedSigmoidBiasedTopK(torch.autograd.Function):
 
             block_e = max(16, triton.next_power_of_2(E))
             block_k = max(8, triton.next_power_of_2(top_k))
-            _sigmoid_biased_topk_fwd_kernel[(T,)](
-                logits,
-                bias_1d if bias_1d is not None else logits,
-                topk_indices,
-                topk_weights,
-                raw_topk_scores,
-                denom if denom is not None else topk_weights,
-                load_counter if can_fuse_count else topk_weights,
-                T,
-                E,
-                logits.stride(0),
-                logits.stride(1),
-                bias_1d.stride(0) if bias_1d is not None else 0,
-                topk_indices.stride(0),
-                topk_weights.stride(0),
-                raw_topk_scores.stride(0),
-                float(routed_scaling_factor),
-                float(eps),
-                BLOCK_E=block_e,
-                BLOCK_K=block_k,
-                TOP_K=top_k,
-                HAS_BIAS=bias_1d is not None,
-                NORM_TOPK_PROB=bool(norm_topk_prob),
-                COUNT_LOAD=can_fuse_count,
-                num_warps=4,
+            bias_arg = bias_1d if bias_1d is not None else logits
+            denom_arg = denom if denom is not None else topk_weights
+            counter_arg = load_counter if can_fuse_count else topk_weights
+            s_lt, s_le = logits.stride(0), logits.stride(1)
+            s_be = bias_1d.stride(0) if bias_1d is not None else 0
+            s_it, s_wt, s_st = topk_indices.stride(0), topk_weights.stride(0), raw_topk_scores.stride(0)
+            fast_launch(
+                _sigmoid_biased_topk_fwd_kernel,
+                (
+                    logits.dtype,
+                    bias_arg.dtype,
+                    topk_indices.dtype,
+                    topk_weights.dtype,
+                    counter_arg.dtype,
+                    block_e,
+                    block_k,
+                    top_k,
+                    bias_1d is not None,
+                    bool(norm_topk_prob),
+                    can_fuse_count,
+                    tensor_spec_mask((logits, bias_arg, topk_indices, topk_weights, raw_topk_scores, denom_arg, counter_arg)),
+                    int_spec_mask((E, s_lt, s_le, s_be, s_it, s_wt, s_st)),
+                ),
+                (T,),
+                (
+                    logits,
+                    bias_arg,
+                    topk_indices,
+                    topk_weights,
+                    raw_topk_scores,
+                    denom_arg,
+                    counter_arg,
+                    T,
+                    E,
+                    s_lt,
+                    s_le,
+                    s_be,
+                    s_it,
+                    s_wt,
+                    s_st,
+                    float(routed_scaling_factor),
+                    float(eps),
+                ),
+                {
+                    "BLOCK_E": block_e,
+                    "BLOCK_K": block_k,
+                    "TOP_K": top_k,
+                    "HAS_BIAS": bias_1d is not None,
+                    "NORM_TOPK_PROB": bool(norm_topk_prob),
+                    "COUNT_LOAD": can_fuse_count,
+                    "num_warps": 4,
+                },
+                dev_idx=logits.device.index if logits.device.index is not None else torch.cuda.current_device(),
             )
             if load_counter is not None and not can_fuse_count:
                 with torch.no_grad():
@@ -961,31 +990,59 @@ class _FusedBF16CublasRouter(torch.autograd.Function):
 
             block_e = max(16, triton.next_power_of_2(E))
             block_k = max(8, triton.next_power_of_2(top_k))
-            _sigmoid_biased_topk_fwd_kernel[(T,)](
-                logits,
-                bias_1d if bias_1d is not None else logits,
-                topk_indices,
-                topk_weights,
-                raw_topk_scores,
-                denom if denom is not None else topk_weights,
-                load_counter if can_fuse_count else topk_weights,
-                T,
-                E,
-                logits.stride(0),
-                logits.stride(1),
-                bias_1d.stride(0) if bias_1d is not None else 0,
-                topk_indices.stride(0),
-                topk_weights.stride(0),
-                raw_topk_scores.stride(0),
-                float(routed_scaling_factor),
-                float(eps),
-                BLOCK_E=block_e,
-                BLOCK_K=block_k,
-                TOP_K=top_k,
-                HAS_BIAS=bias_1d is not None,
-                NORM_TOPK_PROB=bool(norm_topk_prob),
-                COUNT_LOAD=can_fuse_count,
-                num_warps=4,
+            bias_arg = bias_1d if bias_1d is not None else logits
+            denom_arg = denom if denom is not None else topk_weights
+            counter_arg = load_counter if can_fuse_count else topk_weights
+            s_lt, s_le = logits.stride(0), logits.stride(1)
+            s_be = bias_1d.stride(0) if bias_1d is not None else 0
+            s_it, s_wt, s_st = topk_indices.stride(0), topk_weights.stride(0), raw_topk_scores.stride(0)
+            fast_launch(
+                _sigmoid_biased_topk_fwd_kernel,
+                (
+                    logits.dtype,
+                    bias_arg.dtype,
+                    topk_indices.dtype,
+                    topk_weights.dtype,
+                    counter_arg.dtype,
+                    block_e,
+                    block_k,
+                    top_k,
+                    bias_1d is not None,
+                    bool(norm_topk_prob),
+                    can_fuse_count,
+                    tensor_spec_mask((logits, bias_arg, topk_indices, topk_weights, raw_topk_scores, denom_arg, counter_arg)),
+                    int_spec_mask((E, s_lt, s_le, s_be, s_it, s_wt, s_st)),
+                ),
+                (T,),
+                (
+                    logits,
+                    bias_arg,
+                    topk_indices,
+                    topk_weights,
+                    raw_topk_scores,
+                    denom_arg,
+                    counter_arg,
+                    T,
+                    E,
+                    s_lt,
+                    s_le,
+                    s_be,
+                    s_it,
+                    s_wt,
+                    s_st,
+                    float(routed_scaling_factor),
+                    float(eps),
+                ),
+                {
+                    "BLOCK_E": block_e,
+                    "BLOCK_K": block_k,
+                    "TOP_K": top_k,
+                    "HAS_BIAS": bias_1d is not None,
+                    "NORM_TOPK_PROB": bool(norm_topk_prob),
+                    "COUNT_LOAD": can_fuse_count,
+                    "num_warps": 4,
+                },
+                dev_idx=logits.device.index if logits.device.index is not None else torch.cuda.current_device(),
             )
             del logits
             if load_counter is not None and not can_fuse_count:
@@ -1017,28 +1074,52 @@ class _FusedBF16CublasRouter(torch.autograd.Function):
         grad_logits = torch.empty((T, E), device=flat_c.device, dtype=flat_c.dtype)
         block_e = max(16, triton.next_power_of_2(E))
         block_k = max(8, triton.next_power_of_2(ctx.top_k))
-        _sigmoid_biased_topk_bwd_kernel[(T,)](
-            topk_indices,
-            raw_topk_scores,
-            denom if denom is not None else raw_topk_scores,
-            grad_topk_weights,
-            grad_logits,
-            T,
-            E,
-            topk_indices.stride(0),
-            topk_indices.stride(1),
-            raw_topk_scores.stride(0),
-            raw_topk_scores.stride(1),
-            grad_topk_weights.stride(0),
-            grad_topk_weights.stride(1),
-            grad_logits.stride(0),
-            grad_logits.stride(1),
-            ctx.routed_scaling_factor,
-            BLOCK_E=block_e,
-            BLOCK_K=block_k,
-            TOP_K=ctx.top_k,
-            NORM_TOPK_PROB=ctx.norm_topk_prob,
-            num_warps=4,
+        denom_arg = denom if denom is not None else raw_topk_scores
+        s_it, s_ik = topk_indices.stride(0), topk_indices.stride(1)
+        s_st, s_sk = raw_topk_scores.stride(0), raw_topk_scores.stride(1)
+        s_gwt, s_gwk = grad_topk_weights.stride(0), grad_topk_weights.stride(1)
+        s_dlt, s_dle = grad_logits.stride(0), grad_logits.stride(1)
+        fast_launch(
+            _sigmoid_biased_topk_bwd_kernel,
+            (
+                topk_indices.dtype,
+                raw_topk_scores.dtype,
+                grad_topk_weights.dtype,
+                grad_logits.dtype,
+                block_e,
+                block_k,
+                ctx.top_k,
+                ctx.norm_topk_prob,
+                tensor_spec_mask((topk_indices, raw_topk_scores, denom_arg, grad_topk_weights, grad_logits)),
+                int_spec_mask((E, s_it, s_ik, s_st, s_sk, s_gwt, s_gwk, s_dlt, s_dle)),
+            ),
+            (T,),
+            (
+                topk_indices,
+                raw_topk_scores,
+                denom_arg,
+                grad_topk_weights,
+                grad_logits,
+                T,
+                E,
+                s_it,
+                s_ik,
+                s_st,
+                s_sk,
+                s_gwt,
+                s_gwk,
+                s_dlt,
+                s_dle,
+                ctx.routed_scaling_factor,
+            ),
+            {
+                "BLOCK_E": block_e,
+                "BLOCK_K": block_k,
+                "TOP_K": ctx.top_k,
+                "NORM_TOPK_PROB": ctx.norm_topk_prob,
+                "num_warps": 4,
+            },
+            dev_idx=flat_c.device.index if flat_c.device.index is not None else torch.cuda.current_device(),
         )
         grad_flat = grad_weight = None
         with torch.amp.autocast("cuda", enabled=False):

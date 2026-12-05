@@ -35,6 +35,7 @@ from halo.kernels.nemotron_memopt import (
     should_recompute_up_layer,
 )
 from halo.kernels.nemotron_router import can_use_nemotron_router, nemotron_fused_route
+from halo.kernels.triton_launch import fast_launch, int_spec_mask, tensor_spec_mask
 from halo.models.gradient_checkpointing import active_recompute_scope, counts_toward_expert_load
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR, resolve_expert_load_weights
 from halo.models.moe.family_specs import NEMOTRON_H
@@ -254,51 +255,80 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
     ) -> torch.Tensor:
         flat_wire = _prepare_wire_input(flat, backend)
         topk_idx_dtype = deep_ep().topk_idx_t if getattr(backend, "_is_legacy_v1", False) else experts.dtype
-        experts_c = experts.contiguous().to(topk_idx_dtype)
-        weights_f32 = weights.to(dtype=torch.float32).contiguous()
+        experts_c = experts if (experts.dtype == topk_idx_dtype and experts.is_contiguous()) else experts.contiguous().to(topk_idx_dtype)
+        weights_f32 = weights if (weights.dtype == torch.float32 and weights.is_contiguous()) else weights.to(dtype=torch.float32).contiguous()
 
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = backend.dispatch_forward(
             flat_wire, experts_c, weights_f32
         )
         fixed_cap = recv_counts is None
-        sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map, sort_dest = counting_sort_forward_cuda(
-            recv_topk_idx,
-            recv_topk_weights,
-            num_local_experts,
-            recv_counts,
-            allow_nonlocal=fixed_cap,
-            zero_init_token_idx=False,
-        )
-        offs_i32 = offs.to(torch.int32)
+        track_active_rows = fixed_cap and env_flag("HALO_MOE_ACTIVE_ROWS_SKIP", True)
+        if track_active_rows:
+            (
+                sorted_token_idx,
+                sorted_weights,
+                _sorted_expert_ids,
+                offs,
+                inv_map,
+                sort_dest,
+                active_rows_ptr,
+            ) = counting_sort_forward_cuda(
+                recv_topk_idx,
+                recv_topk_weights,
+                num_local_experts,
+                recv_counts,
+                allow_nonlocal=True,
+                zero_init_token_idx=False,
+                out_weight_dtype=output_dtype,
+                return_active_rows=True,
+            )
+        else:
+            active_rows_ptr = None
+            sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map, sort_dest = counting_sort_forward_cuda(
+                recv_topk_idx,
+                recv_topk_weights,
+                num_local_experts,
+                recv_counts,
+                allow_nonlocal=fixed_cap,
+                zero_init_token_idx=False,
+                out_weight_dtype=output_dtype,
+            )
+        offs_i32 = offs if offs.dtype == torch.int32 else offs.to(torch.int32)
         active_n_ptr = offs_i32[-1:] if fixed_cap else None
         sorted_tokens = moe_permute.gather_permute_forward_cuda(recv_x, sorted_token_idx, active_n_ptr=active_n_ptr)
 
-        st = sorted_tokens.to(output_dtype)
-        up_w = up_proj.to(output_dtype)
-        down_w = down_proj.to(output_dtype)
-        sw = sorted_weights.to(output_dtype).contiguous()
+        st = sorted_tokens if sorted_tokens.dtype == output_dtype else sorted_tokens.to(output_dtype)
+        up_w = up_proj if up_proj.dtype == output_dtype else up_proj.to(output_dtype)
+        down_w = down_proj if down_proj.dtype == output_dtype else down_proj.to(output_dtype)
+        sw = sorted_weights if (sorted_weights.dtype == output_dtype and sorted_weights.is_contiguous()) else sorted_weights.to(output_dtype).contiguous()
 
         up_out = F.grouped_mm(st, up_w, offs=offs_i32)
         act_out = _relu2_fwd(up_out, active_rows_ptr=active_n_ptr)
         expert_out = F.grouped_mm(act_out, down_w, offs=offs_i32)
         del act_out
+        exp_c = expert_out if (expert_out.dtype == output_dtype and expert_out.is_contiguous()) else expert_out.to(output_dtype).contiguous()
         unperm = moe_permute.gather_reduce_rows(
-            expert_out.to(output_dtype).contiguous(),
+            exp_c,
             inv_map,
             sw,
             wire_padded_cols=int(wire_padded_cols),
+            active_rows_ptr=active_rows_ptr,
         )
-        del expert_out
+        del expert_out, exp_c
 
         # Prepare combine inputs on current_stream BEFORE capturing the handoff event.
         unperm_wire = _prepare_wire_input(unperm, backend)
-        combine_w_f32 = recv_topk_weights.to(dtype=torch.float32).contiguous()
+        combine_w_f32 = (
+            recv_topk_weights
+            if (recv_topk_weights.dtype == torch.float32 and recv_topk_weights.is_contiguous())
+            else recv_topk_weights.to(dtype=torch.float32).contiguous()
+        )
         routed_combined, combine_evt = backend.combine_forward_async(unperm_wire, combine_w_f32, handle)
 
         with combine_evt(release_handle=True):
-            flat_c = flat.to(output_dtype)
-            su_w = shared_up_w.to(output_dtype)
-            sd_w = shared_down_w.to(output_dtype)
+            flat_c = flat if flat.dtype == output_dtype else flat.to(output_dtype)
+            su_w = shared_up_w if shared_up_w.dtype == output_dtype else shared_up_w.to(output_dtype)
+            sd_w = shared_down_w if shared_down_w.dtype == output_dtype else shared_down_w.to(output_dtype)
             shared_h = torch.mm(flat_c, su_w.t())
             shared_a = _relu2_fwd(shared_h)
             shared_out = torch.mm(shared_a, sd_w.t())
@@ -318,6 +348,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         ctx.weights_dtype = weights.dtype
         ctx.output_dtype = output_dtype
         ctx.recv_weights_shape = recv_topk_weights.shape
+        ctx.top_k = experts.shape[1]
         ctx.wire_padded_cols = int(wire_padded_cols)
         ctx.fixed_cap = bool(fixed_cap)
         ctx.layer_key = layer_key
@@ -354,10 +385,11 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             sorted_tokens,
             saved_up_out,
             sw,
-            sorted_token_idx.contiguous(),
+            sorted_token_idx if sorted_token_idx.is_contiguous() else sorted_token_idx.contiguous(),
             inv_map,
             sort_dest,
             offs_i32,
+            active_rows_ptr,
             up_proj,
             down_proj,
             shared_up_w,
@@ -382,6 +414,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             inv_map,
             sort_dest,
             offs,
+            active_rows_ptr,
             up_proj,
             down_proj,
             shared_up_w,
@@ -447,38 +480,67 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         grad_recv_w = None
 
         if needs_routed_any:
-            grad_unperm_w = grad_unperm.to(output_dtype)
+            dev_idx = grad_out.device.index if grad_out.device.index is not None else torch.cuda.current_device()
+            grad_unperm_w = grad_unperm if grad_unperm.dtype == output_dtype else grad_unperm.to(output_dtype)
             if grad_unperm_w.stride(-1) != 1:
                 grad_unperm_w = grad_unperm_w.contiguous()
             grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=output_dtype)
             dummy_gw = torch.empty(0, device=grad_out.device, dtype=torch.float32)
             if n_sorted > 0:
                 has_active = active_n_ptr is not None
+                act_arg = active_n_ptr if has_active else sorted_token_idx
                 unperm_bwd_grid = (min(n_sorted, 2048),) if has_active else (n_sorted,)
-                moe_permute._weighted_unpermute_bwd_v2_kernel[unperm_bwd_grid](
-                    grad_unperm_w,
-                    grad_expert,
-                    sw,
-                    sorted_token_idx,
-                    grad_expert,
-                    dummy_gw,
-                    active_n_ptr if has_active else sorted_token_idx,
-                    hidden,
-                    grad_unperm_w.stride(0),
-                    0,
-                    HAS_ACTIVE_N=has_active,
-                    BLOCK_H=moe_permute._BLOCK_H,
-                    ALIGNED8=(hidden % 8 == 0 and grad_unperm_w.stride(0) % 8 == 0),
-                    num_warps=4,
+                gu_stride = grad_unperm_w.stride(0)
+                aligned8 = hidden % 8 == 0 and gu_stride % 8 == 0
+                fast_launch(
+                    moe_permute._weighted_unpermute_bwd_v2_kernel,
+                    (
+                        grad_unperm_w.dtype,
+                        grad_expert.dtype,
+                        sw.dtype,
+                        sorted_token_idx.dtype,
+                        dummy_gw.dtype,
+                        act_arg.dtype,
+                        has_active,
+                        moe_permute._BLOCK_H,
+                        aligned8,
+                        int_spec_mask((hidden,)),
+                        tensor_spec_mask(
+                            (grad_unperm_w, grad_expert, sw, sorted_token_idx, grad_expert, dummy_gw, act_arg)
+                        ),
+                    ),
+                    unperm_bwd_grid,
+                    (
+                        grad_unperm_w,
+                        grad_expert,
+                        sw,
+                        sorted_token_idx,
+                        grad_expert,
+                        dummy_gw,
+                        act_arg,
+                        hidden,
+                        gu_stride,
+                        0,
+                    ),
+                    {
+                        "HAS_ACTIVE_N": has_active,
+                        "BLOCK_H": moe_permute._BLOCK_H,
+                        "ALIGNED8": aligned8,
+                        "num_warps": 4,
+                    },
+                    dev_idx=dev_idx,
                 )
             del grad_unperm, grad_unperm_w
 
+            st_c = sorted_tokens if sorted_tokens.dtype == output_dtype else sorted_tokens.to(output_dtype)
+            up_w_c = up_proj if up_proj.dtype == output_dtype else up_proj.to(output_dtype)
+            down_w_c = down_proj if down_proj.dtype == output_dtype else down_proj.to(output_dtype)
             if ctx.recompute_up:
-                up_out = F.grouped_mm(sorted_tokens.to(output_dtype), up_proj.to(output_dtype), offs=offs)
+                up_out = F.grouped_mm(st_c, up_w_c, offs=offs)
             act_out = _relu2_fwd(up_out, active_rows_ptr=active_n_ptr)
             grad_act, grad_down = grouped_mm_grads(
                 act_out,
-                down_proj.to(output_dtype),
+                down_w_c,
                 grad_expert,
                 offs,
                 needs_routed_up_stage or needs_weights,
@@ -497,42 +559,77 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
                 if n_sorted > 0:
                     width = up_out.shape[-1]
                     has_active = active_n_ptr is not None
+                    act_arg = active_n_ptr if has_active else sorted_token_idx
                     single_pass = width <= 2048
                     block_m = max(16, triton.next_power_of_2(width)) if single_pass else 1024
                     num_warps = 8 if single_pass and block_m >= 1024 else 4
                     relu2_bwd_grid = (min(n_sorted, 2048),) if has_active else (n_sorted,)
-                    _relu2_bwd_and_router_wgrad_kernel[relu2_bwd_grid](
-                        up_out,
-                        grad_act,
-                        sw,
-                        grad_up_out,
-                        gw_f32,
-                        active_n_ptr if has_active else sorted_token_idx,
-                        n_sorted,
-                        width,
-                        up_out.stride(0),
-                        grad_act.stride(0),
-                        grad_up_out.stride(0),
-                        COMPUTE_WGRAD=bool(needs_weights),
-                        HAS_ACTIVE_N=has_active,
-                        BLOCK_M=block_m,
-                        SINGLE_PASS=single_pass,
-                        ALIGNED8=(width % 8 == 0 and up_out.stride(0) % 8 == 0 and grad_act.stride(0) % 8 == 0),
-                        num_warps=num_warps,
+                    s_up = up_out.stride(0)
+                    s_ga = grad_act.stride(0)
+                    s_dx = grad_up_out.stride(0)
+                    aligned8_r = width % 8 == 0 and s_up % 8 == 0 and s_ga % 8 == 0
+                    fast_launch(
+                        _relu2_bwd_and_router_wgrad_kernel,
+                        (
+                            up_out.dtype,
+                            grad_act.dtype,
+                            sw.dtype,
+                            grad_up_out.dtype,
+                            gw_f32.dtype,
+                            act_arg.dtype,
+                            bool(needs_weights),
+                            has_active,
+                            block_m,
+                            single_pass,
+                            aligned8_r,
+                            num_warps,
+                            int_spec_mask((width, s_up, s_ga, s_dx)),
+                            tensor_spec_mask((up_out, grad_act, sw, grad_up_out, gw_f32, act_arg)),
+                        ),
+                        relu2_bwd_grid,
+                        (
+                            up_out,
+                            grad_act,
+                            sw,
+                            grad_up_out,
+                            gw_f32,
+                            act_arg,
+                            n_sorted,
+                            width,
+                            s_up,
+                            s_ga,
+                            s_dx,
+                        ),
+                        {
+                            "COMPUTE_WGRAD": bool(needs_weights),
+                            "HAS_ACTIVE_N": has_active,
+                            "BLOCK_M": block_m,
+                            "SINGLE_PASS": single_pass,
+                            "ALIGNED8": aligned8_r,
+                            "num_warps": num_warps,
+                        },
+                        dev_idx=dev_idx,
                     )
                 del grad_act, up_out
                 if needs_weights:
+                    grad_recv_w_raw = counting_sort_backward_cuda(
+                        gw_f32,
+                        sort_dest,
+                        ctx.recv_weights_shape,
+                        active_rows_ptr=active_rows_ptr,
+                        top_k=ctx.top_k,
+                    )
                     grad_recv_w = (
-                        counting_sort_backward_cuda(gw_f32, sort_dest, ctx.recv_weights_shape)
-                        .to(torch.float32)
-                        .contiguous()
+                        grad_recv_w_raw
+                        if (grad_recv_w_raw.dtype == torch.float32 and grad_recv_w_raw.is_contiguous())
+                        else grad_recv_w_raw.to(torch.float32).contiguous()
                     )
                 del gw_f32
                 if needs_routed_up_stage:
                     grad_sorted, grad_up = grouped_mm_grads(
-                        sorted_tokens.to(output_dtype),
-                        up_proj.to(output_dtype),
-                        grad_up_out.to(output_dtype),
+                        st_c,
+                        up_w_c,
+                        grad_up_out if grad_up_out.dtype == output_dtype else grad_up_out.to(output_dtype),
                         offs,
                         needs_flat,
                         needs_up,
@@ -541,7 +638,10 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
 
             if needs_flat and grad_sorted is not None:
                 grad_recv_x = moe_permute.gather_reduce_rows(
-                    grad_sorted, inv_map, wire_padded_cols=ctx.wire_padded_cols
+                    grad_sorted,
+                    inv_map,
+                    wire_padded_cols=ctx.wire_padded_cols,
+                    active_rows_ptr=active_rows_ptr,
                 )
             else:
                 grad_recv_x = torch.zeros((inv_map.shape[0], hidden), device=flat.device, dtype=ctx.input_dtype)

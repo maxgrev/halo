@@ -16,6 +16,7 @@ import triton.language as tl
 from torch.distributed.tensor import DTensor
 
 from halo.env import env_flag
+from halo.kernels.triton_launch import fast_launch, int_spec_mask, tensor_spec_mask
 
 _MAX_FUSED_HIDDEN = 4096
 _DEFAULT_SM_COUNT = 132
@@ -46,6 +47,15 @@ def reset_fused_rmsnorm_hits() -> None:
     global _RMSNORM_HITS, _ADD_RMSNORM_HITS
     _RMSNORM_HITS = 0
     _ADD_RMSNORM_HITS = 0
+
+
+def bump_fused_rmsnorm_hit(*, is_add: bool) -> None:
+    """Increment fused RMSNorm / Add+RMSNorm hit counters from fused block callers."""
+    global _RMSNORM_HITS, _ADD_RMSNORM_HITS
+    if is_add:
+        _ADD_RMSNORM_HITS += 1
+    else:
+        _RMSNORM_HITS += 1
 
 
 def _get_sm_count(device: torch.device) -> int:
@@ -241,6 +251,72 @@ def _add_rmsnorm_fwd_kernel(
 
 
 @triton.jit(do_not_specialize=["n_rows"])
+def _rmsnorm_apply_rstd_kernel(
+    upd_ptr,
+    w_ptr,
+    rstd_ptr,
+    y_ptr,
+    n_rows,
+    stride_upd,
+    stride_y,
+    HIDDEN: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    ALIGNED8: tl.constexpr,
+):
+    """Recompute ``y = (upd * rstd) * w`` in FP32 using cached ``rstd`` (no variance reduction)."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    if ALIGNED8:
+        tl.assume(stride_upd % 8 == 0)
+        tl.assume(stride_y % 8 == 0)
+
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < HIDDEN
+    upd_offs = row * stride_upd + cols
+    y_offs = row * stride_y + cols
+    if ALIGNED8:
+        upd_offs = tl.multiple_of(upd_offs, 8)
+        y_offs = tl.multiple_of(y_offs, 8)
+
+    x_f = tl.load(upd_ptr + upd_offs, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.load(rstd_ptr + row)
+    w_f = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = (x_f * rstd) * w_f
+    tl.store(y_ptr + y_offs, y.to(y_ptr.dtype.element_ty), mask=mask)
+
+
+def launch_rmsnorm_apply_rstd(upd2d: torch.Tensor, w_c: torch.Tensor, rstd: torch.Tensor) -> torch.Tensor:
+    """Recompute normalized ``y2d`` from ``(upd2d, w_c, rstd)`` without re-reducing variance."""
+    n_rows, hidden = upd2d.shape
+    y = torch.empty((n_rows, hidden), device=upd2d.device, dtype=upd2d.dtype)
+    if n_rows > 0:
+        block_h = max(16, triton.next_power_of_2(hidden))
+        num_warps = _num_warps_for_block(block_h)
+        aligned8 = _is_aligned8(hidden, upd2d, w_c, y)
+        s_u, s_y = upd2d.stride(0), y.stride(0)
+        fast_launch(
+            _rmsnorm_apply_rstd_kernel,
+            (
+                upd2d.dtype,
+                w_c.dtype,
+                y.dtype,
+                hidden,
+                block_h,
+                aligned8,
+                num_warps,
+                tensor_spec_mask((upd2d, w_c, rstd, y)),
+                int_spec_mask((s_u, s_y)),
+            ),
+            (n_rows,),
+            (upd2d, w_c, rstd, y, n_rows, s_u, s_y),
+            {"HIDDEN": hidden, "BLOCK_H": block_h, "ALIGNED8": aligned8, "num_warps": num_warps},
+            dev_idx=upd2d.device.index if upd2d.device.index is not None else torch.cuda.current_device(),
+        )
+    return y
+
+
+@triton.jit(do_not_specialize=["n_rows"])
 def _rmsnorm_bwd_dx_dw_kernel(
     x_ptr,
     w_ptr,
@@ -369,42 +445,80 @@ def _launch_rmsnorm_bwd(
         aligned_tensors.append(dupd2d)
     aligned8 = _is_aligned8(hidden, *aligned_tensors)
 
-    _rmsnorm_bwd_dx_dw_kernel[(num_ctas,)](
-        x2d,
-        w_c,
-        rstd,
-        dy2d,
-        dupd2d if dupd2d is not None else dy2d,
-        dx if dx is not None else x2d,
-        dw_partial if dw_partial is not None else w_c,
-        n_rows,
-        x2d.stride(0),
-        dy2d.stride(0),
-        dupd2d.stride(0) if dupd2d is not None else 0,
-        dx.stride(0) if dx is not None else 0,
-        dw_partial.stride(0) if dw_partial is not None else 0,
-        HIDDEN=hidden,
-        BLOCK_H=block_h,
-        ALIGNED8=aligned8,
-        COMPUTE_DX=compute_dx,
-        COMPUTE_DW=compute_dw,
-        HAS_DUPD=dupd2d is not None,
-        num_warps=num_warps,
+    dupd_arg = dupd2d if dupd2d is not None else dy2d
+    dx_arg = dx if dx is not None else x2d
+    dw_part_arg = dw_partial if dw_partial is not None else w_c
+    s_x, s_dy = x2d.stride(0), dy2d.stride(0)
+    s_dupd = dupd2d.stride(0) if dupd2d is not None else 0
+    s_dx = dx.stride(0) if dx is not None else 0
+    s_dwp = dw_partial.stride(0) if dw_partial is not None else 0
+    dev_idx = x2d.device.index if x2d.device.index is not None else torch.cuda.current_device()
+    fast_launch(
+        _rmsnorm_bwd_dx_dw_kernel,
+        (
+            x2d.dtype,
+            w_c.dtype,
+            dy2d.dtype,
+            dupd_arg.dtype,
+            dx_arg.dtype,
+            dw_part_arg.dtype,
+            hidden,
+            block_h,
+            aligned8,
+            compute_dx,
+            compute_dw,
+            dupd2d is not None,
+            num_warps,
+            tensor_spec_mask((x2d, w_c, rstd, dy2d, dupd_arg, dx_arg, dw_part_arg)),
+            int_spec_mask((s_x, s_dy, s_dupd, s_dx, s_dwp)),
+        ),
+        (num_ctas,),
+        (
+            x2d,
+            w_c,
+            rstd,
+            dy2d,
+            dupd_arg,
+            dx_arg,
+            dw_part_arg,
+            n_rows,
+            s_x,
+            s_dy,
+            s_dupd,
+            s_dx,
+            s_dwp,
+        ),
+        {
+            "HIDDEN": hidden,
+            "BLOCK_H": block_h,
+            "ALIGNED8": aligned8,
+            "COMPUTE_DX": compute_dx,
+            "COMPUTE_DW": compute_dw,
+            "HAS_DUPD": dupd2d is not None,
+            "num_warps": num_warps,
+        },
+        dev_idx=dev_idx,
     )
 
     dw: torch.Tensor | None = None
     if dw_partial is not None:
         dw = torch.empty((hidden,), device=x2d.device, dtype=w_c.dtype)
         block_c = 64 if hidden > 256 else max(16, triton.next_power_of_2(hidden))
-        _reduce_dw_kernel[(triton.cdiv(hidden, block_c),)](
-            dw_partial,
-            dw,
-            num_ctas,
-            dw_partial.stride(0),
-            HIDDEN=hidden,
-            BLOCK_C=block_c,
-            BLOCK_R=32,
-            num_warps=4,
+        s_part = dw_partial.stride(0)
+        fast_launch(
+            _reduce_dw_kernel,
+            (
+                dw_partial.dtype,
+                dw.dtype,
+                hidden,
+                block_c,
+                tensor_spec_mask((dw_partial, dw)),
+                int_spec_mask((s_part,)),
+            ),
+            (triton.cdiv(hidden, block_c),),
+            (dw_partial, dw, num_ctas, s_part),
+            {"HIDDEN": hidden, "BLOCK_C": block_c, "BLOCK_R": 32, "num_warps": 4},
+            dev_idx=dev_idx,
         )
     return dx, dw
 
@@ -422,19 +536,24 @@ class _FusedRMSNorm(torch.autograd.Function):
             block_h = max(16, triton.next_power_of_2(hidden))
             num_warps = _num_warps_for_block(block_h)
             aligned8 = _is_aligned8(hidden, x2d, w_c, y)
-            _rmsnorm_fwd_kernel[(n_rows,)](
-                x2d,
-                w_c,
-                y,
-                rstd,
-                n_rows,
-                x2d.stride(0),
-                y.stride(0),
-                float(eps),
-                HIDDEN=hidden,
-                BLOCK_H=block_h,
-                ALIGNED8=aligned8,
-                num_warps=num_warps,
+            s_x, s_y = x2d.stride(0), y.stride(0)
+            fast_launch(
+                _rmsnorm_fwd_kernel,
+                (
+                    x2d.dtype,
+                    w_c.dtype,
+                    y.dtype,
+                    hidden,
+                    block_h,
+                    aligned8,
+                    num_warps,
+                    tensor_spec_mask((x2d, w_c, y, rstd)),
+                    int_spec_mask((s_x, s_y)),
+                ),
+                (n_rows,),
+                (x2d, w_c, y, rstd, n_rows, s_x, s_y, float(eps)),
+                {"HIDDEN": hidden, "BLOCK_H": block_h, "ALIGNED8": aligned8, "num_warps": num_warps},
+                dev_idx=x2d.device.index if x2d.device.index is not None else torch.cuda.current_device(),
             )
 
         ctx.save_for_backward(x2d, w_c, rstd)
@@ -487,23 +606,25 @@ class _FusedAddRMSNorm(torch.autograd.Function):
             block_h = max(16, triton.next_power_of_2(hidden))
             num_warps = _num_warps_for_block(block_h)
             aligned8 = _is_aligned8(hidden, res2d, delta2d, w_c, upd, y)
-            _add_rmsnorm_fwd_kernel[(n_rows,)](
-                res2d,
-                delta2d,
-                w_c,
-                upd,
-                y,
-                rstd,
-                n_rows,
-                res2d.stride(0),
-                delta2d.stride(0),
-                upd.stride(0),
-                y.stride(0),
-                float(eps),
-                HIDDEN=hidden,
-                BLOCK_H=block_h,
-                ALIGNED8=aligned8,
-                num_warps=num_warps,
+            s_r, s_d, s_u, s_y = res2d.stride(0), delta2d.stride(0), upd.stride(0), y.stride(0)
+            fast_launch(
+                _add_rmsnorm_fwd_kernel,
+                (
+                    res2d.dtype,
+                    delta2d.dtype,
+                    w_c.dtype,
+                    out_dtype,
+                    hidden,
+                    block_h,
+                    aligned8,
+                    num_warps,
+                    tensor_spec_mask((res2d, delta2d, w_c, upd, y, rstd)),
+                    int_spec_mask((s_r, s_d, s_u, s_y)),
+                ),
+                (n_rows,),
+                (res2d, delta2d, w_c, upd, y, rstd, n_rows, s_r, s_d, s_u, s_y, float(eps)),
+                {"HIDDEN": hidden, "BLOCK_H": block_h, "ALIGNED8": aligned8, "num_warps": num_warps},
+                dev_idx=res2d.device.index if res2d.device.index is not None else torch.cuda.current_device(),
             )
 
         ctx.save_for_backward(upd, w_c, rstd)

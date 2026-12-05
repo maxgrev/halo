@@ -282,11 +282,8 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     state._pre_forward_hook_handle.remove()
     first, last = unit[0], unit[-1]
     policy = state._mp_policy
-    cast = (
-        functools.partial(_cast_fp_tensor, policy.param_dtype)
-        if policy.cast_forward_inputs and policy.param_dtype
-        else None
-    )
+    target_dtype = policy.param_dtype if policy.cast_forward_inputs and policy.param_dtype else None
+    cast = functools.partial(_cast_fp_tensor, target_dtype) if target_dtype is not None else None
 
     @disable_if_config_true
     def first_pre_forward(module: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
@@ -305,8 +302,27 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     def later_pre_forward(module: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
         # FSDP2's pre-forward casts unless the group is in PRE_BACKWARD, as in a non-reentrant recompute.
         if cast is not None and state._training_state != TrainingState.PRE_BACKWARD:
-            args, kwargs = _apply_to_tensors(cast, args), _apply_to_tensors(cast, kwargs)
-        if is_bw() and not group.is_unsharded:
+            needs_cast = False
+            for x in args:
+                if isinstance(x, torch.Tensor):
+                    if x.is_floating_point() and x.dtype != target_dtype:
+                        needs_cast = True
+                        break
+                elif x is not None and not isinstance(x, (bool, int, float, str)):
+                    needs_cast = True
+                    break
+            if not needs_cast and kwargs:
+                for x in kwargs.values():
+                    if isinstance(x, torch.Tensor):
+                        if x.is_floating_point() and x.dtype != target_dtype:
+                            needs_cast = True
+                            break
+                    elif x is not None and not isinstance(x, (bool, int, float, str)):
+                        needs_cast = True
+                        break
+            if needs_cast:
+                args, kwargs = _apply_to_tensors(cast, args), _apply_to_tensors(cast, kwargs)
+        if not group.is_unsharded and is_bw():
             group.unshard()
             group.wait_for_unshard()
         return args, kwargs

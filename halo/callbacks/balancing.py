@@ -344,11 +344,36 @@ class BalancingBiasCallback(MoELoadMetricsBase):
             raise ValueError(f"update_rate must be > 0, got {update_rate}")
         super().__init__(exclude_last_slot=exclude_last_slot, log_every_n_steps=log_every_n_steps, top_k=top_k)
         self.update_rate = float(update_rate)
+        self._cached_model_id: int | None = None
+        self._cached_routers: list | None = None
+        self._run_counts_tensor: torch.Tensor | None = None
+
+    def _get_routers(self, model) -> list:
+        model_id = id(model)
+        if self._cached_model_id == model_id and self._cached_routers is not None:
+            return self._cached_routers
+        routers = list(iter_balancing_routers(model))
+        if routers:
+            widths = {r.balancing_biases.numel() for r in routers}
+            if len(widths) > 1:
+                raise ValueError(
+                    f"BalancingBiasCallback requires one expert-slot width across routers, got "
+                    f"{sorted(widths)}. The per-slot bias update and its all-reduce assume a single width."
+                )
+        self._cached_model_id = model_id
+        self._cached_routers = routers
+        return routers
+
+    def restore_run_counts(self, record: dict | None) -> None:
+        self._run_counts_tensor = None
+        super().restore_run_counts(record)
 
     def on_train_begin(self, args, state, control, **kwargs):
         model = kwargs.get("model")
         if model is None:
             return
+        self._cached_model_id = None
+        self._cached_routers = None
         routers = list(iter_balancing_routers(model))
         if not routers:
             if is_global_main_process():
@@ -386,20 +411,26 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         model = kwargs.get("model")
         if model is None:
             return
-        routers = list(iter_balancing_routers(model))
+        routers = self._get_routers(model)
         if not routers:
             return
 
         device = routers[0].balancing_biases.device
-        widths = {r.balancing_biases.numel() for r in routers}
-        if len(widths) > 1:
-            raise ValueError(
-                f"BalancingBiasCallback requires one expert-slot width across routers, got "
-                f"{sorted(widths)}. The per-slot bias update and its all-reduce assume a single width."
-            )
-        counters = torch.stack([_expert_load_counter(r).to(device) for r in routers], dim=0)
+        raw_counters = [_expert_load_counter(r) for r in routers]
+        counters = torch.stack([c if c.device == device else c.to(device) for c in raw_counters], dim=0)
         # This rank's own counts, before the reduce: the run totals reduce once, when read.
-        self._count_step(state.global_step, counters.unbind(0))
+        step_i64 = counters.detach().round().to(torch.int64)
+        if self._first_counted_step is None:
+            self._first_counted_step = int(state.global_step)
+        if (
+            self._run_counts_tensor is None
+            or self._run_counts_tensor.shape != step_i64.shape
+            or self._run_counts_tensor.device != step_i64.device
+        ):
+            self._run_counts_tensor = step_i64
+            self._run_counts = list(self._run_counts_tensor.unbind(0))
+        else:
+            self._run_counts_tensor.add_(step_i64)
         if get_global_world_size() > 1:
             dist.all_reduce(counters, op=dist.ReduceOp.SUM, group=self.reduce_group)
 
@@ -418,14 +449,32 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         real_counts = counters[:, :-1] if self.exclude_last_slot else counters
         mean_real = real_counts.mean(dim=-1, keepdim=True)
         update = self.update_rate * torch.sign(mean_real - real_counts)
-        # strict: a router list that changed under the callback would leave the tail on a frozen bias.
-        for router, upd in zip(routers, update, strict=True):
+        bias_dtype = routers[0].balancing_biases.dtype
+        same_dev_dtype = all(
+            r.balancing_biases.device == device and r.balancing_biases.dtype == bias_dtype for r in routers
+        )
+        if same_dev_dtype:
+            upd_cast = update if update.dtype == bias_dtype else update.to(bias_dtype)
+            upd_list = list(upd_cast.unbind(0))
             if self.exclude_last_slot:
-                router.balancing_biases[:-1].add_(upd)
-                router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
+                torch._foreach_add_([r.balancing_biases[:-1] for r in routers], upd_list)
+                discard = torch.full((1,), _DISCARD_SLOT_BIAS, dtype=bias_dtype, device=device)
+                torch._foreach_copy_([r.balancing_biases[-1:] for r in routers], [discard] * len(routers))
             else:
-                router.balancing_biases.add_(upd)
-            router.expert_load_counter.zero_()
+                torch._foreach_add_([r.balancing_biases for r in routers], upd_list)
+        else:
+            # strict: a router list that changed under the callback would leave the tail on a frozen bias.
+            for router, upd in zip(routers, update, strict=True):
+                if self.exclude_last_slot:
+                    router.balancing_biases[:-1].add_(upd)
+                    router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
+                else:
+                    router.balancing_biases.add_(upd)
+        if all(c.device == device for c in raw_counters):
+            torch._foreach_zero_(raw_counters)
+        else:
+            for c in raw_counters:
+                c.zero_()
 
         if self._first_log:
             if is_global_main_process():

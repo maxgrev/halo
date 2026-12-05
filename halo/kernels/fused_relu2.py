@@ -15,6 +15,7 @@ import triton.language as tl
 
 from halo.env import env_flag
 from halo.kernels.fused_glu import _as_rows, _computes_exactly, _glu_launch
+from halo.kernels.triton_launch import fast_launch, int_spec_mask, tensor_spec_mask
 
 _RELU2_HITS = 0
 
@@ -179,15 +180,28 @@ def _launch_relu2_fwd(x2d: torch.Tensor, active_rows_ptr: torch.Tensor | None = 
             grid, tile = _glu_launch(n_rows, width)
             if has_active:
                 grid = (min(grid[0], 1024), grid[1])
-            _relu2_fwd_kernel[grid](
-                x2d,
-                out,
-                active_rows_ptr if has_active else out,
-                n_rows,
-                width,
-                x2d.stride(0),
-                HAS_ACTIVE_ROWS=has_active,
-                **tile,
+            act_arg = active_rows_ptr if has_active else out
+            s_x = x2d.stride(0)
+            fast_launch(
+                _relu2_fwd_kernel,
+                (
+                    x2d.dtype,
+                    act_arg.dtype,
+                    has_active,
+                    tile["BLOCK_M"],
+                    tile["ROWS"],
+                    tile.get("num_warps", 4),
+                    tensor_spec_mask((x2d, out, act_arg)),
+                    int_spec_mask((width, s_x)),
+                ),
+                grid,
+                (x2d, out, act_arg, n_rows, width, s_x),
+                {"HAS_ACTIVE_ROWS": has_active, **tile},
+                dev_idx=(
+                    x2d.device.index
+                    if x2d.device.index is not None
+                    else (torch.cuda.current_device() if x2d.is_cuda else -1)
+                ),
             )
     return out
 
@@ -212,16 +226,26 @@ def _launch_relu2_bwd(x2d: torch.Tensor, grad_out: torch.Tensor) -> torch.Tensor
             )
         else:
             grid, tile = _glu_launch(n_rows, width)
-            _relu2_bwd_kernel[grid](
-                x2d,
-                dout2d,
-                dx,
-                n_rows,
-                width,
-                x2d.stride(0),
-                dout2d.stride(0),
-                dx.stride(0),
-                **tile,
+            s_x, s_do, s_dx = x2d.stride(0), dout2d.stride(0), dx.stride(0)
+            fast_launch(
+                _relu2_bwd_kernel,
+                (
+                    x2d.dtype,
+                    dout2d.dtype,
+                    tile["BLOCK_M"],
+                    tile["ROWS"],
+                    tile.get("num_warps", 4),
+                    tensor_spec_mask((x2d, dout2d, dx)),
+                    int_spec_mask((width, s_x, s_do, s_dx)),
+                ),
+                grid,
+                (x2d, dout2d, dx, n_rows, width, s_x, s_do, s_dx),
+                tile,
+                dev_idx=(
+                    x2d.device.index
+                    if x2d.device.index is not None
+                    else (torch.cuda.current_device() if x2d.is_cuda else -1)
+                ),
             )
     return dx
 

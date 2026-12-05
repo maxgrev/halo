@@ -9,6 +9,7 @@ import triton.language as tl
 
 from halo.env import env_flag
 from halo.kernels.histogram import sync_free_bincount
+from halo.kernels.triton_launch import fast_launch, int_spec_mask, tensor_spec_mask
 
 _BLOCK_H = 1024
 _BLOCK_H_V2 = 512
@@ -137,6 +138,7 @@ def _gather_reduce_v2_kernel(
     weight_ptr,
     inv_map_ptr,
     out_ptr,
+    active_rows_ptr,
     n_src,
     hidden,
     out_stride_row,
@@ -145,9 +147,9 @@ def _gather_reduce_v2_kernel(
     OUT_COLS: tl.constexpr,
     BLOCK_H: tl.constexpr,
     ALIGNED8: tl.constexpr,
+    HAS_ACTIVE_ROWS: tl.constexpr = False,
 ):
-    """V2 gather-reduce with warp-uniform sentinel skip, BLOCK_H=512, and 128-bit vector IO hints."""
-    row = tl.program_id(0).to(tl.int64)
+    """V2 gather-reduce with warp-uniform sentinel skip, BLOCK_H=512, 128-bit vector IO, and active-rows skip."""
     col_start = tl.program_id(1) * BLOCK_H
     cols = col_start + tl.arange(0, BLOCK_H)
     if ALIGNED8:
@@ -155,9 +157,36 @@ def _gather_reduce_v2_kernel(
         tl.assume(out_stride_row % 8 == 0)
         cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
     out_mask = cols < OUT_COLS
+    col_mask = cols < hidden
+    if HAS_ACTIVE_ROWS:
+        limit = tl.load(active_rows_ptr).to(tl.int64)
+        row = tl.program_id(0).to(tl.int64)
+        step = tl.num_programs(0).to(tl.int64)
+        while row < limit:
+            acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            if col_start < hidden:
+                inv_row_ptr = inv_map_ptr + row * TOP_K
+                for k in tl.static_range(TOP_K):
+                    src_row = tl.load(inv_row_ptr + k).to(tl.int64)
+                    if src_row < n_src:
+                        src_off = src_row * hidden
+                        if ALIGNED8:
+                            src_off = tl.multiple_of(src_off, 8)
+                        vals = tl.load(src_ptr + src_off + cols, mask=col_mask, other=0.0).to(tl.float32)
+                        if HAS_WEIGHT:
+                            vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
+                        acc += vals
+                if col_start + BLOCK_H > hidden:
+                    acc = tl.where(col_mask, acc, 0.0)
+            out_off = row * out_stride_row
+            if ALIGNED8:
+                out_off = tl.multiple_of(out_off, 8)
+            tl.store(out_ptr + out_off + cols, acc, mask=out_mask)
+            row += step
+        return
+    row = tl.program_id(0).to(tl.int64)
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     if col_start < hidden:
-        col_mask = cols < hidden
         inv_row_ptr = inv_map_ptr + row * TOP_K
         for k in tl.static_range(TOP_K):
             src_row = tl.load(inv_row_ptr + k).to(tl.int64)
@@ -339,6 +368,7 @@ def _gather_reduce(
     weight: torch.Tensor | None,
     *,
     wire_padded_cols: int = 0,
+    active_rows_ptr: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight.
 
@@ -360,25 +390,45 @@ def _gather_reduce(
         out = buf
     if n_out == 0:
         return out
-    src = src.contiguous()
-    weight_c = weight.contiguous() if weight is not None else src
-    inv_map_c = inv_map.contiguous()
-    if moe_permute_v2_enabled():
-        grid = (n_out, triton.cdiv(out_cols, _BLOCK_H_V2))
-        _gather_reduce_v2_kernel[grid](
-            src,
-            weight_c,
-            inv_map_c,
-            buf,
-            src.shape[0],
-            hidden,
-            out_cols,
-            TOP_K=top_k,
-            HAS_WEIGHT=weight is not None,
-            OUT_COLS=out_cols,
-            BLOCK_H=_BLOCK_H_V2,
-            ALIGNED8=(hidden % 8 == 0 and out_cols % 8 == 0),
-            num_warps=4,
+    if not src.is_contiguous():
+        src = src.contiguous()
+    weight_c = (weight if weight.is_contiguous() else weight.contiguous()) if weight is not None else src
+    inv_map_c = inv_map if inv_map.is_contiguous() else inv_map.contiguous()
+    has_active = active_rows_ptr is not None
+    if moe_permute_v2_enabled() or has_active:
+        act_arg = active_rows_ptr if has_active else inv_map_c
+        aligned8 = hidden % 8 == 0 and out_cols % 8 == 0
+        grid = (min(n_out, 2048) if has_active else n_out, triton.cdiv(out_cols, _BLOCK_H_V2))
+        dev_idx = src.device.index if src.device.index is not None else torch.cuda.current_device()
+        fast_launch(
+            _gather_reduce_v2_kernel,
+            (
+                src.dtype,
+                weight_c.dtype,
+                inv_map_c.dtype,
+                buf.dtype,
+                act_arg.dtype,
+                top_k,
+                weight is not None,
+                out_cols,
+                _BLOCK_H_V2,
+                aligned8,
+                has_active,
+                int_spec_mask((hidden,)),
+                tensor_spec_mask((src, weight_c, inv_map_c, buf, act_arg)),
+            ),
+            grid,
+            (src, weight_c, inv_map_c, buf, act_arg, src.shape[0], hidden, out_cols),
+            {
+                "TOP_K": top_k,
+                "HAS_WEIGHT": weight is not None,
+                "OUT_COLS": out_cols,
+                "BLOCK_H": _BLOCK_H_V2,
+                "ALIGNED8": aligned8,
+                "HAS_ACTIVE_ROWS": has_active,
+                "num_warps": 4,
+            },
+            dev_idx=dev_idx,
         )
         _MOE_PERMUTE_HITS["v2_gather_reduce"] += 1
     else:
@@ -415,10 +465,13 @@ def gather_reduce_rows(
     weight: torch.Tensor | None = None,
     *,
     wire_padded_cols: int = 0,
+    active_rows_ptr: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``."""
     if src.is_cuda:
-        return _gather_reduce(src, inv_map, weight, wire_padded_cols=wire_padded_cols)
+        return _gather_reduce(
+            src, inv_map, weight, wire_padded_cols=wire_padded_cols, active_rows_ptr=active_rows_ptr
+        )
     return padded_gather_reduce(src, inv_map, weight)
 
 
@@ -445,19 +498,32 @@ def gather_permute_forward_cuda(
         has_active = active_n_ptr is not None
         if moe_permute_v2_enabled() or has_active:
             src_stride = tokens.stride(0)
+            act_arg = active_n_ptr if has_active else idx
+            aligned8 = hidden % 8 == 0 and src_stride % 8 == 0
             grid = (min(n_dst, 1024) if has_active else n_dst, triton.cdiv(hidden, _BLOCK_H_V2))
-            _gather_permute_fwd_v2_kernel[grid](
-                tokens,
-                idx,
-                out,
-                active_n_ptr if has_active else idx,
-                n_dst,
-                hidden,
-                src_stride,
-                HAS_ACTIVE_N=has_active,
-                BLOCK_H=_BLOCK_H_V2,
-                ALIGNED8=(hidden % 8 == 0 and src_stride % 8 == 0),
-                num_warps=4,
+            dev_idx = tokens.device.index if tokens.device.index is not None else torch.cuda.current_device()
+            fast_launch(
+                _gather_permute_fwd_v2_kernel,
+                (
+                    tokens.dtype,
+                    idx.dtype,
+                    out.dtype,
+                    act_arg.dtype,
+                    has_active,
+                    _BLOCK_H_V2,
+                    aligned8,
+                    int_spec_mask((hidden,)),
+                    tensor_spec_mask((tokens, idx, out, act_arg)),
+                ),
+                grid,
+                (tokens, idx, out, act_arg, n_dst, hidden, src_stride),
+                {
+                    "HAS_ACTIVE_N": has_active,
+                    "BLOCK_H": _BLOCK_H_V2,
+                    "ALIGNED8": aligned8,
+                    "num_warps": 4,
+                },
+                dev_idx=dev_idx,
             )
             _MOE_PERMUTE_HITS["v2_gather_fwd"] += 1
         else:
@@ -537,22 +603,46 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         if n_sorted:
             if moe_permute_v2_enabled():
                 grad_out_stride = grad_out.stride(0)
-                _weighted_unpermute_bwd_v2_kernel[(n_sorted,)](
-                    grad_out,
-                    # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
-                    expert_out if ctx.weight_grad else grad_expert,
-                    weights,
-                    sorted_token_idx,
-                    grad_expert,
-                    grad_weights,
-                    sorted_token_idx,
-                    hidden,
-                    grad_out_stride,
-                    int(ctx.weight_grad),
-                    HAS_ACTIVE_N=False,
-                    BLOCK_H=_BLOCK_H,
-                    ALIGNED8=(hidden % 8 == 0 and grad_out_stride % 8 == 0),
-                    num_warps=4,
+                exp_arg = expert_out if ctx.weight_grad else grad_expert
+                aligned8 = hidden % 8 == 0 and grad_out_stride % 8 == 0
+                dev_idx = grad_out.device.index if grad_out.device.index is not None else torch.cuda.current_device()
+                fast_launch(
+                    _weighted_unpermute_bwd_v2_kernel,
+                    (
+                        grad_out.dtype,
+                        exp_arg.dtype,
+                        weights.dtype,
+                        sorted_token_idx.dtype,
+                        grad_expert.dtype,
+                        grad_weights.dtype,
+                        False,
+                        _BLOCK_H,
+                        aligned8,
+                        int_spec_mask((hidden,)),
+                        tensor_spec_mask(
+                            (grad_out, exp_arg, weights, sorted_token_idx, grad_expert, grad_weights, sorted_token_idx)
+                        ),
+                    ),
+                    (n_sorted,),
+                    (
+                        grad_out,
+                        exp_arg,
+                        weights,
+                        sorted_token_idx,
+                        grad_expert,
+                        grad_weights,
+                        sorted_token_idx,
+                        hidden,
+                        grad_out_stride,
+                        int(ctx.weight_grad),
+                    ),
+                    {
+                        "HAS_ACTIVE_N": False,
+                        "BLOCK_H": _BLOCK_H,
+                        "ALIGNED8": aligned8,
+                        "num_warps": 4,
+                    },
+                    dev_idx=dev_idx,
                 )
                 _MOE_PERMUTE_HITS["v2_unpermute_bwd"] += 1
             else:
