@@ -21,11 +21,13 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra.libdevice import tanh as tl_tanh
 
     _HAS_TRITON = True
 except ImportError:
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
+    tl_tanh = None  # type: ignore[assignment]
     _HAS_TRITON = False
 
 
@@ -161,7 +163,11 @@ def choose_slab_rows(
         max_bytes = int(2.5 * (1024**3))
     else:
         cap = 4096 if device.type == "cuda" and vocab_size <= 160_000 and elem_bytes <= 2 and vram_gib >= 75.0 else 2048
-        max_bytes = int(1.5 * (1024**3)) if vram_gib >= 75.0 else int(0.75 * (1024**3))
+        if device.type == "cuda" and vocab_size > 160_000 and elem_bytes <= 2 and vram_gib >= 75.0:
+            cap = 2048
+            max_bytes = int(1.0 * (1024**3))
+        else:
+            max_bytes = int(1.5 * (1024**3)) if vram_gib >= 75.0 else int(0.75 * (1024**3))
     row_bytes = max(vocab_size, 1) * max(elem_bytes, 1)
     while cap > 128 and cap * row_bytes > max_bytes:
         cap //= 2
@@ -226,12 +232,17 @@ if _HAS_TRITON:
         stride_row,
         n_cols,
         ignore_index,
+        logit_scale,
+        softcap,
+        inv_softcap,
         BLOCK_SIZE: tl.constexpr,
         STORE_GRAD: tl.constexpr,
         COMPUTE_ACC: tl.constexpr,
         ALIGNED8: tl.constexpr = False,
         EXACT_COLS: tl.constexpr = False,
         USE_EXP2: tl.constexpr = True,
+        HAS_LOGIT_SCALE: tl.constexpr = False,
+        HAS_SOFTCAP: tl.constexpr = False,
     ):
         LOG2E: tl.constexpr = 1.4426950408889634
         LN2: tl.constexpr = 0.6931471805599453
@@ -260,6 +271,10 @@ if _HAS_TRITON:
         else:
             in_bounds = (target >= 0) & (target < n_cols)
             target_logit = tl.load(row_ptr + target, mask=in_bounds, other=0.0).to(tl.float32)
+            if HAS_LOGIT_SCALE:
+                target_logit = target_logit * logit_scale
+            if HAS_SOFTCAP:
+                target_logit = tl_tanh(target_logit * inv_softcap) * softcap
             m = tl.full((), -float("inf"), dtype=tl.float32)
             d = tl.full((), 0.0, dtype=tl.float32)
             beaten = tl.full((), 0, dtype=tl.int32)
@@ -270,9 +285,18 @@ if _HAS_TRITON:
                     cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
                 if EXACT_COLS:
                     x = tl.load(row_ptr + cols).to(tl.float32)
+                    if HAS_LOGIT_SCALE:
+                        x = x * logit_scale
+                    if HAS_SOFTCAP:
+                        x = tl_tanh(x * inv_softcap) * softcap
                 else:
                     mask = cols < n_cols
-                    x = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+                    x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                    if HAS_LOGIT_SCALE:
+                        x = x * logit_scale
+                    if HAS_SOFTCAP:
+                        x = tl_tanh(x * inv_softcap) * softcap
+                    x = tl.where(mask, x, -float("inf"))
                 block_max = tl.max(x, axis=0)
                 new_m = tl.maximum(m, block_max)
                 if USE_EXP2:
@@ -304,11 +328,26 @@ if _HAS_TRITON:
                         cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
                     if EXACT_COLS:
                         x = tl.load(row_ptr + cols).to(tl.float32)
+                        if HAS_LOGIT_SCALE:
+                            x = x * logit_scale
+                        if HAS_SOFTCAP:
+                            t = tl_tanh(x * inv_softcap)
+                            x = t * softcap
                     else:
                         mask = cols < n_cols
-                        x = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+                        x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                        if HAS_LOGIT_SCALE:
+                            x = x * logit_scale
+                        if HAS_SOFTCAP:
+                            t = tl_tanh(x * inv_softcap)
+                            x = t * softcap
+                        x = tl.where(mask, x, -float("inf"))
                     p = tl.math.exp2((x - lse) * LOG2E) if USE_EXP2 else tl.exp(x - lse)
                     p = tl.where(cols.to(tl.int64) == target, p - 1.0, p)
+                    if HAS_SOFTCAP:
+                        p = p * (1.0 - t * t)
+                    if HAS_LOGIT_SCALE:
+                        p = p * logit_scale
                     if EXACT_COLS:
                         tl.store(row_ptr + cols, p.to(logits_ptr.dtype.element_ty), eviction_policy="evict_first")
                     else:
@@ -688,6 +727,8 @@ def _ce_chunk_triton(
     ignore_index: int,
     store_grad: bool,
     compute_acc: bool,
+    logit_scale: float | None = None,
+    softcap: float | None = None,
 ) -> None:
     cur_rows, n_cols = logits_chunk.shape
     if cur_rows == 0:
@@ -696,6 +737,11 @@ def _ce_chunk_triton(
     stride_row = logits_chunk.stride(0)
     aligned8 = (stride_row % 8 == 0) and ((logits_chunk.data_ptr() & 15) == 0)
     exact_cols = (n_cols % block_size) == 0
+    has_scale = logit_scale is not None
+    has_softcap = softcap is not None
+    scale_val = float(logit_scale) if has_scale else 1.0
+    cap_val = float(softcap) if has_softcap else 1.0
+    inv_cap_val = (1.0 / cap_val) if has_softcap else 1.0
     _sync_free_ce_chunk_kernel[(cur_rows,)](
         logits_chunk,
         targets_chunk,
@@ -705,12 +751,17 @@ def _ce_chunk_triton(
         stride_row,
         n_cols,
         ignore_index,
+        scale_val,
+        cap_val,
+        inv_cap_val,
         BLOCK_SIZE=block_size,
         STORE_GRAD=store_grad,
         COMPUTE_ACC=compute_acc,
         ALIGNED8=aligned8,
         EXACT_COLS=exact_cols,
         USE_EXP2=True,
+        HAS_LOGIT_SCALE=has_scale,
+        HAS_SOFTCAP=has_softcap,
         num_warps=num_warps,
     )
     _sync_free_flce_counts["triton_chunks"] += 1
@@ -723,9 +774,18 @@ def _ce_chunk_torch(
     ignore_index: int,
     store_grad: bool,
     compute_acc: bool,
+    logit_scale: float | None = None,
+    softcap: float | None = None,
 ) -> None:
     """Sync-free pure-PyTorch FP32 CE chunk used on CPU (and if Triton is unavailable)."""
     logits_f32 = logits_chunk.float()
+    if logit_scale is not None:
+        logits_f32 = logits_f32 * float(logit_scale)
+    tanh_vals: torch.Tensor | None = None
+    if softcap is not None:
+        cap = float(softcap)
+        tanh_vals = torch.tanh(logits_f32 / cap)
+        logits_f32 = tanh_vals * cap
     valid_mask = targets_chunk != ignore_index
     safe_targets = targets_chunk.masked_fill(~valid_mask, 0)
     lse = torch.logsumexp(logits_f32, dim=-1)
@@ -747,6 +807,10 @@ def _ce_chunk_torch(
             torch.where(valid_mask, -1.0, 0.0).to(torch.float32).unsqueeze(-1),
         )
         probs.mul_(valid_mask.to(torch.float32).unsqueeze(-1))
+        if tanh_vals is not None:
+            probs.mul_(1.0 - tanh_vals * tanh_vals)
+        if logit_scale is not None:
+            probs.mul_(float(logit_scale))
         logits_chunk.copy_(probs.to(logits_chunk.dtype))
     _sync_free_flce_counts["torch_chunks"] += 1
 
@@ -773,6 +837,8 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
         chunk_rows: int | None,
         grad_enabled: bool,
         compaction_plan: _AsyncFLCECompactionPlan | None,
+        logit_scale: float | None,
+        softcap: float | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         device = hidden_2d.device
         n_rows, hidden_size = hidden_2d.shape
@@ -894,7 +960,14 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
                     logits_chunk.add_(b_proj)
 
                 _ce_chunk_triton(
-                    logits_chunk, t_chunk, stats_chunk, ignore_index, need_any_grad, return_token_accuracy
+                    logits_chunk,
+                    t_chunk,
+                    stats_chunk,
+                    ignore_index,
+                    need_any_grad,
+                    return_token_accuracy,
+                    logit_scale=logit_scale,
+                    softcap=softcap,
                 )
 
                 if need_d_weight:
@@ -938,11 +1011,25 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
 
                 if use_triton:
                     _ce_chunk_triton(
-                        logits_chunk, t_chunk, stats_chunk, ignore_index, need_any_grad, return_token_accuracy
+                        logits_chunk,
+                        t_chunk,
+                        stats_chunk,
+                        ignore_index,
+                        need_any_grad,
+                        return_token_accuracy,
+                        logit_scale=logit_scale,
+                        softcap=softcap,
                     )
                 else:
                     _ce_chunk_torch(
-                        logits_chunk, t_chunk, stats_chunk, ignore_index, need_any_grad, return_token_accuracy
+                        logits_chunk,
+                        t_chunk,
+                        stats_chunk,
+                        ignore_index,
+                        need_any_grad,
+                        return_token_accuracy,
+                        logit_scale=logit_scale,
+                        softcap=softcap,
                     )
 
                 if need_d_hidden and d_hidden is not None:
@@ -1010,7 +1097,7 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
         if d_bias is not None:
             d_bias = (d_bias * grad_scale).to(ctx.bias_dtype)
 
-        return d_hidden, d_weight, d_bias, None, None, None, None, None, None, None
+        return d_hidden, d_weight, d_bias, None, None, None, None, None, None, None, None, None
 
 
 def sync_free_causal_lm_loss(
@@ -1025,6 +1112,8 @@ def sync_free_causal_lm_loss(
     return_token_accuracy: bool = False,
     chunk_rows: int | None = None,
     compaction_plan: _AsyncFLCECompactionPlan | None = None,
+    logit_scale: float | None = None,
+    softcap: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Compute causal-LM fused linear cross-entropy and optional token accuracy with zero host syncs.
 
@@ -1087,5 +1176,7 @@ def sync_free_causal_lm_loss(
         chunk_rows,
         torch.is_grad_enabled(),
         active_plan,
+        logit_scale,
+        softcap,
     )
     return loss, token_accuracy if return_token_accuracy else None

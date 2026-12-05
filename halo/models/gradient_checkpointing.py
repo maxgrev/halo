@@ -19,6 +19,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, ep_dispatch_capacity
 from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
+from halo.env import env_flag, env_int
 
 logger = logging.getLogger(__name__)
 
@@ -559,3 +560,212 @@ def _call_with_gradient_carrying_input(self, *args, **kwargs):
 
 # At import, as every trainer imports this module and every transformers layer that checkpoints itself runs this call.
 GradientCheckpointingLayer.__call__ = _call_with_gradient_carrying_input
+
+
+_DENSE_VRAM_CACHE: dict[int, int] = {}
+
+
+def _device_total_vram_bytes(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    total = _DENSE_VRAM_CACHE.get(idx)
+    if total is None:
+        total = int(torch.cuda.get_device_properties(idx).total_memory)
+        _DENSE_VRAM_CACHE[idx] = total
+    return total
+
+
+def estimate_dense_layer_activation_bytes(
+    num_tokens: int,
+    hidden_size: int,
+    intermediate_size: int,
+    q_dim: int,
+    elem_bytes: int = 2,
+) -> int:
+    """Conservative per-layer activation footprint (bytes) for an uncheckpointed dense LoRA decoder layer."""
+    elems_per_token = 12 * hidden_size + (7 * intermediate_size) // 2 + 6 * q_dim
+    return max(1, int(num_tokens)) * max(1, elems_per_token) * max(2, int(elem_bytes))
+
+
+def compute_dense_direct_layer_count(
+    num_layers: int,
+    num_tokens: int,
+    hidden_size: int,
+    intermediate_size: int,
+    q_dim: int,
+    total_vram_bytes: int,
+    allocated_bytes: int,
+    *,
+    reserve_gib: float = 14.0,
+    elem_bytes: int = 2,
+) -> int:
+    """Return how many decoder layers (0..``num_layers``) safely run without checkpoint recomputation.
+
+    Accounts for the saved boundary ``hidden_states`` of all checkpointed layers plus one active
+    layer's backward/recompute workspace so long contexts (16k/32k/49k) stay OOM-free.
+    """
+    if num_layers <= 0 or num_tokens <= 0:
+        return 0
+    reserve_bytes = int(max(0.0, float(reserve_gib)) * (1024**3))
+    avail_bytes = max(0, int(total_vram_bytes) - int(allocated_bytes) - reserve_bytes)
+    if avail_bytes <= 0:
+        return 0
+    eb = max(2, int(elem_bytes))
+    per_layer = estimate_dense_layer_activation_bytes(
+        num_tokens, hidden_size, intermediate_size, q_dim, elem_bytes=eb
+    )
+    ckpt_input_bytes = max(1, int(num_tokens)) * max(1, int(hidden_size)) * eb
+    fixed_bytes = int(num_layers) * ckpt_input_bytes + per_layer
+    if avail_bytes <= fixed_bytes:
+        return 0
+    delta_per_direct = max(1, per_layer - ckpt_input_bytes)
+    return min(int(num_layers), (avail_bytes - fixed_bytes) // delta_per_direct)
+
+
+def _infer_layer_dims(layer: nn.Module, hidden_size: int) -> tuple[int, int]:
+    mlp = getattr(layer, "mlp", None)
+    inter = getattr(mlp, "intermediate_size", None)
+    if not isinstance(inter, int) or inter <= 0:
+        gate_proj = getattr(mlp, "gate_proj", None)
+        inter = getattr(gate_proj, "out_features", None)
+    if not isinstance(inter, int) or inter <= 0:
+        inter = hidden_size * 3
+
+    attn = getattr(layer, "self_attn", None)
+    q_proj = getattr(attn, "q_proj", None)
+    q_dim = getattr(q_proj, "out_features", None)
+    if not isinstance(q_dim, int) or q_dim <= 0:
+        q_dim = hidden_size
+    return int(inter), int(q_dim)
+
+
+class _DenseBudgetState:
+    __slots__ = ("num_layers", "direct_start_idx", "reserve_gib")
+
+    def __init__(self, num_layers: int, reserve_gib: float):
+        self.num_layers = num_layers
+        self.direct_start_idx = num_layers
+        self.reserve_gib = reserve_gib
+
+
+def _make_dense_budget_checkpoint_func(
+    inner: Callable,
+    *,
+    layer: nn.Module,
+    layer_idx: int,
+    state: _DenseBudgetState,
+) -> Callable:
+    if getattr(inner, "_dense_budget_wrapped", False):
+        inner = inner.__wrapped__
+
+    @functools.wraps(inner)
+    def budgeted(function: Callable, *args, **kwargs):
+        training_forward = torch.is_grad_enabled() and not in_backward_pass()
+        if training_forward and env_flag("HALO_DENSE_ADAPTIVE_GC", True):
+            hs = _extract_hidden_tensor(function, args, kwargs)
+            if hs is not None and _is_direct_eligible_tensor(hs) and hs.shape[-1] > 0:
+                if layer_idx == 0:
+                    hidden_size = int(hs.shape[-1])
+                    num_tokens = int(hs.numel() // hidden_size)
+                    inter_size, q_dim = _infer_layer_dims(layer, hidden_size)
+                    total_vram = _device_total_vram_bytes(hs.device)
+                    alloc_now = int(torch.cuda.memory_allocated(hs.device))
+                    max_override = env_int("HALO_DENSE_GC_MAX_DIRECT_LAYERS", -1)
+                    k_direct = compute_dense_direct_layer_count(
+                        state.num_layers,
+                        num_tokens,
+                        hidden_size,
+                        inter_size,
+                        q_dim,
+                        total_vram,
+                        alloc_now,
+                        reserve_gib=state.reserve_gib,
+                        elem_bytes=hs.element_size(),
+                    )
+                    if max_override >= 0:
+                        k_direct = min(k_direct, max_override)
+                    state.direct_start_idx = state.num_layers - k_direct
+                if layer_idx >= state.direct_start_idx:
+                    _GC_HITS["direct_hits"] += 1
+                    return function(*args, **kwargs)
+        if training_forward:
+            _GC_HITS["checkpoint_hits"] += 1
+        return inner(function, *args, **kwargs)
+
+    budgeted._dense_budget_wrapped = True
+    return budgeted
+
+
+def _rescope_dense_budget_on_reenable(model: nn.Module, *, reserve_gib: float) -> None:
+    targets: list[nn.Module] = [model]
+    inner_base = getattr(model, "base_model", None)
+    if isinstance(inner_base, nn.Module) and inner_base is not model:
+        targets.append(inner_base)
+        inner_model = getattr(inner_base, "model", None)
+        if isinstance(inner_model, nn.Module) and inner_model not in targets:
+            targets.append(inner_model)
+    for target in targets:
+        for method, kwargs_name in (
+            ("gradient_checkpointing_enable", "gradient_checkpointing_kwargs"),
+            ("activation_checkpointing_enable", "activation_checkpointing_kwargs"),
+        ):
+            enable = getattr(target, method, None)
+            if enable is None:
+                continue
+            if getattr(enable, "_dense_budget_reenable", False):
+                continue
+
+            @functools.wraps(enable)
+            def wrapped_enable(
+                checkpointing_kwargs=None,
+                every_n_layers: int = 1,
+                offload: bool = False,
+                _orig=enable,
+                _kw_name=kwargs_name,
+                **named,
+            ):
+                checkpointing_kwargs = named.pop(_kw_name, checkpointing_kwargs)
+                kwargs, every_n_layers, offload = _split_enable_kwargs(checkpointing_kwargs, every_n_layers, offload)
+                res = _orig(**{_kw_name: kwargs}, every_n_layers=every_n_layers, offload=offload, **named)
+                install_dense_budgeted_gc(model, reserve_gib=reserve_gib, hook_reenable=False)
+                return res
+
+            wrapped_enable._dense_budget_reenable = True
+            setattr(target, method, wrapped_enable)
+
+
+def install_dense_budgeted_gc(
+    model: nn.Module,
+    *,
+    reserve_gib: float = 14.0,
+    hook_reenable: bool = True,
+) -> int:
+    """Wrap each ``nn.ModuleList`` stack of checkpointed dense layers with per-step HBM-budgeted direct execution.
+
+    Grouping by ``nn.ModuleList`` keeps vision encoder stacks independent from text decoder stacks on multimodal
+    composites (e.g., Muse-Glimmer's 50-layer vision tower vs 52-layer text decoder).
+    """
+    wrapped = 0
+    seen: set[int] = set()
+    for module in model.modules():
+        if not isinstance(module, nn.ModuleList):
+            continue
+        stack = [
+            child
+            for child in module
+            if getattr(child, "_gradient_checkpointing_func", None) is not None and id(child) not in seen
+        ]
+        if not stack:
+            continue
+        state = _DenseBudgetState(len(stack), reserve_gib=reserve_gib)
+        for idx, layer in enumerate(stack):
+            layer._gradient_checkpointing_func = _make_dense_budget_checkpoint_func(
+                layer._gradient_checkpointing_func,
+                layer=layer,
+                layer_idx=idx,
+                state=state,
+            )
+            seen.add(id(layer))
+            wrapped += 1
+    if hook_reenable:
+        _rescope_dense_budget_on_reenable(model, reserve_gib=reserve_gib)
+    return wrapped

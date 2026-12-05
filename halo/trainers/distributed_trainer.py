@@ -40,6 +40,7 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
+from halo.models.gradient_checkpointing import install_dense_budgeted_gc
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -59,6 +60,7 @@ from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import verify_output_filesystem_sharing
 from halo.runtime.ranks import (
     get_global_rank,
+    get_global_world_size,
     is_global_main_process,
 )
 from halo.trainers.construction.accelerator import AcceleratorMixin, accelerate_manages_ddp, accelerate_manages_fsdp
@@ -541,6 +543,7 @@ class DistributedTrainerMixin(
         self._param_id_caches.clear()
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
+        self._install_dense_adaptive_gradient_checkpointing()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
         # so they see a frozen base.
         peft_model = find_peft_model(self.model)
@@ -564,6 +567,30 @@ class DistributedTrainerMixin(
         if self._fsdp_wrapped:
             self._register_output_capturing_for_fsdp()
         self._apply_torch_compile()
+
+    def _install_dense_adaptive_gradient_checkpointing(self) -> None:
+        """Arm dynamic HBM-budgeted GC on single-GPU dense models with ``>=75 GiB`` VRAM."""
+        if self._ep_layers() or not getattr(self.args, "gradient_checkpointing", False):
+            return
+        config = self.parallelism_config
+        if (
+            not env_flag("HALO_DENSE_ADAPTIVE_GC", True)
+            or config.is_pp_mode
+            or config.is_cp_mode
+            or config.is_tp_mode
+            or get_global_world_size() != 1
+            or not torch.cuda.is_available()
+        ):
+            return
+        total_gib = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024**3)
+        if total_gib < 75.0:
+            return
+        wrapped = install_dense_budgeted_gc(self.model, reserve_gib=14.0)
+        if wrapped > 0 and is_global_main_process():
+            logger.info(
+                f"Dense HBM-budgeted gradient checkpointing armed on {wrapped} modules "
+                f"(VRAM={total_gib:.1f} GiB, reserve=14.0 GiB)"
+            )
 
     def _move_model_to_device(self, model, device):
         verify_no_meta_tensors(model)
