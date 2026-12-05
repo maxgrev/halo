@@ -525,6 +525,7 @@ class _LegacyBackend(DeepEPBackend):
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)
         self._enable_async_worst_tokens: bool = False
+        self.resolved_num_sms: int | None = None
         if DEEPEP_NUM_QPS:
             warn_once(
                 logger,
@@ -569,10 +570,11 @@ class _LegacyBackend(DeepEPBackend):
             resolved_sms = DEEPEP_NUM_SMS
             buffer_cls.set_num_sms(resolved_sms)
         elif torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0):
-            hopper_sms = env_non_negative_int("HALO_DEEPEP_HOPPER_LEGACY_SMS", 48)
+            hopper_sms = env_non_negative_int("HALO_DEEPEP_HOPPER_LEGACY_SMS", 64)
             if hopper_sms > 0 and hasattr(buffer_cls, "set_num_sms"):
                 resolved_sms = max(2, hopper_sms - (hopper_sms % 2))
                 buffer_cls.set_num_sms(resolved_sms)
+        self.resolved_num_sms = resolved_sms
         for cfg in (buffer_cls.get_dispatch_config(d.ep_size), buffer_cls.get_combine_config(d.ep_size)):
             num_nvl_bytes = max(num_nvl_bytes, cfg.get_nvl_buffer_size_hint(hidden_bytes, d.ep_size))
         # The byte size is the whole shape: it already folds in hidden, ep_size and the SM pin.
@@ -639,6 +641,42 @@ class _LegacyBackend(DeepEPBackend):
         )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
 
+    def dispatch_forward_async(self, x, topk_idx, topk_weights):
+        """Launch DeepEP dispatch on DeepEP's comm_stream with ``async_finish=True`` when ``num_worst_tokens > 0``
+        (zero-CPU-sync fixed-capacity mode), returning ``(recv_x, recv_topk_idx, recv_topk_weights, handle, None, event)``.
+        Falls back cleanly to synchronous dispatch returning ``(..., tuple(recv_counts), None)`` when ``num_worst_tokens == 0``."""
+        n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
+            topk_idx, self._d.num_experts
+        )
+        num_worst_tokens = self._resolve_async_worst_tokens(x.shape[0], topk_idx.shape[1], x.device)
+        if num_worst_tokens > 0:
+            prev_event = deep_ep().Buffer.capture()
+            recv_x, recv_topk_idx, recv_topk_weights, _recv_counts, handle, event = self.buffer.dispatch(
+                x,
+                topk_idx=topk_idx,
+                topk_weights=topk_weights,
+                num_tokens_per_rank=n_per_rank,
+                num_tokens_per_rdma_rank=n_per_rdma,
+                is_token_in_rank=is_in_rank,
+                num_tokens_per_expert=n_per_expert,
+                num_worst_tokens=num_worst_tokens,
+                previous_event=prev_event,
+                async_finish=True,
+            )
+            self._allow_sync_free_counts = True
+            return recv_x, recv_topk_idx, recv_topk_weights, handle, None, event
+        self._allow_sync_free_counts = False
+        recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, _ = self.buffer.dispatch(
+            x,
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
+            num_tokens_per_rank=n_per_rank,
+            num_tokens_per_rdma_rank=n_per_rdma,
+            is_token_in_rank=is_in_rank,
+            num_tokens_per_expert=n_per_expert,
+        )
+        return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts), None
+
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
         return grad_x, grad_w
@@ -652,7 +690,7 @@ class _LegacyBackend(DeepEPBackend):
         return grad_x
 
     def combine_forward_async(self, x, topk_weights, handle):
-        """Launch 48-SM combine on DeepEP's comm_stream first and return ``(combined_x, EventOverlap)`` so the caller
+        """Launch DeepEP combine on DeepEP's comm_stream first and return ``(combined_x, EventOverlap)`` so the caller
         can overlap compute (e.g. SharedMLP) on the current stream's remaining SMs before waiting."""
         prev_event = deep_ep().Buffer.capture()
         combined_x, _, event = self.buffer.combine(
@@ -665,7 +703,7 @@ class _LegacyBackend(DeepEPBackend):
         return combined_x, event
 
     def combine_backward_async(self, grad_combined_x, handle):
-        """Launch 48-SM combine-backward (dispatch) on DeepEP's comm_stream first and return ``(grad_x, EventOverlap)``."""
+        """Launch DeepEP combine-backward (dispatch) on DeepEP's comm_stream first and return ``(grad_x, EventOverlap)``."""
         prev_event = deep_ep().Buffer.capture()
         grad_x, _, _, _, _, event = self.buffer.dispatch(
             grad_combined_x,
@@ -676,7 +714,7 @@ class _LegacyBackend(DeepEPBackend):
         return grad_x, event
 
     def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
-        """Launch 48-SM dispatch-backward (combine) on DeepEP's comm_stream first and return ``(grad_x, grad_w, EventOverlap)``."""
+        """Launch DeepEP dispatch-backward (combine) on DeepEP's comm_stream first and return ``(grad_x, grad_w, EventOverlap)``."""
         prev_event = deep_ep().Buffer.capture()
         grad_x, grad_w, event = self.buffer.combine(
             grad_recv_x,

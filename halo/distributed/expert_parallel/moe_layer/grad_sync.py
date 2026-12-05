@@ -52,7 +52,7 @@ def ep_async_dp_grad_sync_enabled() -> bool:
 
 def ep_grad_sync_bucket_layers() -> int:
     """Number of completed MoE layers to coalesce into one async DP-average all-reduce (1 = per-layer)."""
-    return env_positive_int("HALO_EP_GRAD_SYNC_BUCKET_LAYERS", 4)
+    return env_positive_int("HALO_EP_GRAD_SYNC_BUCKET_LAYERS", 8)
 
 
 def should_sync_gradients() -> bool:

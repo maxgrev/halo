@@ -135,21 +135,21 @@ def test_legacy_backend_sets_hopper_sms_default_and_override(monkeypatch):
     monkeypatch.delenv("HALO_DEEPEP_HOPPER_LEGACY_SMS", raising=False)
     b1 = backends_mod._LegacyBackend(_FakeDispatcher(ep_size=8))
     b1.ensure(4096, 6, deterministic=False)
-    assert _FakeLegacyBuffer.sms_calls == [48]
+    assert _FakeLegacyBuffer.sms_calls == [64]
 
     # Odd override rounds down to even >= 2.
     monkeypatch.setattr(backends_mod._Arena, "_registry", {})
     monkeypatch.setenv("HALO_DEEPEP_HOPPER_LEGACY_SMS", "35")
     b2 = backends_mod._LegacyBackend(_FakeDispatcher(ep_size=8))
     b2.ensure(4096, 6, deterministic=False)
-    assert _FakeLegacyBuffer.sms_calls == [48, 34]
+    assert _FakeLegacyBuffer.sms_calls == [64, 34]
 
     # Zero disables the Hopper SM pin.
     monkeypatch.setattr(backends_mod._Arena, "_registry", {})
     monkeypatch.setenv("HALO_DEEPEP_HOPPER_LEGACY_SMS", "0")
     b3 = backends_mod._LegacyBackend(_FakeDispatcher(ep_size=8))
     b3.ensure(4096, 6, deterministic=False)
-    assert _FakeLegacyBuffer.sms_calls == [48, 34]
+    assert _FakeLegacyBuffer.sms_calls == [64, 34]
 
 
 def test_elastic_backend_hopper_wide_sms_default_and_kill_switch(monkeypatch):
@@ -1002,7 +1002,7 @@ def test_wave5e_legacy_async_worst_tokens_and_shared_overlap_gating(monkeypatch)
     in, inside a capacity scope, and `cap <= 4096`; `ep_grad_sync_bucket_layers` defaults to 8; `_should_overlap_shared`
     gates off at 4096 and on at 49152."""
     monkeypatch.delenv("HALO_EP_GRAD_SYNC_BUCKET_LAYERS", raising=False)
-    assert grad_sync_mod.ep_grad_sync_bucket_layers() == 4
+    assert grad_sync_mod.ep_grad_sync_bucket_layers() == 8
 
     monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", raising=False)
     monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", raising=False)
