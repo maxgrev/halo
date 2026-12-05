@@ -229,10 +229,19 @@ if _HAS_TRITON:
         BLOCK_SIZE: tl.constexpr,
         STORE_GRAD: tl.constexpr,
         COMPUTE_ACC: tl.constexpr,
+        ALIGNED8: tl.constexpr = False,
+        EXACT_COLS: tl.constexpr = False,
+        USE_EXP2: tl.constexpr = True,
     ):
+        LOG2E: tl.constexpr = 1.4426950408889634
+        LN2: tl.constexpr = 0.6931471805599453
         row_idx = tl.program_id(0).to(tl.int64)
         target = tl.load(targets_ptr + row_idx).to(tl.int64)
-        row_ptr = logits_ptr + row_idx * stride_row
+        if ALIGNED8:
+            tl.assume(stride_row % 8 == 0)
+            row_ptr = logits_ptr + tl.multiple_of(row_idx * stride_row, 8)
+        else:
+            row_ptr = logits_ptr + row_idx * stride_row
 
         if target == ignore_index:
             tl.store(losses_ptr + row_idx, 0.0)
@@ -242,8 +251,12 @@ if _HAS_TRITON:
                 zeros = tl.zeros([BLOCK_SIZE], dtype=tl.float32).to(logits_ptr.dtype.element_ty)
                 for col_start in range(0, n_cols, BLOCK_SIZE):
                     cols = col_start + tl.arange(0, BLOCK_SIZE)
-                    mask = cols < n_cols
-                    tl.store(row_ptr + cols, zeros, mask=mask)
+                    if ALIGNED8:
+                        cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+                    if EXACT_COLS:
+                        tl.store(row_ptr + cols, zeros, eviction_policy="evict_first")
+                    else:
+                        tl.store(row_ptr + cols, zeros, mask=cols < n_cols, eviction_policy="evict_first")
         else:
             in_bounds = (target >= 0) & (target < n_cols)
             target_logit = tl.load(row_ptr + target, mask=in_bounds, other=0.0).to(tl.float32)
@@ -253,20 +266,30 @@ if _HAS_TRITON:
 
             for col_start in range(0, n_cols, BLOCK_SIZE):
                 cols = col_start + tl.arange(0, BLOCK_SIZE)
-                mask = cols < n_cols
-                x = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+                if ALIGNED8:
+                    cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+                if EXACT_COLS:
+                    x = tl.load(row_ptr + cols).to(tl.float32)
+                else:
+                    mask = cols < n_cols
+                    x = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
                 block_max = tl.max(x, axis=0)
                 new_m = tl.maximum(m, block_max)
-                d = tl.where(m == -float("inf"), 0.0, d * tl.exp(m - new_m)) + tl.sum(tl.exp(x - new_m), axis=0)
+                if USE_EXP2:
+                    d = tl.where(
+                        m == -float("inf"), 0.0, d * tl.math.exp2((m - new_m) * LOG2E)
+                    ) + tl.sum(tl.math.exp2((x - new_m) * LOG2E), axis=0)
+                else:
+                    d = tl.where(m == -float("inf"), 0.0, d * tl.exp(m - new_m)) + tl.sum(tl.exp(x - new_m), axis=0)
                 m = new_m
                 if COMPUTE_ACC:
                     cols_i64 = cols.to(tl.int64)
-                    beats = mask & (
-                        ((cols_i64 < target) & (x >= target_logit)) | ((cols_i64 > target) & (x > target_logit))
-                    )
+                    beats = ((cols_i64 < target) & (x >= target_logit)) | ((cols_i64 > target) & (x > target_logit))
+                    if not EXACT_COLS:
+                        beats = beats & (cols < n_cols)
                     beaten = beaten + tl.sum(tl.where(beats, 1, 0), axis=0)
 
-            lse = m + tl.log(d)
+            lse = (m + tl.math.log2(d) * LN2) if USE_EXP2 else (m + tl.log(d))
             tl.store(losses_ptr + row_idx, lse - target_logit)
             tl.store(valid_ptr + row_idx, 1.0)
             if COMPUTE_ACC:
@@ -277,11 +300,24 @@ if _HAS_TRITON:
             if STORE_GRAD:
                 for col_start in range(0, n_cols, BLOCK_SIZE):
                     cols = col_start + tl.arange(0, BLOCK_SIZE)
-                    mask = cols < n_cols
-                    x = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
-                    p = tl.exp(x - lse)
+                    if ALIGNED8:
+                        cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+                    if EXACT_COLS:
+                        x = tl.load(row_ptr + cols).to(tl.float32)
+                    else:
+                        mask = cols < n_cols
+                        x = tl.load(row_ptr + cols, mask=mask, other=-float("inf")).to(tl.float32)
+                    p = tl.math.exp2((x - lse) * LOG2E) if USE_EXP2 else tl.exp(x - lse)
                     p = tl.where(cols.to(tl.int64) == target, p - 1.0, p)
-                    tl.store(row_ptr + cols, p.to(logits_ptr.dtype.element_ty), mask=mask)
+                    if EXACT_COLS:
+                        tl.store(row_ptr + cols, p.to(logits_ptr.dtype.element_ty), eviction_policy="evict_first")
+                    else:
+                        tl.store(
+                            row_ptr + cols,
+                            p.to(logits_ptr.dtype.element_ty),
+                            mask=cols < n_cols,
+                            eviction_policy="evict_first",
+                        )
 
     @triton.jit
     def _flce_count_valid_tiles_kernel(
@@ -642,7 +678,7 @@ def _ce_triton_launch_cfg(n_cols: int) -> tuple[int, int]:
         return triton.next_power_of_2(max(n_cols, 16)), 4
     if n_cols <= 4096:
         return triton.next_power_of_2(n_cols), 8
-    return 4096, 8
+    return 4096, 16
 
 
 def _ce_chunk_triton(
@@ -657,18 +693,24 @@ def _ce_chunk_triton(
     if cur_rows == 0:
         return
     block_size, num_warps = _ce_triton_launch_cfg(n_cols)
+    stride_row = logits_chunk.stride(0)
+    aligned8 = (stride_row % 8 == 0) and ((logits_chunk.data_ptr() & 15) == 0)
+    exact_cols = (n_cols % block_size) == 0
     _sync_free_ce_chunk_kernel[(cur_rows,)](
         logits_chunk,
         targets_chunk,
         stats_chunk[0],
         stats_chunk[1],
         stats_chunk[2],
-        logits_chunk.stride(0),
+        stride_row,
         n_cols,
         ignore_index,
         BLOCK_SIZE=block_size,
         STORE_GRAD=store_grad,
         COMPUTE_ACC=compute_acc,
+        ALIGNED8=aligned8,
+        EXACT_COLS=exact_cols,
+        USE_EXP2=True,
         num_warps=num_warps,
     )
     _sync_free_flce_counts["triton_chunks"] += 1

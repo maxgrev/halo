@@ -111,14 +111,8 @@ def _scatter_reduced_buffer(
         else:
             torch._foreach_copy_(same_dtype_dst, same_dtype_src)
     if bf16_entries:
-        if len(bf16_entries) == 1:
-            grad, start, n = bf16_entries[0]
+        for grad, start, n in bf16_entries:
             grad.copy_(flat_buf[start : start + n].view_as(grad))
-        else:
-            flat_bf16 = flat_buf.to(torch.bfloat16)
-            bf16_dst = [grad for grad, _start, _n in bf16_entries]
-            bf16_src = [flat_bf16[start : start + n].view_as(grad) for grad, start, n in bf16_entries]
-            torch._foreach_copy_(bf16_dst, bf16_src)
 
 
 def _drain_completed_dp_grad_reductions() -> int:

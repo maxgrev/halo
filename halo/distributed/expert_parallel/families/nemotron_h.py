@@ -313,6 +313,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             sw,
             wire_padded_cols=int(wire_padded_cols),
             active_rows_ptr=active_rows_ptr,
+            sorted_inv_map=True,
         )
         del expert_out, exp_c
 
@@ -451,10 +452,10 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         su_w = shared_up_w.to(output_dtype)
         sd_w = shared_down_w.to(output_dtype)
 
-        # Window B1: launch 48-SM DeepEP combine_backward FIRST, overlap SharedMLP BWD on current_stream.
-        # When defer_dw_up is enabled (default), run ALL of SharedMLP BWD in Window B1 (freeing h_2d before routed
-        # expert backward) and run routed expert dW_up in Window B2 concurrent with dispatch_backward_async.
-        defer_dw_up = env_flag("HALO_NEMOTRON_ASYNC_MOE_DEFER_DW_UP", True)
+        # Window B1: launch 48-SM DeepEP combine_backward FIRST, overlap SharedMLP BWD Part 1 on current_stream.
+        # defer_dw_up defaults to False because CUTLASS persistent-CTA grouped_mm (dW_up) contends with 48-SM DeepEP
+        # dispatch_backward in Window B2 while non-persistent cuBLAS SharedMLP Part 2 co-executes cleanly.
+        defer_dw_up = env_flag("HALO_NEMOTRON_ASYNC_MOE_DEFER_DW_UP", False)
         grad_unperm, combine_bwd_evt = ctx.backend.combine_backward_async(grad_out_wire, ctx.handle)
 
         grad_shared_down_w = None
@@ -672,6 +673,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
                     inv_map,
                     wire_padded_cols=ctx.wire_padded_cols,
                     active_rows_ptr=active_rows_ptr,
+                    sorted_inv_map=True,
                 )
             else:
                 grad_recv_x = torch.zeros((inv_map.shape[0], hidden), device=flat.device, dtype=ctx.input_dtype)

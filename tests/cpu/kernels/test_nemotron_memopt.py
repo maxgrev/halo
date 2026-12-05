@@ -1105,5 +1105,40 @@ def test_wave5f2_ssd_bf16_states_and_gated_norm_v2_flags():
         assert nemotron_gated_norm_bwd_v2_enabled() is False
 
 
+def test_wave5f3_defaults_and_cpu_helpers():
+    """Wave 5F.3: verify defer_dw_up defaults False, sorted_inv_map CPU parity, FLCE 16-warp cfg, and direct scatter."""
+    import inspect
+
+    from halo.distributed.expert_parallel.families.nemotron_h import _NemotronAsyncMoERoutedAndShared
+    from halo.distributed.expert_parallel.moe_layer.grad_sync import _scatter_reduced_buffer
+    from halo.kernels.fused_linear_ce import _ce_triton_launch_cfg
+    from halo.kernels.moe_permute import gather_reduce_rows
+
+    bwd_src = inspect.getsource(_NemotronAsyncMoERoutedAndShared.backward)
+    assert 'env_flag("HALO_NEMOTRON_ASYNC_MOE_DEFER_DW_UP", False)' in bwd_src
+
+    assert _ce_triton_launch_cfg(131072) == (4096, 16)
+    assert _ce_triton_launch_cfg(4096) == (4096, 8)
+    assert _ce_triton_launch_cfg(512) == (512, 4)
+
+    # CPU gather_reduce_rows accepts sorted_inv_map kwarg and matches unsorted exactly.
+    src = torch.randn(5, 16)
+    w = torch.rand(5)
+    inv_map = torch.tensor([[0, 2, 5], [1, 5, 5], [5, 5, 5]], dtype=torch.long)
+    out_unsorted = gather_reduce_rows(src, inv_map, w, sorted_inv_map=False)
+    out_sorted = gather_reduce_rows(src, inv_map, w, sorted_inv_map=True)
+    torch.testing.assert_close(out_sorted, out_unsorted, atol=0.0, rtol=0.0)
+
+    # Direct FP32 -> BF16 scatter in _scatter_reduced_buffer matches tensor.to(bf16) bit-exact.
+    p1 = torch.nn.Parameter(torch.empty(4, 8, dtype=torch.bfloat16))
+    p2 = torch.nn.Parameter(torch.empty(3, 8, dtype=torch.bfloat16))
+    p1.grad = torch.zeros_like(p1)
+    p2.grad = torch.zeros_like(p2)
+    flat = torch.randn(p1.numel() + p2.numel(), dtype=torch.float32)
+    _scatter_reduced_buffer(None, flat.clone(), [p1, p2], divisor=1)
+    torch.testing.assert_close(p1.grad, flat[: p1.numel()].view_as(p1).to(torch.bfloat16), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(p2.grad, flat[p1.numel() :].view_as(p2).to(torch.bfloat16), atol=0.0, rtol=0.0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

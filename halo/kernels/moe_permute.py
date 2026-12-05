@@ -13,6 +13,18 @@ from halo.kernels.triton_launch import fast_launch, int_spec_mask, tensor_spec_m
 
 _BLOCK_H = 1024
 _BLOCK_H_V2 = 512
+_BLOCK_H_V3 = 1024
+_DEFAULT_SM_COUNT = 132
+_SM_COUNT_CACHE: dict[int, int] = {}
+
+
+def _get_sm_count(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    sm = _SM_COUNT_CACHE.get(idx)
+    if sm is None:
+        sm = torch.cuda.get_device_properties(idx).multi_processor_count or _DEFAULT_SM_COUNT
+        _SM_COUNT_CACHE[idx] = sm
+    return sm
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
 
@@ -206,6 +218,89 @@ def _gather_reduce_v2_kernel(
     tl.store(out_ptr + out_off + cols, acc, mask=out_mask)
 
 
+@triton.jit(do_not_specialize=["n_src", "n_out", "out_stride_row"])
+def _gather_reduce_v3_kernel(
+    src_ptr,
+    weight_ptr,
+    inv_map_ptr,
+    out_ptr,
+    active_rows_ptr,
+    n_src,
+    n_out,
+    hidden,
+    out_stride_row,
+    TOP_K: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    OUT_COLS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    ALIGNED8: tl.constexpr,
+    HAS_ACTIVE_ROWS: tl.constexpr = False,
+    SORTED_INV_MAP: tl.constexpr = False,
+):
+    """Persistent 1-CTA-per-row gather-reduce: reads ``inv_map`` once per row across all ``BLOCK_H`` tiles, uses
+    streaming ``evict_first`` loads/stores, and optionally early-exits on the first sorted sentinel."""
+    if ALIGNED8:
+        tl.assume(hidden % 8 == 0)
+        tl.assume(out_stride_row % 8 == 0)
+    limit = tl.load(active_rows_ptr).to(tl.int64) if HAS_ACTIVE_ROWS else n_out.to(tl.int64)
+    row = tl.program_id(0).to(tl.int64)
+    step = tl.num_programs(0).to(tl.int64)
+    while row < limit:
+        inv_row_ptr = inv_map_ptr + row * TOP_K
+        out_off = row * out_stride_row
+        if ALIGNED8:
+            out_off = tl.multiple_of(out_off, 8)
+        for col_start in range(0, OUT_COLS, BLOCK_H):
+            cols = col_start + tl.arange(0, BLOCK_H)
+            if ALIGNED8:
+                cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+            out_mask = cols < OUT_COLS
+            col_mask = cols < hidden
+            acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            if col_start < hidden:
+                if SORTED_INV_MAP:
+                    k = 0
+                    active = True
+                    while k < TOP_K and active:
+                        src_row = tl.load(inv_row_ptr + k).to(tl.int64)
+                        if src_row < n_src:
+                            src_off = src_row * hidden
+                            if ALIGNED8:
+                                src_off = tl.multiple_of(src_off, 8)
+                            vals = tl.load(
+                                src_ptr + src_off + cols,
+                                mask=col_mask,
+                                other=0.0,
+                                eviction_policy="evict_first",
+                            ).to(tl.float32)
+                            if HAS_WEIGHT:
+                                vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
+                            acc += vals
+                            k += 1
+                        else:
+                            active = False
+                else:
+                    for k in tl.static_range(TOP_K):
+                        src_row = tl.load(inv_row_ptr + k).to(tl.int64)
+                        if src_row < n_src:
+                            src_off = src_row * hidden
+                            if ALIGNED8:
+                                src_off = tl.multiple_of(src_off, 8)
+                            vals = tl.load(
+                                src_ptr + src_off + cols,
+                                mask=col_mask,
+                                other=0.0,
+                                eviction_policy="evict_first",
+                            ).to(tl.float32)
+                            if HAS_WEIGHT:
+                                vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
+                            acc += vals
+                if col_start + BLOCK_H > hidden:
+                    acc = tl.where(col_mask, acc, 0.0)
+            tl.store(out_ptr + out_off + cols, acc, mask=out_mask, eviction_policy="evict_first")
+        row += step
+
+
 @triton.jit(do_not_specialize=["n_dst", "src_stride_row"])
 def _gather_permute_fwd_v2_kernel(
     src_ptr,
@@ -219,7 +314,7 @@ def _gather_permute_fwd_v2_kernel(
     BLOCK_H: tl.constexpr,
     ALIGNED8: tl.constexpr,
 ):
-    """V2 gather from row-strided ``src`` into contiguous ``[n_dst, hidden]`` with 128-bit IO and L2-friendly store."""
+    """V2 persistent grid-stride gather from row-strided ``src`` into contiguous ``[n_dst, hidden]``."""
     col_start = tl.program_id(1) * BLOCK_H
     cols = col_start + tl.arange(0, BLOCK_H)
     if ALIGNED8:
@@ -227,32 +322,19 @@ def _gather_permute_fwd_v2_kernel(
         tl.assume(src_stride_row % 8 == 0)
         cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
     mask = cols < hidden
-    if HAS_ACTIVE_N:
-        limit = tl.load(active_n_ptr).to(tl.int64)
-        row = tl.program_id(0).to(tl.int64)
-        step = tl.num_programs(0).to(tl.int64)
-        while row < limit:
-            src_row = tl.load(idx_ptr + row).to(tl.int64)
-            src_off = src_row * src_stride_row
-            dst_off = row * hidden
-            if ALIGNED8:
-                src_off = tl.multiple_of(src_off, 8)
-                dst_off = tl.multiple_of(dst_off, 8)
-            vals = tl.load(src_ptr + src_off + cols, mask=mask)
-            tl.store(dst_ptr + dst_off + cols, vals, mask=mask, eviction_policy="evict_first")
-            row += step
-        return
+    limit = tl.load(active_n_ptr).to(tl.int64) if HAS_ACTIVE_N else n_dst.to(tl.int64)
     row = tl.program_id(0).to(tl.int64)
-    if row >= n_dst:
-        return
-    src_row = tl.load(idx_ptr + row).to(tl.int64)
-    src_off = src_row * src_stride_row
-    dst_off = row * hidden
-    if ALIGNED8:
-        src_off = tl.multiple_of(src_off, 8)
-        dst_off = tl.multiple_of(dst_off, 8)
-    vals = tl.load(src_ptr + src_off + cols, mask=mask)
-    tl.store(dst_ptr + dst_off + cols, vals, mask=mask, eviction_policy="evict_first")
+    step = tl.num_programs(0).to(tl.int64)
+    while row < limit:
+        src_row = tl.load(idx_ptr + row).to(tl.int64)
+        src_off = src_row * src_stride_row
+        dst_off = row * hidden
+        if ALIGNED8:
+            src_off = tl.multiple_of(src_off, 8)
+            dst_off = tl.multiple_of(dst_off, 8)
+        vals = tl.load(src_ptr + src_off + cols, mask=mask)
+        tl.store(dst_ptr + dst_off + cols, vals, mask=mask, eviction_policy="evict_first")
+        row += step
 
 
 @triton.jit(do_not_specialize=["grad_out_stride", "weight_grad"])
@@ -369,6 +451,7 @@ def _gather_reduce(
     *,
     wire_padded_cols: int = 0,
     active_rows_ptr: torch.Tensor | None = None,
+    sorted_inv_map: bool = False,
 ) -> torch.Tensor:
     """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight.
 
@@ -398,10 +481,12 @@ def _gather_reduce(
     if moe_permute_v2_enabled() or has_active:
         act_arg = active_rows_ptr if has_active else inv_map_c
         aligned8 = hidden % 8 == 0 and out_cols % 8 == 0
-        grid = (min(n_out, 2048) if has_active else n_out, triton.cdiv(out_cols, _BLOCK_H_V2))
+        block_h = _BLOCK_H_V3 if out_cols >= _BLOCK_H_V3 else _BLOCK_H_V2
+        sm_count = _get_sm_count(src.device)
+        grid = (min(n_out, sm_count * 16),)
         dev_idx = src.device.index if src.device.index is not None else torch.cuda.current_device()
         fast_launch(
-            _gather_reduce_v2_kernel,
+            _gather_reduce_v3_kernel,
             (
                 src.dtype,
                 weight_c.dtype,
@@ -411,21 +496,23 @@ def _gather_reduce(
                 top_k,
                 weight is not None,
                 out_cols,
-                _BLOCK_H_V2,
+                block_h,
                 aligned8,
                 has_active,
+                sorted_inv_map,
                 int_spec_mask((hidden,)),
                 tensor_spec_mask((src, weight_c, inv_map_c, buf, act_arg)),
             ),
             grid,
-            (src, weight_c, inv_map_c, buf, act_arg, src.shape[0], hidden, out_cols),
+            (src, weight_c, inv_map_c, buf, act_arg, src.shape[0], n_out, hidden, out_cols),
             {
                 "TOP_K": top_k,
                 "HAS_WEIGHT": weight is not None,
                 "OUT_COLS": out_cols,
-                "BLOCK_H": _BLOCK_H_V2,
+                "BLOCK_H": block_h,
                 "ALIGNED8": aligned8,
                 "HAS_ACTIVE_ROWS": has_active,
+                "SORTED_INV_MAP": sorted_inv_map,
                 "num_warps": 4,
             },
             dev_idx=dev_idx,
@@ -466,11 +553,17 @@ def gather_reduce_rows(
     *,
     wire_padded_cols: int = 0,
     active_rows_ptr: torch.Tensor | None = None,
+    sorted_inv_map: bool = False,
 ) -> torch.Tensor:
     """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``."""
     if src.is_cuda:
         return _gather_reduce(
-            src, inv_map, weight, wire_padded_cols=wire_padded_cols, active_rows_ptr=active_rows_ptr
+            src,
+            inv_map,
+            weight,
+            wire_padded_cols=wire_padded_cols,
+            active_rows_ptr=active_rows_ptr,
+            sorted_inv_map=sorted_inv_map,
         )
     return padded_gather_reduce(src, inv_map, weight)
 
@@ -500,7 +593,9 @@ def gather_permute_forward_cuda(
             src_stride = tokens.stride(0)
             act_arg = active_n_ptr if has_active else idx
             aligned8 = hidden % 8 == 0 and src_stride % 8 == 0
-            grid = (min(n_dst, 1024) if has_active else n_dst, triton.cdiv(hidden, _BLOCK_H_V2))
+            block_h = _BLOCK_H_V3 if hidden >= _BLOCK_H_V3 else _BLOCK_H_V2
+            sm_count = _get_sm_count(tokens.device)
+            grid = (min(n_dst, sm_count * 16), triton.cdiv(hidden, block_h))
             dev_idx = tokens.device.index if tokens.device.index is not None else torch.cuda.current_device()
             fast_launch(
                 _gather_permute_fwd_v2_kernel,
@@ -510,7 +605,7 @@ def gather_permute_forward_cuda(
                     out.dtype,
                     act_arg.dtype,
                     has_active,
-                    _BLOCK_H_V2,
+                    block_h,
                     aligned8,
                     int_spec_mask((hidden,)),
                     tensor_spec_mask((tokens, idx, out, act_arg)),
@@ -519,7 +614,7 @@ def gather_permute_forward_cuda(
                 (tokens, idx, out, act_arg, n_dst, hidden, src_stride),
                 {
                     "HAS_ACTIVE_N": has_active,
-                    "BLOCK_H": _BLOCK_H_V2,
+                    "BLOCK_H": block_h,
                     "ALIGNED8": aligned8,
                     "num_warps": 4,
                 },

@@ -905,7 +905,7 @@ def _ssd_state_fwd_kernel(
             b_h = tl.where(s_prev == s_cur, b_h, 0.0)
 
         p_hs = h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_n[None, :]
-        tl.store(p_hs, b_h, mask=mask_p[:, None] & mask_n[None, :])
+        tl.store(p_hs, b_h, mask=mask_p[:, None] & mask_n[None, :], eviction_policy="evict_first")
 
         t = i_c * BT + offs_l
         valid = t < T
@@ -1039,12 +1039,22 @@ def _ssd_out_fwd_kernel(
     Q: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
     USE_BF16_DOT: tl.constexpr,
+    ALIGNED_P8: tl.constexpr = False,
+    ALIGNED_N8: tl.constexpr = False,
 ):
     i_c = tl.program_id(0).to(tl.int64)
     i_bh = tl.program_id(1).to(tl.int64)
     i_b = i_bh // H
     i_h = i_bh % H
     i_g = i_h // Q
+    if ALIGNED_P8:
+        tl.assume(stride_x_b % 8 == 0)
+        tl.assume(stride_x_t % 8 == 0)
+        tl.assume(stride_x_h % 8 == 0)
+    if ALIGNED_N8:
+        tl.assume(stride_C_b % 8 == 0)
+        tl.assume(stride_C_t % 8 == 0)
+        tl.assume(stride_C_g % 8 == 0)
 
     offs_l = tl.arange(0, BT)
     t = i_c * BT + offs_l
@@ -1074,6 +1084,8 @@ def _ssd_out_fwd_kernel(
 
     for ip in range(0, tl.cdiv(P, BP)):
         offs_p = ip * BP + tl.arange(0, BP)
+        if ALIGNED_P8:
+            offs_p = tl.max_contiguous(tl.multiple_of(offs_p, 8), 8)
         mask_p = offs_p < P
 
         x_raw = tl.load(
@@ -1090,6 +1102,8 @@ def _ssd_out_fwd_kernel(
         b_off = tl.zeros([BT, BP], dtype=tl.float32)
         for ik in range(0, tl.cdiv(N, BK)):
             offs_k = ik * BK + tl.arange(0, BK)
+            if ALIGNED_N8:
+                offs_k = tl.max_contiguous(tl.multiple_of(offs_k, 8), 8)
             mask_k = offs_k < N
             if USE_BF16_DOT:
                 c_tile = tl.load(
@@ -1101,8 +1115,9 @@ def _ssd_out_fwd_kernel(
                     h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
                     mask=mask_p[:, None] & mask_k[None, :],
                     other=0.0,
+                    eviction_policy="evict_first",
                 ).to(tl.bfloat16)
-                b_off += tl.dot(c_tile, tl.trans(h_tile))
+                b_off = tl.dot(c_tile, tl.trans(h_tile), acc=b_off)
             else:
                 c_tile = tl.load(
                     C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
@@ -1186,7 +1201,7 @@ def _ssd_state_bwd_kernel(
             b_dh_end = b_dh_next
 
         p_dhe = dh_ends_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_n[None, :]
-        tl.store(p_dhe, b_dh_end, mask=mask_p[:, None] & mask_n[None, :])
+        tl.store(p_dhe, b_dh_end, mask=mask_p[:, None] & mask_n[None, :], eviction_policy="evict_first")
 
         t = i_c * BT + offs_l
         valid = t < T
@@ -1888,11 +1903,13 @@ def _ssd_dx_dg_bwd_v2_kernel(
                         h_starts_ptr + h_base + offs_k[None, :],
                         mask=mask_p[:, None] & mask_k[None, :],
                         other=0.0,
+                        eviction_policy="evict_first",
                     ).to(tl.bfloat16)
                     dhe_tile = tl.load(
                         dh_ends_ptr + h_base + offs_k[None, :],
                         mask=mask_p[:, None] & mask_k[None, :],
                         other=0.0,
+                        eviction_policy="evict_first",
                     ).to(tl.bfloat16)
                     dot_hh += tl.sum(hs_tile.to(tl.float32) * dhe_tile.to(tl.float32))
                     c_tile = tl.load(
@@ -2363,8 +2380,14 @@ def _run_ssd_prep_and_states(
         dev_idx=dev_idx,
     )
 
+    sm_count = _get_sm_count(hidden_states.device)
     bp = min(64, max(16, triton.next_power_of_2(head_dim)))
-    bn = min(64, max(16, triton.next_power_of_2(state_size)))
+    bn = (
+        128
+        if (use_bf16_dot and batch * heads >= sm_count * 2 and state_size >= 128)
+        else min(64, max(16, triton.next_power_of_2(state_size)))
+    )
+    state_fwd_stages = 2 if use_bf16_dot else 3
     np_tiles = triton.cdiv(head_dim, bp)
     nn_tiles = triton.cdiv(state_size, bn)
     x_s0, x_s1, x_s2, _ = hidden_states.stride()
@@ -2396,6 +2419,7 @@ def _run_ssd_prep_and_states(
             return_final_states,
             has_seq,
             use_bf16_dot,
+            state_fwd_stages,
             tensor_spec_mask((hidden_states, dt_out, B, g_cs, seq_arg, init_arg, h_starts, fs_arg)),
             int_spec_mask((x_s0, x_s1, x_s2, b_s0, b_s1, b_s2, seq_s0, seq_s1, init_s0, init_s1, init_s2)),
         ),
@@ -2439,6 +2463,7 @@ def _run_ssd_prep_and_states(
             "HAS_SEQ_IDX": has_seq,
             "USE_BF16_DOT": use_bf16_dot,
             "num_warps": 4,
+            "num_stages": state_fwd_stages,
         },
         dev_idx=dev_idx,
     )
@@ -2522,11 +2547,18 @@ def _ssd_forward_core(
         _KERNEL_HITS["ssd_cast_free_out"] += 1
     out = torch.empty((batch, seq_len, heads, head_dim), device=hidden_states.device, dtype=out_dtype)
     bp = min(64, max(16, triton.next_power_of_2(head_dim)))
-    bk = min(64, max(16, triton.next_power_of_2(state_size)))
-    num_warps = 8 if (_BT >= 64 and bp >= 64) else 4
+    bk = (
+        min(128, max(16, triton.next_power_of_2(state_size)))
+        if use_bf16_dot
+        else min(64, max(16, triton.next_power_of_2(state_size)))
+    )
+    num_warps = 4 if use_bf16_dot else (8 if (_BT >= 64 and bp >= 64) else 4)
+    num_stages_out = 2 if use_bf16_dot else 3
     cb = _run_ssd_cb(B, C, seq_len, nt, use_bf16_dot, bp)
     x_s0, x_s1, x_s2, _ = hidden_states.stride()
     c_s0, c_s1, c_s2, _ = C.stride()
+    aligned_p8 = (head_dim % 8 == 0) and (x_s0 % 8 == 0) and (x_s1 % 8 == 0) and (x_s2 % 8 == 0)
+    aligned_n8 = (state_size % 8 == 0) and (c_s0 % 8 == 0) and (c_s1 % 8 == 0) and (c_s2 % 8 == 0)
     has_seq = seq_c is not None
     seq_s0, seq_s1 = seq_c.stride() if has_seq else (0, 0)
     seq_out_arg = seq_c if has_seq else dt
@@ -2548,7 +2580,10 @@ def _ssd_forward_core(
             bk,
             has_seq,
             use_bf16_dot,
+            aligned_p8,
+            aligned_n8,
             num_warps,
+            num_stages_out,
             tensor_spec_mask((hidden_states, dt_out, C, D, g_cs, seq_out_arg, h_starts, cb, out)),
             int_spec_mask((x_s0, x_s1, x_s2, c_s0, c_s1, c_s2, seq_s0, seq_s1)),
         ),
@@ -2585,7 +2620,10 @@ def _ssd_forward_core(
             "Q": heads // groups,
             "HAS_SEQ_IDX": has_seq,
             "USE_BF16_DOT": use_bf16_dot,
+            "ALIGNED_P8": aligned_p8,
+            "ALIGNED_N8": aligned_n8,
             "num_warps": num_warps,
+            "num_stages": num_stages_out,
         },
         dev_idx=hidden_states.device.index if hidden_states.device.index is not None else torch.cuda.current_device(),
     )
@@ -2623,8 +2661,14 @@ def _ssd_backward_core(
     groups, state_size = B.shape[2], B.shape[3]
     q_per_group = heads // groups
     nt = triton.cdiv(seq_len, _BT)
+    sm_count = _get_sm_count(hidden_states.device)
     bp = min(64, max(16, triton.next_power_of_2(head_dim)))
-    bn = min(64, max(16, triton.next_power_of_2(state_size)))
+    bn = (
+        128
+        if (use_bf16_dot and batch * heads >= sm_count * 2 and state_size >= 128)
+        else min(64, max(16, triton.next_power_of_2(state_size)))
+    )
+    state_bwd_stages = 2 if bn >= 128 else 3
     bk = min(64, max(16, triton.next_power_of_2(state_size)))
     num_warps_block = 8 if (_BT >= 64 and bp >= 64) else 4
 
@@ -2693,6 +2737,7 @@ def _ssd_backward_core(
             d_final_state is not None,
             has_seq,
             use_bf16_dot,
+            state_bwd_stages,
             tensor_spec_mask((dout, C, g_cs, seq_arg, dfs_arg, dh_ends, dinit_arg)),
             int_spec_mask((dout_s0, dout_s1, dout_s2, c_s0, c_s1, c_s2, seq_s0, seq_s1)),
         ),
@@ -2730,6 +2775,7 @@ def _ssd_backward_core(
             "HAS_SEQ_IDX": has_seq,
             "USE_BF16_DOT": use_bf16_dot,
             "num_warps": 4,
+            "num_stages": state_bwd_stages,
         },
         dev_idx=dev_idx,
     )
@@ -2754,7 +2800,10 @@ def _ssd_backward_core(
     use_bwd_v2 = nemotron_ssd_bwd_v2_enabled()
     if use_bwd_v2:
         _KERNEL_HITS["ssd_bwd_v2"] += 1
+        # Rolled K loop (two_k_tiles_dx=False) cuts register pressure in _ssd_dx_dg_bwd_v2_kernel (1.184x on H200);
+        # _ssd_dBC_bwd_v2_kernel keeps two_k_tiles=True where NK=1 + 3-stage pipeline is fastest.
         two_k_tiles = bk < state_size <= 2 * bk
+        two_k_tiles_dx = two_k_tiles and env_flag("HALO_NEMOTRON_SSD_DX_DG_TWO_K_TILES", False)
         aligned_p8 = (
             (head_dim % 8 == 0)
             and (x_s0 % 8 == 0)
@@ -2802,7 +2851,7 @@ def _ssd_backward_core(
                 _BT,
                 bp,
                 bk,
-                two_k_tiles,
+                two_k_tiles_dx,
                 q_per_group,
                 dt_softplus,
                 has_dt_bias,
@@ -2912,7 +2961,7 @@ def _ssd_backward_core(
                 "BT": _BT,
                 "BP": bp,
                 "BK": bk,
-                "TWO_K_TILES": two_k_tiles,
+                "TWO_K_TILES": two_k_tiles_dx,
                 "Q": q_per_group,
                 "DT_SOFTPLUS": dt_softplus,
                 "HAS_DT_BIAS": has_dt_bias,
@@ -3148,7 +3197,8 @@ def _ssd_backward_core(
             if dt_bias_c is not None
             else None
         )
-        bh = min(128, max(16, triton.next_power_of_2(heads)))
+        bh = min(16, max(1, triton.next_power_of_2(heads)))
+        br_red = 64
         d_dtb_arg = d_dt_bias if d_dt_bias is not None else dA
         fast_launch(
             _ssd_reduce_param_grads_kernel,
@@ -3159,13 +3209,21 @@ def _ssd_backward_core(
                 d_dtb_arg.dtype,
                 heads,
                 bh,
+                br_red,
                 dt_bias_c is not None,
                 a_is_log,
                 tensor_spec_mask((dA_part, dD_part, d_dt_bias_part, A, dA, dD, d_dtb_arg)),
             ),
             (triton.cdiv(heads, bh),),
             (dA_part, dD_part, d_dt_bias_part, A, dA, dD, d_dtb_arg, n_part),
-            {"H": heads, "BH": bh, "BR": 32, "HAS_DT_BIAS": dt_bias_c is not None, "A_IS_LOG": a_is_log, "num_warps": 4},
+            {
+                "H": heads,
+                "BH": bh,
+                "BR": br_red,
+                "HAS_DT_BIAS": dt_bias_c is not None,
+                "A_IS_LOG": a_is_log,
+                "num_warps": 4,
+            },
             dev_idx=dev_idx,
         )
     else:

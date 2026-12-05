@@ -107,31 +107,55 @@ def _relu2_fwd_kernel(
     HAS_ACTIVE_ROWS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    ALIGNED8: tl.constexpr = False,
 ):
+    if ALIGNED8:
+        tl.assume(width % 8 == 0)
+        tl.assume(stride_x % 8 == 0)
+    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    if ALIGNED8:
+        cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
+    col_mask = cols < width
     if HAS_ACTIVE_ROWS:
         limit = tl.load(active_rows_ptr).to(tl.int64)
         row0 = tl.program_id(0).to(tl.int64) * ROWS
         step = tl.num_programs(0).to(tl.int64) * ROWS
-        cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-        col_mask = cols < width
         while row0 < limit:
             for r in tl.static_range(ROWS):
                 row = row0 + r
                 mask = col_mask & (row < limit)
-                x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
-                pos = tl.maximum(x, 0.0)
-                tl.store(out_ptr + row * width + cols, pos * pos, mask=mask)
+                x_off = row * stride_x
+                o_off = row * width
+                if ALIGNED8:
+                    x_off = tl.multiple_of(x_off, 8)
+                    o_off = tl.multiple_of(o_off, 8)
+                    x = tl.load(x_ptr + x_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                    pos = tl.maximum(x, 0.0)
+                    tl.store(out_ptr + o_off + cols, pos * pos, mask=mask, eviction_policy="evict_first")
+                else:
+                    x = tl.load(x_ptr + x_off + cols, mask=mask, other=0.0).to(tl.float32)
+                    pos = tl.maximum(x, 0.0)
+                    tl.store(out_ptr + o_off + cols, pos * pos, mask=mask)
             row0 += step
         return
     row0 = tl.program_id(0).to(tl.int64) * ROWS
-    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_mask = cols < width
     for r in tl.static_range(ROWS):
         row = row0 + r
         mask = col_mask & (row < n_rows)
-        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
-        pos = tl.maximum(x, 0.0)
-        tl.store(out_ptr + row * width + cols, pos * pos, mask=mask)
+        x_off = row * stride_x
+        o_off = row * width
+        if ALIGNED8:
+            x_off = tl.multiple_of(x_off, 8)
+            o_off = tl.multiple_of(o_off, 8)
+            x = tl.load(x_ptr + x_off + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            pos = tl.maximum(x, 0.0)
+            tl.store(out_ptr + o_off + cols, pos * pos, mask=mask, eviction_policy="evict_first")
+        else:
+            x = tl.load(x_ptr + x_off + cols, mask=mask, other=0.0).to(tl.float32)
+            pos = tl.maximum(x, 0.0)
+            tl.store(out_ptr + o_off + cols, pos * pos, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -177,17 +201,29 @@ def _launch_relu2_fwd(x2d: torch.Tensor, active_rows_ptr: torch.Tensor | None = 
             )
         else:
             has_active = active_rows_ptr is not None
-            grid, tile = _glu_launch(n_rows, width)
+            s_x = x2d.stride(0)
+            aligned8 = (
+                width % 8 == 0
+                and s_x % 8 == 0
+                and (x2d.data_ptr() & 15) == 0
+                and (out.data_ptr() & 15) == 0
+            )
+            if aligned8 and width >= 1024:
+                block_m, rows, num_warps = 2048, 2, 8
+                grid = (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m))
+                tile = {"BLOCK_M": block_m, "ROWS": rows, "num_warps": num_warps}
+            else:
+                grid, tile = _glu_launch(n_rows, width)
             if has_active:
                 grid = (min(grid[0], 1024), grid[1])
             act_arg = active_rows_ptr if has_active else out
-            s_x = x2d.stride(0)
             fast_launch(
                 _relu2_fwd_kernel,
                 (
                     x2d.dtype,
                     act_arg.dtype,
                     has_active,
+                    aligned8,
                     tile["BLOCK_M"],
                     tile["ROWS"],
                     tile.get("num_warps", 4),
@@ -196,7 +232,7 @@ def _launch_relu2_fwd(x2d: torch.Tensor, active_rows_ptr: torch.Tensor | None = 
                 ),
                 grid,
                 (x2d, out, act_arg, n_rows, width, s_x),
-                {"HAS_ACTIVE_ROWS": has_active, **tile},
+                {"HAS_ACTIVE_ROWS": has_active, "ALIGNED8": aligned8, **tile},
                 dev_idx=(
                     x2d.device.index
                     if x2d.device.index is not None

@@ -796,7 +796,8 @@ def test_scatter_reduced_buffer_bf16_foreach_matches_per_tensor_copy(monkeypatch
     grad_sync_mod._scatter_reduced_buffer(work, raw_flat.clone(), params, divisor=4)
 
     assert work.waited
-    assert (len(bf16_shapes), torch.bfloat16) in foreach_calls
+    # Wave 5F.3: BF16 grads copy directly from FP32 flat_buf without a redundant flat_bf16 staging copy (1.53x faster).
+    assert not any(dt == torch.bfloat16 for _, dt in foreach_calls)
     assert (2, torch.float32) in foreach_calls
     for idx, (p, exp) in enumerate(zip(params, expected, strict=True)):
         assert torch.equal(p.grad, exp), f"param {idx} ({p.dtype}) mismatch"

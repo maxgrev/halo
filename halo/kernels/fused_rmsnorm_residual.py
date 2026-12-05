@@ -349,6 +349,8 @@ def _rmsnorm_bwd_dx_dw_kernel(
             tl.assume(stride_dupd % 8 == 0)
 
     cols = tl.arange(0, BLOCK_H)
+    if ALIGNED8:
+        cols = tl.max_contiguous(tl.multiple_of(cols, 8), 8)
     mask = cols < HIDDEN
     w_f = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
 
@@ -363,8 +365,8 @@ def _rmsnorm_bwd_dx_dw_kernel(
             x_offs = tl.multiple_of(x_offs, 8)
             dy_offs = tl.multiple_of(dy_offs, 8)
 
-        x_f = tl.load(x_ptr + x_offs, mask=mask, other=0.0).to(tl.float32)
-        dy_f = tl.load(dy_ptr + dy_offs, mask=mask, other=0.0).to(tl.float32)
+        x_f = tl.load(x_ptr + x_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        dy_f = tl.load(dy_ptr + dy_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         rstd = tl.load(rstd_ptr + row_i64)
 
         x_norm = x_f * rstd
@@ -376,12 +378,14 @@ def _rmsnorm_bwd_dx_dw_kernel(
                 dupd_offs = row_i64 * stride_dupd + cols
                 if ALIGNED8:
                     dupd_offs = tl.multiple_of(dupd_offs, 8)
-                dupd_f = tl.load(dupd_ptr + dupd_offs, mask=mask, other=0.0).to(tl.float32)
+                dupd_f = tl.load(dupd_ptr + dupd_offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
                 dx = dx + dupd_f
             dx_offs = row_i64 * stride_dx + cols
             if ALIGNED8:
                 dx_offs = tl.multiple_of(dx_offs, 8)
-            tl.store(dx_ptr + dx_offs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+            tl.store(dx_ptr + dx_offs, dx.to(dx_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
         if COMPUTE_DW:
             dw_acc += dy_f * x_norm
 
@@ -432,8 +436,8 @@ def _launch_rmsnorm_bwd(
         return dx, dw
 
     block_h = max(16, triton.next_power_of_2(hidden))
-    num_warps = _num_warps_for_block(block_h)
-    num_ctas = min(n_rows, _get_sm_count(x2d.device) * 4)
+    num_warps = 4 if block_h >= 512 else 2
+    num_ctas = min(n_rows, _get_sm_count(x2d.device) * 8)
     dw_partial = torch.empty((num_ctas, hidden), device=x2d.device, dtype=torch.float32) if compute_dw else None
 
     aligned_tensors = [x2d, w_c, dy2d]
