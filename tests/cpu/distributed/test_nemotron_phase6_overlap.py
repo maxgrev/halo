@@ -948,7 +948,7 @@ def test_phase7b_partial_grad_masks_saved_a_and_fused(
 
 
 def test_mamba_memopt_mode_32k_tiering_and_overrides(monkeypatch):
-    """Phase 7B: ``resolve_mamba_memopt_mode`` uses ``full`` at ``<=16384``, 12 Mode-A + 11 Mode-B at ``32768`` on
+    """Phase 7B/Wave 4: ``resolve_mamba_memopt_mode`` uses ``full`` at ``<=16384``, all 23 Mode-A at ``32768`` on
     140 GiB H200, 0 Mode-A + 23 Mode-B at ``49152`` on 140 GiB H200, and respects explicit overrides."""
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_MEMOPT_MIN_TOKENS", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", raising=False)
@@ -959,12 +959,9 @@ def test_mamba_memopt_mode_32k_tiering_and_overrides(monkeypatch):
     for n_tok in (4096, 8192, 16384):
         assert [resolve_mamba_memopt_mode(n_tok, r, dev, vram_gib_override=140.0) for r in range(23)] == ["full"] * 23
 
-    # 32768 on 140 GiB H200 -> 12 Mode-A (rank 0..11) + 11 Mode-B (rank 12..22)
+    # 32768 on 140 GiB H200 -> all 23 Mode-A
     modes_32k = [resolve_mamba_memopt_mode(32768, r, dev, vram_gib_override=140.0) for r in range(23)]
-    assert modes_32k.count("recompute_conv_norm") == 12
-    assert modes_32k.count("recompute_proj_conv_norm") == 11
-    assert modes_32k[:12] == ["recompute_conv_norm"] * 12
-    assert modes_32k[12:] == ["recompute_proj_conv_norm"] * 11
+    assert modes_32k == ["recompute_conv_norm"] * 23
 
     # 49152 on 140 GiB H200 -> 0 Mode-A + 23 Mode-B
     modes_49k = [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)]

@@ -50,6 +50,7 @@ from halo.kernels.muse_glimmer import (
     muse_glimmer_sandwich_norm_add_norm,
     muse_glimmer_sigmoid_gate,
     muse_glimmer_swiglu,
+    muse_glimmer_swiglu_down_dense,
     muse_glimmer_swiglu_packed,
 )
 from halo.models.gradient_checkpointing import (
@@ -109,10 +110,12 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
             if out is not None:
                 return out
             return fused_lora_linear(self.down_proj, muse_glimmer_swiglu_packed(gu))
-        return fused_lora_linear(
-            self.down_proj,
-            muse_glimmer_swiglu(fused_lora_linear(self.gate_proj, x), fused_lora_linear(self.up_proj, x)),
-        )
+        g = fused_lora_linear(self.gate_proj, x)
+        u = fused_lora_linear(self.up_proj, x)
+        out = muse_glimmer_swiglu_down_dense(self.down_proj, g, u)
+        if out is not None:
+            return out
+        return fused_lora_linear(self.down_proj, muse_glimmer_swiglu(g, u))
     return _UPSTREAM_MLP_FORWARD(self, x)
 
 
@@ -546,11 +549,13 @@ def apply_muse_glimmer_patches() -> None:
     global _PATCHED
     if _PATCHED:
         return
-    modeling_muse_glimmer.MuseGlimmerRMSNorm.forward = _rms_norm_forward
-    modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm.forward = _centered_rms_norm_forward
-    modeling_muse_glimmer.MuseGlimmerTextMLP.forward = _mlp_forward
-    modeling_muse_glimmer.MuseGlimmerTextAttention.forward = _attn_forward
+    patch_layer_forward(modeling_muse_glimmer.MuseGlimmerRMSNorm, _rms_norm_forward)
+    patch_layer_forward(modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm, _centered_rms_norm_forward)
+    patch_layer_forward(modeling_muse_glimmer.MuseGlimmerTextMLP, _mlp_forward)
+    patch_layer_forward(modeling_muse_glimmer.MuseGlimmerTextAttention, _attn_forward)
     modeling_muse_glimmer.MuseGlimmerTextDecoderLayer._supports_halo_ckpt_attn_only = True
     patch_layer_forward(modeling_muse_glimmer.MuseGlimmerTextDecoderLayer, _decoder_layer_forward)
-    modeling_muse_glimmer.MuseGlimmerForConditionalGeneration.forward = _for_conditional_generation_forward
+    patch_layer_forward(
+        modeling_muse_glimmer.MuseGlimmerForConditionalGeneration, _for_conditional_generation_forward
+    )
     _PATCHED = True

@@ -113,7 +113,7 @@ def resolve_mamba_memopt_mode(
     if vram_gib >= 170.0:
         default_mode_a = 23
     elif n_tokens <= 32768:
-        default_mode_a = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_32K", 12)
+        default_mode_a = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_32K", 23)
     else:
         default_mode_a = 0
     if os.environ.get("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS") is not None:

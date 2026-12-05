@@ -14,6 +14,7 @@ Covers the four non-GEMM hotspots exposed by Chrome-trace profiling on 1x H200:
 from __future__ import annotations
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 
@@ -42,12 +43,18 @@ _COUNTS: dict[str, int] = {
     "sigmoid_gate": 0,
     "swiglu": 0,
     "swiglu_packed": 0,
+    "swiglu_down_dense": 0,
 }
 
 
 def muse_glimmer_kernels_enabled() -> bool:
     """Dynamic toggle so in-process A/B benchmarks can disable without reloading."""
     return env_flag("HALO_MUSE_GLIMMER_KERNELS", True)
+
+
+def muse_glimmer_memopt_swiglu_dense_enabled() -> bool:
+    """Dynamic toggle for non-LoRA MemOpt SwiGLU + dense ``down_proj`` (drops saved ``swiglu_out``)."""
+    return env_flag("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU_DENSE", True)
 
 
 def get_muse_glimmer_kernel_counts() -> dict[str, int]:
@@ -1362,3 +1369,117 @@ def muse_glimmer_swiglu_packed(gate_up: torch.Tensor) -> torch.Tensor:
         return _MuseGlimmerSwiGLUPackedFn.apply(gate_up)
     g, u = gate_up.chunk(2, dim=-1)
     return F.silu(g) * u
+
+
+class _MuseGlimmerSwiGLUDownDenseFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate: torch.Tensor, up: torch.Tensor, w_down: torch.Tensor) -> torch.Tensor:
+        g2d, orig_shape = _as_2d(gate)
+        u2d, _ = _as_2d(up)
+        n_rows = g2d.shape[0]
+        n_out = w_down.shape[0]
+        if n_rows == 0:
+            y2d = torch.empty((0, n_out), device=g2d.device, dtype=g2d.dtype)
+        else:
+            swiglu = torch.empty_like(g2d)
+            n_elems = g2d.numel()
+            _mg_swiglu_fwd_kernel[(triton.cdiv(n_elems, 1024),)](
+                g2d, u2d, swiglu, n_elems, BLOCK=1024, num_warps=4
+            )
+            y2d = torch.mm(swiglu, w_down.t())
+            del swiglu
+        _COUNTS["swiglu_down_dense"] += 1
+        ctx.save_for_backward(g2d, u2d, w_down)
+        ctx.orig_shape = orig_shape
+        ctx.n_out = n_out
+        return y2d.view(*orig_shape[:-1], n_out)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        g2d, u2d, w_down = ctx.saved_tensors
+        dy2d = dy.reshape(-1, ctx.n_out)
+        if dy2d.stride(1) != 1:
+            dy2d = dy2d.contiguous()
+        needs_g, needs_u, needs_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        n_elems = g2d.numel()
+
+        dw = None
+        if needs_w:
+            if n_elems == 0:
+                dw = torch.zeros_like(w_down)
+            else:
+                swiglu = torch.empty_like(g2d)
+                _mg_swiglu_fwd_kernel[(triton.cdiv(n_elems, 1024),)](
+                    g2d, u2d, swiglu, n_elems, BLOCK=1024, num_warps=4
+                )
+                dw = torch.mm(dy2d.t(), swiglu)
+                del swiglu
+
+        dg = None
+        du = None
+        if needs_g or needs_u:
+            if n_elems == 0:
+                dg = torch.empty(ctx.orig_shape, device=g2d.device, dtype=g2d.dtype) if needs_g else None
+                du = torch.empty(ctx.orig_shape, device=u2d.device, dtype=u2d.dtype) if needs_u else None
+            else:
+                d_swiglu = torch.mm(dy2d, w_down)
+                if d_swiglu.stride(1) != 1:
+                    d_swiglu = d_swiglu.contiguous()
+                dg2d = torch.empty_like(g2d)
+                du2d = torch.empty_like(u2d)
+                _mg_swiglu_bwd_kernel[(triton.cdiv(n_elems, 1024),)](
+                    g2d, u2d, d_swiglu, dg2d, du2d, n_elems, BLOCK=1024, num_warps=4
+                )
+                del d_swiglu
+                dg = dg2d.view(ctx.orig_shape) if needs_g else None
+                du = du2d.view(ctx.orig_shape) if needs_u else None
+
+        return dg, du, dw
+
+
+def muse_glimmer_swiglu_down_dense(
+    down_proj: nn.Module, gate: torch.Tensor, up: torch.Tensor
+) -> torch.Tensor | None:
+    """Compute ``down_proj(silu(gate) * up)`` for a plain dense ``nn.Linear`` without saving ``swiglu_out``."""
+    if not (
+        _HAS_TRITON
+        and muse_glimmer_kernels_enabled()
+        and muse_glimmer_memopt_swiglu_dense_enabled()
+        and gate.is_cuda
+        and up.is_cuda
+        and torch.is_grad_enabled()
+        and gate.shape == up.shape
+        and gate.dtype == up.dtype
+        and gate.device == up.device
+        and gate.dtype in _SUPPORTED_DTYPES
+        and not isinstance(gate, DTensor)
+        and not isinstance(up, DTensor)
+        and type(down_proj) is nn.Linear
+        and down_proj.bias is None
+        and not hasattr(down_proj, "lora_A")
+    ):
+        return None
+    if (
+        down_proj._forward_hooks
+        or down_proj._forward_pre_hooks
+        or down_proj._backward_hooks
+        or down_proj._backward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_backward_hooks
+        or nn.modules.module._global_backward_pre_hooks
+    ):
+        return None
+    w = down_proj.weight
+    if (
+        not isinstance(w, torch.Tensor)
+        or not w.is_cuda
+        or isinstance(w, DTensor)
+        or hasattr(w, "_local_tensor")
+        or w.ndim != 2
+        or w.dtype != gate.dtype
+        or w.device != gate.device
+        or w.shape[1] != gate.shape[-1]
+    ):
+        return None
+    return _MuseGlimmerSwiGLUDownDenseFn.apply(gate, up, w)

@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 
+import halo.models.gradient_checkpointing as gc_mod
 from halo.kernels.fused_linear_ce import sync_free_causal_lm_loss
 from halo.kernels.fused_lora import (
     _as_mm_2d,
@@ -37,11 +38,13 @@ from halo.kernels.fused_lora import (
 )
 from halo.kernels.muse_glimmer import (
     muse_glimmer_centered_norm_add,
+    muse_glimmer_memopt_swiglu_dense_enabled,
     muse_glimmer_qk_norm_rope,
     muse_glimmer_rms_norm,
     muse_glimmer_sandwich_norm_add_norm,
     muse_glimmer_sigmoid_gate,
     muse_glimmer_swiglu,
+    muse_glimmer_swiglu_down_dense,
     muse_glimmer_swiglu_packed,
 )
 from halo.models.families.muse_glimmer import (
@@ -53,7 +56,9 @@ from halo.models.families.muse_glimmer import (
     apply_muse_glimmer_patches,
 )
 from halo.models.gradient_checkpointing import (
+    _DenseBudgetState,
     _layer_uses_fused_lora,
+    _make_dense_budget_checkpoint_func,
     compute_dense_direct_layer_count,
     compute_dense_layer_budget,
     dense_budgeted_gc_fsdp_enabled,
@@ -720,29 +725,30 @@ def test_wave3b_dense_layer_budget_selective_attn_ckpt_and_save_xdrop(monkeypatc
     monkeypatch.delenv("HALO_FUSED_LORA_SAVE_XDROP", raising=False)
     monkeypatch.delenv("HALO_MUSE_GLIMMER_SELECTIVE_ATTN_CKPT", raising=False)
     monkeypatch.delenv("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU", raising=False)
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU_DENSE", raising=False)
 
     total_vram = int(139.81 * (1024**3))
-    static_alloc = int(57.7 * (1024**3))
+    static_alloc = int(58.5 * (1024**3))
     num_layers, hidden, inter, q_dim = 52, 6656, 19968, 4096
 
     assert estimate_dense_mlp_only_activation_bytes(4096, hidden, inter, memopt_swiglu=True) < (
         estimate_dense_mlp_only_activation_bytes(4096, hidden, inter, memopt_swiglu=False)
     )
 
-    # 4k: all 52 layers full-direct AND x_drop saving fits with >= 10 GiB headroom.
-    k_full_4k, k_mlp_4k, save_4k = compute_dense_layer_budget(
-        num_layers,
-        4096,
-        hidden,
-        inter,
-        q_dim,
-        total_vram,
-        static_alloc,
-        reserve_gib=10.0,
-        fused_lora=True,
-        supports_selective_attn_ckpt=True,
-    )
-    assert (k_full_4k, k_mlp_4k, save_4k) == (52, 0, True)
+    # 1k, 2k, 4k: all 52 layers full-direct AND x_drop saving fits with >= 10 GiB headroom under default reserve (13 GiB).
+    for n_tok in (1024, 2048, 4096):
+        k_full, k_mlp, save_xd = compute_dense_layer_budget(
+            num_layers,
+            n_tok,
+            hidden,
+            inter,
+            q_dim,
+            total_vram,
+            static_alloc,
+            fused_lora=True,
+            supports_selective_attn_ckpt=True,
+        )
+        assert (k_full, k_mlp, save_xd) == (52, 0, True)
 
     # 8k: 0 full-checkpoint layers (split across full-direct + MLP-direct), save_xdrop=False.
     k_full_8k, k_mlp_8k, save_8k = compute_dense_layer_budget(
@@ -753,15 +759,14 @@ def test_wave3b_dense_layer_budget_selective_attn_ckpt_and_save_xdrop(monkeypatc
         q_dim,
         total_vram,
         static_alloc,
-        reserve_gib=10.0,
         fused_lora=True,
         supports_selective_attn_ckpt=True,
     )
-    assert k_full_8k > 0 and k_mlp_8k > 0
+    assert k_full_8k >= 0 and k_mlp_8k > 0
     assert k_full_8k + k_mlp_8k == 52
     assert save_8k is False
 
-    # 16k: ~32 layers skip MLP recompute (vs ~18 full-only).
+    # 16k: calibrated ~23 MLP-direct layers (OOM-free with 13 GiB reserve).
     k_full_16k, k_mlp_16k, save_16k = compute_dense_layer_budget(
         num_layers,
         16384,
@@ -770,14 +775,13 @@ def test_wave3b_dense_layer_budget_selective_attn_ckpt_and_save_xdrop(monkeypatc
         q_dim,
         total_vram,
         static_alloc,
-        reserve_gib=10.0,
         fused_lora=True,
         supports_selective_attn_ckpt=True,
     )
-    assert k_mlp_16k >= 30 and k_full_16k + k_mlp_16k >= 31
+    assert 20 <= k_mlp_16k <= 30 and k_full_16k == 0
     assert save_16k is False
 
-    # 32k: ~12 MLP-direct layers (vs ~7 full-only).
+    # 32k: calibrated ~8 layers skipping MLP recompute (1 full-direct + 7 MLP-direct, 0 allocator retries).
     k_full_32k, k_mlp_32k, save_32k = compute_dense_layer_budget(
         num_layers,
         32768,
@@ -786,27 +790,28 @@ def test_wave3b_dense_layer_budget_selective_attn_ckpt_and_save_xdrop(monkeypatc
         q_dim,
         total_vram,
         static_alloc,
-        reserve_gib=10.0,
         fused_lora=True,
         supports_selective_attn_ckpt=True,
     )
-    assert k_mlp_32k >= 12 and save_32k is False
+    assert 8 <= k_full_32k + k_mlp_32k <= 13 and k_mlp_32k > 0 and save_32k is False
 
-    # FSDP2 disables both selective attn ckpt and x_drop saving.
-    _, k_mlp_fsdp, save_fsdp = compute_dense_layer_budget(
+    # FSDP2 full-FT (fused_lora=False) uses dense MemOpt SwiGLU + selective Attn-ckpt (all 52 MLP-direct at 4k),
+    # while keeping save_xdrop=False.
+    k_full_fsdp, k_mlp_fsdp, save_fsdp = compute_dense_layer_budget(
         num_layers,
         4096,
         hidden,
         inter,
         q_dim,
         total_vram,
-        static_alloc,
+        int(28.0 * (1024**3)),
         reserve_gib=12.0,
-        fused_lora=True,
+        fused_lora=False,
+        extra_overhead_bytes=int(54.0 * (1024**3)),
         is_fsdp=True,
         supports_selective_attn_ckpt=True,
     )
-    assert k_mlp_fsdp == 0 and save_fsdp is False
+    assert k_full_fsdp + k_mlp_fsdp == 52 and k_mlp_fsdp > 0 and save_fsdp is False
 
     # Env kill-switches cleanly disable selective attn ckpt and x_drop saving.
     monkeypatch.setenv("HALO_FUSED_LORA_SAVE_XDROP", "0")
@@ -819,7 +824,6 @@ def test_wave3b_dense_layer_budget_selective_attn_ckpt_and_save_xdrop(monkeypatc
         q_dim,
         total_vram,
         static_alloc,
-        reserve_gib=10.0,
         fused_lora=True,
         supports_selective_attn_ckpt=True,
     ) == (52, 0, False)
@@ -831,11 +835,97 @@ def test_wave3b_dense_layer_budget_selective_attn_ckpt_and_save_xdrop(monkeypatc
         q_dim,
         total_vram,
         static_alloc,
-        reserve_gib=10.0,
         fused_lora=True,
         supports_selective_attn_ckpt=True,
     )
     assert k_mlp_16k_off == 0 and k_full_16k_off > 0
+
+
+def test_wave3c_swiglu_down_dense_guards_fsdp_cache_and_dp_fsdp_clip_cpu(monkeypatch):
+    # 1. muse_glimmer_swiglu_down_dense eligibility & CPU fallback guards.
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU_DENSE", raising=False)
+    assert muse_glimmer_memopt_swiglu_dense_enabled() is True
+
+    plain = nn.Linear(16, 8, bias=False)
+    biased = nn.Linear(16, 8, bias=True)
+    g_cpu = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+    u_cpu = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+    assert muse_glimmer_swiglu_down_dense(plain, g_cpu, u_cpu) is None
+    assert muse_glimmer_swiglu_down_dense(biased, _FakeCudaTensor(g_cpu), _FakeCudaTensor(u_cpu)) is None
+
+    lora_wrap = nn.Module()
+    lora_wrap.lora_A = nn.ModuleDict()
+    assert muse_glimmer_swiglu_down_dense(lora_wrap, _FakeCudaTensor(g_cpu), _FakeCudaTensor(u_cpu)) is None
+
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU_DENSE", "0")
+    assert muse_glimmer_memopt_swiglu_dense_enabled() is False
+    assert muse_glimmer_swiglu_down_dense(plain, _FakeCudaTensor(g_cpu), _FakeCudaTensor(u_cpu)) is None
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU_DENSE", raising=False)
+
+    # 2. _DenseBudgetState.fsdp_checked_after_wrap avoids re-walking parameters after step 0 on single-GPU.
+    layer0 = nn.Linear(16, 16, bias=False)
+    calls = {"stack_check": 0}
+    orig_stack_is_fsdp = gc_mod._stack_is_fsdp
+
+    def _counting_stack_is_fsdp(stack):
+        calls["stack_check"] += 1
+        return orig_stack_is_fsdp(stack)
+
+    monkeypatch.setattr(gc_mod, "_stack_is_fsdp", _counting_stack_is_fsdp)
+    monkeypatch.setattr(gc_mod, "_device_total_vram_bytes", lambda _dev: int(139.81 * (1024**3)))
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=None: int(58.5 * (1024**3)))
+
+    state = _DenseBudgetState([layer0], reserve_gib=13.0)
+    assert calls["stack_check"] == 1
+    assert state.fsdp_checked_after_wrap is False
+
+    wrapped_ckpt = _make_dense_budget_checkpoint_func(
+        lambda fn, *a, **kw: fn(*a, **kw), layer=layer0, layer_idx=0, state=state
+    )
+    fake_hs = _FakeCudaTensor(torch.randn(1, 8, 16, dtype=torch.bfloat16))
+    wrapped_ckpt(lambda x: x, fake_hs)
+    assert state.fsdp_checked_after_wrap is True
+    assert calls["stack_check"] == 2
+    wrapped_ckpt(lambda x: x, fake_hs)
+    wrapped_ckpt(lambda x: x, fake_hs)
+    assert calls["stack_check"] == 2
+
+    # 3. _install_dp_fsdp_clip installs global norm clip and defers scale to optimizer.
+    class _FakeDeferredOpt:
+        def __init__(self, params):
+            self.param_groups = [{"params": params}]
+            self.deferred = None
+
+        def defer_grad_scale(self, coef):
+            self.deferred = coef
+
+    class _FakeFSDPTrainer(GradientClippingMixin):
+        def __init__(self, params, opt):
+            self.accelerator = types.SimpleNamespace(clip_grad_norm_=None)
+            self.optimizer = opt
+            self._device_mesh = None
+            self._fsdp_wrapped = False
+            self._ep_config = None
+            self._pp_chain_group = None
+            self._params = params
+
+        def _get_sharded_expert_param_ids(self):
+            return set()
+
+        def _tp_sharded_plain_param_ids(self):
+            return set()
+
+    p1 = nn.Parameter(torch.zeros(4))
+    p2 = nn.Parameter(torch.zeros(4))
+    p1.grad = torch.tensor([3.0, 0.0, 0.0, 0.0])
+    p2.grad = torch.tensor([4.0, 0.0, 0.0, 0.0])
+    opt = _FakeDeferredOpt([p1, p2])
+    trainer = _FakeFSDPTrainer([p1, p2], opt)
+    trainer._install_dp_fsdp_clip()
+    norm = trainer.accelerator.clip_grad_norm_([p1, p2], 1.0, norm_type=2)
+    assert torch.allclose(norm, torch.tensor(5.0), atol=1e-5)
+    assert opt.deferred is not None and torch.allclose(opt.deferred, torch.tensor(1.0 / (5.0 + 1e-6)), atol=1e-6)
+    assert torch.equal(p1.grad, torch.tensor([3.0, 0.0, 0.0, 0.0]))
 
 
 def test_selective_attn_only_checkpointing_recomputes_only_attn_cpu():

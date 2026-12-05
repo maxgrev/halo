@@ -35,6 +35,10 @@ _QUARTER = _BLOCK_SIZE // 4
 _BLOCKS_PER_PROGRAM = 4
 _ELEMS_PER_PROGRAM = _BLOCK_SIZE * _BLOCKS_PER_PROGRAM
 _NUM_WARPS = 8  # 256 threads = 1 thread per Philox4x32 lane of 4 BF16 elements (matches AdamWBF16 3.8 TB/s layout)
+_SWIGLU_BLOCK = 512  # Divides 19968 (= 39 * 512) cleanly with zero tail waste
+_SWIGLU_QUARTER = _SWIGLU_BLOCK // 4
+_SWIGLU_ROWS_PER_PROGRAM = 8
+_SWIGLU_NUM_WARPS = 4  # 128 threads = 1 thread per Philox4x32 lane of 4 BF16 elements
 _PHILOX_ROUNDS = 7
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 
@@ -194,8 +198,6 @@ def _next_philox_seed() -> int:
 
 
 if _HAS_TRITON:
-    from halo.kernels.muse_glimmer import _mg_swiglu_packed_bwd_kernel
-
     @triton.jit
     def _philox_keep_4x(seed, counter, thresh_u32, QUARTER: tl.constexpr, N_ROUNDS: tl.constexpr):
         r0, r1, r2, r3 = tl.randint4x(seed, counter.to(tl.int32), n_rounds=N_ROUNDS)
@@ -1396,35 +1398,91 @@ if _HAS_TRITON:
         seed,
         BLOCK: tl.constexpr,
         QUARTER: tl.constexpr,
+        ROWS_PER_PROGRAM: tl.constexpr,
         N_ROUNDS: tl.constexpr,
         WRITE_Y: tl.constexpr,
         WRITE_XDROP: tl.constexpr,
     ):
-        row = tl.program_id(0).to(tl.int64)
+        row_base = tl.program_id(0).to(tl.int64) * ROWS_PER_PROGRAM
         col_block = tl.program_id(1).to(tl.int64)
-        if row >= n_rows:
-            return
         lane = tl.arange(0, QUARTER)
         sub = tl.arange(0, 4)
         col = col_block * BLOCK + (lane[:, None] * 4 + sub[None, :])
-        mask = col < inter
+        col_mask = col < inter
+        inter_quads = inter // 4
+        thresh_u32 = prob_u32.to(tl.uint32)
 
-        gu_row = gu_ptr + row * gu_row_stride
-        g = tl.load(gu_row + col, mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(gu_row + inter + col, mask=mask, other=0.0).to(tl.float32)
-        s = (g * tl.sigmoid(g)) * u
-        s_cast = s.to(y_ptr.dtype.element_ty)
+        for r_off in tl.static_range(ROWS_PER_PROGRAM):
+            row = row_base + r_off
+            mask = (row < n_rows) & col_mask
 
-        out_offs = row * out_row_stride + col
-        if WRITE_Y:
-            tl.store(y_ptr + out_offs, s_cast, mask=mask)
-        if WRITE_XDROP:
-            thresh_u32 = prob_u32.to(tl.uint32)
-            inter_quads = inter // 4
-            counter = row * inter_quads + col_block * QUARTER + lane
-            keep = _philox_keep_4x(seed, counter, thresh_u32, QUARTER=QUARTER, N_ROUNDS=N_ROUNDS)
-            x_drop = tl.where(keep, s_cast.to(tl.float32) * inv_keep_scaled, 0.0)
-            tl.store(xdrop_ptr + out_offs, x_drop.to(xdrop_ptr.dtype.element_ty), mask=mask)
+            gu_row = gu_ptr + row * gu_row_stride
+            g = tl.load(gu_row + col, mask=mask, other=0.0).to(tl.float32)
+            u = tl.load(gu_row + inter + col, mask=mask, other=0.0).to(tl.float32)
+            s = (g * tl.sigmoid(g)) * u
+            s_cast = s.to(y_ptr.dtype.element_ty)
+
+            out_offs = row * out_row_stride + col
+            if WRITE_Y:
+                tl.store(y_ptr + out_offs, s_cast, mask=mask)
+            if WRITE_XDROP:
+                counter = row * inter_quads + col_block * QUARTER + lane
+                keep = _philox_keep_4x(seed, counter, thresh_u32, QUARTER=QUARTER, N_ROUNDS=N_ROUNDS)
+                x_drop = tl.where(keep, s_cast.to(tl.float32) * inv_keep_scaled, 0.0)
+                tl.store(xdrop_ptr + out_offs, x_drop.to(xdrop_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _mg_swiglu_packed_philox_bwd_kernel(
+        gu_ptr,
+        d_swiglu_ptr,
+        d_drop_ptr,
+        dgu_ptr,
+        gu_row_stride,
+        ds_row_stride,
+        dd_row_stride,
+        dgu_row_stride,
+        inter,
+        n_rows,
+        prob_u32,
+        inv_keep_scaled,
+        seed,
+        BLOCK: tl.constexpr,
+        QUARTER: tl.constexpr,
+        ROWS_PER_PROGRAM: tl.constexpr,
+        N_ROUNDS: tl.constexpr,
+        HAS_DROP: tl.constexpr,
+    ):
+        row_base = tl.program_id(0).to(tl.int64) * ROWS_PER_PROGRAM
+        col_block = tl.program_id(1).to(tl.int64)
+        lane = tl.arange(0, QUARTER)
+        sub = tl.arange(0, 4)
+        col = col_block * BLOCK + (lane[:, None] * 4 + sub[None, :])
+        col_mask = col < inter
+        inter_quads = inter // 4
+        thresh_u32 = prob_u32.to(tl.uint32)
+
+        for r_off in tl.static_range(ROWS_PER_PROGRAM):
+            row = row_base + r_off
+            mask = (row < n_rows) & col_mask
+
+            gu_row = gu_ptr + row * gu_row_stride
+            g = tl.load(gu_row + col, mask=mask, other=0.0).to(tl.float32)
+            u = tl.load(gu_row + inter + col, mask=mask, other=0.0).to(tl.float32)
+            ds = tl.load(d_swiglu_ptr + row * ds_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+            if HAS_DROP:
+                dd = tl.load(d_drop_ptr + row * dd_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+                counter = row * inter_quads + col_block * QUARTER + lane
+                keep = _philox_keep_4x(seed, counter, thresh_u32, QUARTER=QUARTER, N_ROUNDS=N_ROUNDS)
+                ds = ds + tl.where(keep, dd * inv_keep_scaled, 0.0)
+
+            sig = tl.sigmoid(g)
+            silu = g * sig
+            du = ds * silu
+            dg = ds * u * sig * (1.0 + g * (1.0 - sig))
+
+            dgu_row = dgu_ptr + row * dgu_row_stride
+            tl.store(dgu_row + col, dg.to(dgu_ptr.dtype.element_ty), mask=mask)
+            tl.store(dgu_row + inter + col, du.to(dgu_ptr.dtype.element_ty), mask=mask)
 
 
 def _philox_dropout(x: torch.Tensor, p: float, seed: int, scale: float = 1.0) -> torch.Tensor:
@@ -3188,7 +3246,9 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
             swiglu_out = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
             x_drop = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
             inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
-            _mg_swiglu_packed_philox_fwd_kernel[(n_rows, triton.cdiv(inter, _BLOCK_SIZE))](
+            _mg_swiglu_packed_philox_fwd_kernel[
+                (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
+            ](
                 gu2d,
                 swiglu_out,
                 x_drop,
@@ -3199,12 +3259,13 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
                 _prob_to_u32(dropout_p),
                 inv_keep_scaled,
                 int(seed),
-                BLOCK=_BLOCK_SIZE,
-                QUARTER=_QUARTER,
+                BLOCK=_SWIGLU_BLOCK,
+                QUARTER=_SWIGLU_QUARTER,
+                ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
                 N_ROUNDS=_PHILOX_ROUNDS,
                 WRITE_Y=True,
                 WRITE_XDROP=True,
-                num_warps=_NUM_WARPS,
+                num_warps=_SWIGLU_NUM_WARPS,
             )
             y2d = torch.mm(swiglu_out, w_down.t())
             del swiglu_out
@@ -3217,7 +3278,9 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
             y2d.addmm_(h, b_down.t(), beta=1.0, alpha=1.0)
         else:
             swiglu_out = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
-            _mg_swiglu_packed_philox_fwd_kernel[(n_rows, triton.cdiv(inter, _BLOCK_SIZE))](
+            _mg_swiglu_packed_philox_fwd_kernel[
+                (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
+            ](
                 gu2d,
                 swiglu_out,
                 swiglu_out,
@@ -3228,12 +3291,13 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
                 0,
                 1.0,
                 0,
-                BLOCK=_BLOCK_SIZE,
-                QUARTER=_QUARTER,
+                BLOCK=_SWIGLU_BLOCK,
+                QUARTER=_SWIGLU_QUARTER,
+                ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
                 N_ROUNDS=_PHILOX_ROUNDS,
                 WRITE_Y=True,
                 WRITE_XDROP=False,
-                num_warps=_NUM_WARPS,
+                num_warps=_SWIGLU_NUM_WARPS,
             )
             y2d = torch.mm(swiglu_out, w_down.t())
             h = torch.mm(swiglu_out, a_down.t())
@@ -3273,7 +3337,9 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
             elif seed >= 0:
                 x_drop = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
                 inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
-                _mg_swiglu_packed_philox_fwd_kernel[(n_rows, triton.cdiv(inter, _BLOCK_SIZE))](
+                _mg_swiglu_packed_philox_fwd_kernel[
+                    (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
+                ](
                     gu2d,
                     x_drop,
                     x_drop,
@@ -3284,18 +3350,21 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
                     _prob_to_u32(dropout_p),
                     inv_keep_scaled,
                     int(seed),
-                    BLOCK=_BLOCK_SIZE,
-                    QUARTER=_QUARTER,
+                    BLOCK=_SWIGLU_BLOCK,
+                    QUARTER=_SWIGLU_QUARTER,
+                    ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
                     N_ROUNDS=_PHILOX_ROUNDS,
                     WRITE_Y=False,
                     WRITE_XDROP=True,
-                    num_warps=_NUM_WARPS,
+                    num_warps=_SWIGLU_NUM_WARPS,
                 )
                 da = torch.mm(dh.t(), x_drop)
                 del x_drop
             else:
                 swiglu_recomp = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
-                _mg_swiglu_packed_philox_fwd_kernel[(n_rows, triton.cdiv(inter, _BLOCK_SIZE))](
+                _mg_swiglu_packed_philox_fwd_kernel[
+                    (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
+                ](
                     gu2d,
                     swiglu_recomp,
                     swiglu_recomp,
@@ -3306,12 +3375,13 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
                     0,
                     1.0,
                     0,
-                    BLOCK=_BLOCK_SIZE,
-                    QUARTER=_QUARTER,
+                    BLOCK=_SWIGLU_BLOCK,
+                    QUARTER=_SWIGLU_QUARTER,
+                    ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
                     N_ROUNDS=_PHILOX_ROUNDS,
                     WRITE_Y=True,
                     WRITE_XDROP=False,
-                    num_warps=_NUM_WARPS,
+                    num_warps=_SWIGLU_NUM_WARPS,
                 )
                 da = torch.mm(dh.t(), swiglu_recomp)
                 del swiglu_recomp
@@ -3322,24 +3392,60 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
                 dgu = torch.empty(orig_shape, device=gu2d.device, dtype=gu2d.dtype)
             else:
                 d_swiglu = torch.mm(dy2d, w_down)
+                if d_swiglu.stride(1) != 1:
+                    d_swiglu = d_swiglu.contiguous()
+                dgu2d = torch.empty((n_rows, 2 * inter), device=gu2d.device, dtype=gu2d.dtype)
+                grid = (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
                 if seed >= 0:
                     d_drop = torch.mm(dh, a_down)
-                    _philox_dropout_bwd_add_inplace(d_swiglu, d_drop, dropout_p, seed, scale=scaling)
+                    if d_drop.stride(1) != 1:
+                        d_drop = d_drop.contiguous()
+                    inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
+                    _mg_swiglu_packed_philox_bwd_kernel[grid](
+                        gu2d,
+                        d_swiglu,
+                        d_drop,
+                        dgu2d,
+                        gu2d.stride(0),
+                        d_swiglu.stride(0),
+                        d_drop.stride(0),
+                        dgu2d.stride(0),
+                        inter,
+                        n_rows,
+                        _prob_to_u32(dropout_p),
+                        inv_keep_scaled,
+                        int(seed),
+                        BLOCK=_SWIGLU_BLOCK,
+                        QUARTER=_SWIGLU_QUARTER,
+                        ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
+                        N_ROUNDS=_PHILOX_ROUNDS,
+                        HAS_DROP=True,
+                        num_warps=_SWIGLU_NUM_WARPS,
+                    )
                     del d_drop
                 else:
                     d_swiglu.addmm_(dh, a_down, beta=1.0, alpha=1.0)
-                dgu2d = torch.empty((n_rows, 2 * inter), device=gu2d.device, dtype=gu2d.dtype)
-                _mg_swiglu_packed_bwd_kernel[(n_rows, triton.cdiv(inter, 1024))](
-                    gu2d,
-                    d_swiglu,
-                    dgu2d,
-                    gu2d.stride(0),
-                    d_swiglu.stride(0),
-                    dgu2d.stride(0),
-                    inter,
-                    BLOCK=1024,
-                    num_warps=4,
-                )
+                    _mg_swiglu_packed_philox_bwd_kernel[grid](
+                        gu2d,
+                        d_swiglu,
+                        d_swiglu,
+                        dgu2d,
+                        gu2d.stride(0),
+                        d_swiglu.stride(0),
+                        d_swiglu.stride(0),
+                        dgu2d.stride(0),
+                        inter,
+                        n_rows,
+                        0,
+                        1.0,
+                        0,
+                        BLOCK=_SWIGLU_BLOCK,
+                        QUARTER=_SWIGLU_QUARTER,
+                        ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
+                        N_ROUNDS=_PHILOX_ROUNDS,
+                        HAS_DROP=False,
+                        num_warps=_SWIGLU_NUM_WARPS,
+                    )
                 del d_swiglu
                 dgu = dgu2d.view(orig_shape)
 

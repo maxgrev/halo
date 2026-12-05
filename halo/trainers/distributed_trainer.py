@@ -636,6 +636,16 @@ class DistributedTrainerMixin(
             and env_flag("HALO_SINGLE_GPU_FUSED_CLIP", True)
         ):
             self._install_single_gpu_clip()
+        elif (
+            not self._ep_layers()
+            and not config.is_tp_mode
+            and not config.is_pp_mode
+            and self._fsdp_wrapped
+            and not self._accelerate_manages_wrap
+            and torch.cuda.is_available()
+            and env_flag("HALO_FSDP_FUSED_CLIP", True)
+        ):
+            self._install_dp_fsdp_clip()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
         # so they see a frozen base.
         peft_model = find_peft_model(self.model)

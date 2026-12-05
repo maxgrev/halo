@@ -185,6 +185,13 @@ class GradientClippingMixin:
 
         self.accelerator.clip_grad_norm_ = single_gpu_clip_grad_norm_
 
+    def _install_dp_fsdp_clip(self) -> None:
+        """Replace accelerate's per-tensor FSDP2 ``clip_grad_norm_`` with Halo's fused Triton L2 norm reducer and
+        deferred optimizer gradient scaling."""
+        self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+            "Data-parallel FSDP2", lambda _params: None, defer_to_optimizer=True
+        )
+
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
         coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads."""

@@ -27,6 +27,7 @@ from halo.kernels.fused_lora import (
     muse_glimmer_memopt_swiglu_enabled,
     set_lora_save_xdrop_active,
 )
+from halo.kernels.muse_glimmer import muse_glimmer_memopt_swiglu_dense_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -581,7 +582,7 @@ def _device_total_vram_bytes(device: torch.device) -> int:
     return total
 
 
-def _dense_gc_reserve_gib(default: float = 10.0) -> float:
+def _dense_gc_reserve_gib(default: float = 13.0) -> float:
     """Single-GPU dense HBM-budgeted GC safety reserve (GiB), overridable via ``HALO_DENSE_GC_RESERVE_GIB``."""
     return env_float("HALO_DENSE_GC_RESERVE_GIB", default)
 
@@ -596,15 +597,19 @@ def estimate_dense_layer_activation_bytes(
     fused_lora: bool = False,
     memopt_swiglu: bool | None = None,
 ) -> int:
-    """Conservative per-layer activation footprint (bytes) for an uncheckpointed dense LoRA decoder layer."""
+    """Conservative per-layer activation footprint (bytes) for an uncheckpointed dense decoder layer."""
     if fused_lora:
         use_memopt = muse_glimmer_memopt_swiglu_enabled() if memopt_swiglu is None else bool(memopt_swiglu)
         if use_memopt:
-            elems_per_token = 6 * hidden_size + (9 * intermediate_size) // 4 + 5 * q_dim
+            elems_per_token = 7 * hidden_size + (5 * intermediate_size) // 2 + 5 * q_dim
         else:
             elems_per_token = 7 * hidden_size + (13 * intermediate_size) // 4 + 6 * q_dim
     else:
-        elems_per_token = 12 * hidden_size + (7 * intermediate_size) // 2 + 6 * q_dim
+        use_memopt = bool(memopt_swiglu) if memopt_swiglu is not None else False
+        if use_memopt:
+            elems_per_token = 10 * hidden_size + (5 * intermediate_size) // 2 + 5 * q_dim
+        else:
+            elems_per_token = 12 * hidden_size + (7 * intermediate_size) // 2 + 6 * q_dim
     return max(1, int(num_tokens)) * max(1, elems_per_token) * max(2, int(elem_bytes))
 
 
@@ -618,9 +623,9 @@ def estimate_dense_mlp_only_activation_bytes(
 ) -> int:
     """Conservative per-layer activation footprint (bytes) for MLP-direct + Attn-checkpointed execution."""
     if memopt_swiglu:
-        elems_per_token = 3 * hidden_size + (9 * intermediate_size) // 4
+        elems_per_token = 5 * hidden_size + (5 * intermediate_size) // 2
     else:
-        elems_per_token = 3 * hidden_size + (13 * intermediate_size) // 4
+        elems_per_token = 5 * hidden_size + (7 * intermediate_size) // 2
     return max(1, int(num_tokens)) * max(1, elems_per_token) * max(2, int(elem_bytes))
 
 
@@ -750,7 +755,7 @@ def compute_dense_layer_budget(
     total_vram_bytes: int,
     allocated_bytes: int,
     *,
-    reserve_gib: float = 10.0,
+    reserve_gib: float = 13.0,
     elem_bytes: int = 2,
     fused_lora: bool = False,
     memopt_swiglu: bool | None = None,
@@ -763,16 +768,19 @@ def compute_dense_layer_budget(
     Maximizes saved backward recompute FLOPs within VRAM budget:
     - When all layers fit full-direct on single-GPU, checks whether forward ``x_drop`` caching fits with
       10 GiB headroom (eliminating backward Philox recompute at 1k/2k/4k).
-    - When not all layers fit full-direct and ``supports_selective_attn_ckpt`` is True on single-GPU, fills
-      MLP-direct (Attn-checkpointed) layers first and upgrades leftover headroom to full-direct.
+    - When not all layers fit full-direct and ``supports_selective_attn_ckpt`` is True (single-GPU or FSDP2),
+      fills MLP-direct (Attn-checkpointed) layers first and upgrades leftover headroom to full-direct.
     """
     if num_layers <= 0 or num_tokens <= 0:
         return 0, 0, False
-    use_memopt = (
-        (muse_glimmer_memopt_swiglu_enabled() if memopt_swiglu is None else bool(memopt_swiglu))
-        if fused_lora
-        else False
-    )
+    if memopt_swiglu is not None:
+        use_memopt = bool(memopt_swiglu)
+    elif fused_lora:
+        use_memopt = muse_glimmer_memopt_swiglu_enabled()
+    elif supports_selective_attn_ckpt:
+        use_memopt = muse_glimmer_memopt_swiglu_dense_enabled()
+    else:
+        use_memopt = False
     k_full_direct = compute_dense_direct_layer_count(
         num_layers,
         num_tokens,
@@ -814,8 +822,7 @@ def compute_dense_layer_budget(
         return int(num_layers), 0, save_xdrop
 
     if (
-        not is_fsdp
-        and k_full_direct < num_layers
+        k_full_direct < num_layers
         and supports_selective_attn_ckpt
         and env_flag("HALO_MUSE_GLIMMER_SELECTIVE_ATTN_CKPT", True)
     ):
@@ -890,6 +897,7 @@ class _DenseBudgetState:
         "reserve_gib",
         "stack",
         "is_fsdp",
+        "fsdp_checked_after_wrap",
         "fsdp_overhead_bytes",
         "supports_selective_attn_ckpt",
     )
@@ -901,6 +909,7 @@ class _DenseBudgetState:
         self.mlp_direct_start_idx = self.num_layers
         self.reserve_gib = reserve_gib
         self.is_fsdp = _stack_is_fsdp(self.stack)
+        self.fsdp_checked_after_wrap = self.is_fsdp
         self.fsdp_overhead_bytes = estimate_fsdp_transient_overhead_bytes(self.stack) if self.is_fsdp else 0
         self.supports_selective_attn_ckpt = bool(self.stack) and all(
             getattr(layer, "_supports_halo_ckpt_attn_only", False)
@@ -926,9 +935,11 @@ def _make_dense_budget_checkpoint_func(
             hs = _extract_hidden_tensor(function, args, kwargs)
             if hs is not None and _is_direct_eligible_tensor(hs) and hs.shape[-1] > 0:
                 if layer_idx == 0:
-                    if not state.is_fsdp and _stack_is_fsdp(state.stack):
-                        state.is_fsdp = True
-                        state.fsdp_overhead_bytes = estimate_fsdp_transient_overhead_bytes(state.stack)
+                    if not state.fsdp_checked_after_wrap:
+                        state.fsdp_checked_after_wrap = True
+                        if _stack_is_fsdp(state.stack):
+                            state.is_fsdp = True
+                            state.fsdp_overhead_bytes = estimate_fsdp_transient_overhead_bytes(state.stack)
                     if state.is_fsdp and not dense_budgeted_gc_fsdp_enabled():
                         state.direct_start_idx = state.num_layers
                         state.mlp_direct_start_idx = state.num_layers
@@ -939,6 +950,11 @@ def _make_dense_budget_checkpoint_func(
                         inter_size, q_dim = _infer_layer_dims(layer, hidden_size)
                         total_vram = _device_total_vram_bytes(hs.device)
                         alloc_now = int(torch.cuda.memory_allocated(hs.device))
+                        if state.is_fsdp and dist.is_initialized() and dist.get_world_size() > 1:
+                            sync_vec = torch.tensor([num_tokens, alloc_now], device=hs.device, dtype=torch.int64)
+                            dist.all_reduce(sync_vec, op=dist.ReduceOp.MAX)
+                            num_tokens = int(sync_vec[0].item())
+                            alloc_now = int(sync_vec[1].item())
                         max_override = env_int("HALO_DENSE_GC_MAX_DIRECT_LAYERS", -1)
                         k_full, k_mlp, save_xdrop = compute_dense_layer_budget(
                             state.num_layers,
@@ -960,11 +976,7 @@ def _make_dense_budget_checkpoint_func(
                             k_mlp = min(k_mlp, max(0, max_override - k_full))
                             if k_full < state.num_layers:
                                 save_xdrop = False
-                        if state.is_fsdp and dist.is_initialized() and dist.get_world_size() > 1:
-                            k_tensor = torch.tensor([k_full], device=hs.device, dtype=torch.int64)
-                            dist.all_reduce(k_tensor, op=dist.ReduceOp.MIN)
-                            k_full = int(k_tensor.item())
-                            k_mlp = 0
+                        if state.is_fsdp:
                             save_xdrop = False
                         set_lora_save_xdrop_active(save_xdrop)
                         state.direct_start_idx = state.num_layers - k_full
