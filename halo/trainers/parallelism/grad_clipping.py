@@ -157,6 +157,34 @@ class GradientClippingMixin:
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
 
+    def _install_single_gpu_clip(self) -> None:
+        """Replace accelerate's per-tensor ``clip_grad_norm_`` on single-GPU CUDA runs with the 1-launch fused Triton
+        L2 norm reducer and (when supported by the optimizer, e.g. ``AdamWBF16``) deferred gradient scaling."""
+        base_clip = self.accelerator.clip_grad_norm_
+
+        def single_gpu_clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
+            if norm_type != 2:
+                return base_clip(parameters, max_norm, norm_type)
+            params = trainable_clip_params(parameters)
+            device = current_device()
+            if not params:
+                return torch.zeros((), device=device, dtype=torch.float32)
+            shards = local_grad_shards(params)
+            if not shards:
+                return torch.zeros((), device=device, dtype=torch.float32)
+            local_sq = local_grad_norm_sq(shards, device=device)
+            total_norm = local_sq.sqrt()
+            if not is_clipping_enabled(max_norm):
+                return total_norm
+            deferred = self._grad_scale_deferring_optimizer(params)
+            if deferred is not None:
+                deferred.defer_grad_scale(clip_coefficient(float(max_norm), total_norm))
+            else:
+                scale_shards_to_max_norm_(shards, float(max_norm), total_norm)
+            return total_norm
+
+        self.accelerator.clip_grad_norm_ = single_gpu_clip_grad_norm_
+
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
         coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads."""

@@ -41,6 +41,7 @@ _COUNTS: dict[str, int] = {
     "qk_norm_rope": 0,
     "sigmoid_gate": 0,
     "swiglu": 0,
+    "swiglu_packed": 0,
 }
 
 
@@ -547,17 +548,21 @@ if _HAS_TRITON:
         A_ptr,
         G_ptr,
         O_ptr,
-        N,
+        stride_a_row,
+        stride_g_row,
+        stride_o_row,
+        cols,
         BLOCK: tl.constexpr,
     ):
-        pid = tl.program_id(0).to(tl.int64)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < N
-        a = tl.load(A_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        g = tl.load(G_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        row = tl.program_id(0).to(tl.int64)
+        col_block = tl.program_id(1).to(tl.int64)
+        col = col_block * BLOCK + tl.arange(0, BLOCK)
+        mask = col < cols
+        a = tl.load(A_ptr + row * stride_a_row + col, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(G_ptr + row * stride_g_row + col, mask=mask, other=0.0).to(tl.float32)
         sig = tl.sigmoid(g)
         o = a * sig
-        tl.store(O_ptr + offs, o.to(O_ptr.dtype.element_ty), mask=mask)
+        tl.store(O_ptr + row * stride_o_row + col, o.to(O_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _mg_sigmoid_gate_bwd_kernel(
@@ -566,20 +571,26 @@ if _HAS_TRITON:
         DO_ptr,
         DA_ptr,
         DG_ptr,
-        N,
+        stride_a_row,
+        stride_g_row,
+        stride_do_row,
+        stride_da_row,
+        stride_dg_row,
+        cols,
         BLOCK: tl.constexpr,
     ):
-        pid = tl.program_id(0).to(tl.int64)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < N
-        a = tl.load(A_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        g = tl.load(G_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        do = tl.load(DO_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        row = tl.program_id(0).to(tl.int64)
+        col_block = tl.program_id(1).to(tl.int64)
+        col = col_block * BLOCK + tl.arange(0, BLOCK)
+        mask = col < cols
+        a = tl.load(A_ptr + row * stride_a_row + col, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(G_ptr + row * stride_g_row + col, mask=mask, other=0.0).to(tl.float32)
+        do = tl.load(DO_ptr + row * stride_do_row + col, mask=mask, other=0.0).to(tl.float32)
         sig = tl.sigmoid(g)
         da = do * sig
         dg = da * a * (1.0 - sig)
-        tl.store(DA_ptr + offs, da.to(DA_ptr.dtype.element_ty), mask=mask)
-        tl.store(DG_ptr + offs, dg.to(DG_ptr.dtype.element_ty), mask=mask)
+        tl.store(DA_ptr + row * stride_da_row + col, da.to(DA_ptr.dtype.element_ty), mask=mask)
+        tl.store(DG_ptr + row * stride_dg_row + col, dg.to(DG_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _mg_swiglu_fwd_kernel(
@@ -620,6 +631,53 @@ if _HAS_TRITON:
         dg = do * u * sig * (1.0 + g * (1.0 - sig))
         tl.store(DG_ptr + offs, dg.to(DG_ptr.dtype.element_ty), mask=mask)
         tl.store(DU_ptr + offs, du.to(DU_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _mg_swiglu_packed_fwd_kernel(
+        GU_ptr,
+        O_ptr,
+        stride_gu_row,
+        stride_out_row,
+        inter,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        col_block = tl.program_id(1).to(tl.int64)
+        col = col_block * BLOCK + tl.arange(0, BLOCK)
+        mask = col < inter
+        gu_row = GU_ptr + row * stride_gu_row
+        g = tl.load(gu_row + col, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(gu_row + inter + col, mask=mask, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(g)
+        o = (g * sig) * u
+        tl.store(O_ptr + row * stride_out_row + col, o.to(O_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _mg_swiglu_packed_bwd_kernel(
+        GU_ptr,
+        DO_ptr,
+        DGU_ptr,
+        stride_gu_row,
+        stride_do_row,
+        stride_dgu_row,
+        inter,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        col_block = tl.program_id(1).to(tl.int64)
+        col = col_block * BLOCK + tl.arange(0, BLOCK)
+        mask = col < inter
+        gu_row = GU_ptr + row * stride_gu_row
+        g = tl.load(gu_row + col, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(gu_row + inter + col, mask=mask, other=0.0).to(tl.float32)
+        do = tl.load(DO_ptr + row * stride_do_row + col, mask=mask, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(g)
+        silu = g * sig
+        du = do * silu
+        dg = do * u * sig * (1.0 + g * (1.0 - sig))
+        dgu_row = DGU_ptr + row * stride_dgu_row
+        tl.store(dgu_row + col, dg.to(DGU_ptr.dtype.element_ty), mask=mask)
+        tl.store(dgu_row + inter + col, du.to(DGU_ptr.dtype.element_ty), mask=mask)
 
 
 class _MuseGlimmerRMSNormFn(torch.autograd.Function):
@@ -1029,26 +1087,51 @@ class _MuseGlimmerQKNormRopeFn(torch.autograd.Function):
 class _MuseGlimmerSigmoidGateFn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, attn_out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        a = attn_out.contiguous()
-        g = gate.contiguous()
-        out = torch.empty_like(a)
-        n = a.numel()
+        a2d, orig_shape = _as_2d(attn_out)
+        g2d, _ = _as_2d(gate)
+        n_rows, cols = a2d.shape
+        out2d = torch.empty((n_rows, cols), device=a2d.device, dtype=a2d.dtype)
         block = 1024
-        _mg_sigmoid_gate_fwd_kernel[(triton.cdiv(n, block),)](a, g, out, n, BLOCK=block, num_warps=4)
+        _mg_sigmoid_gate_fwd_kernel[(n_rows, triton.cdiv(cols, block))](
+            a2d,
+            g2d,
+            out2d,
+            a2d.stride(0),
+            g2d.stride(0),
+            out2d.stride(0),
+            cols,
+            BLOCK=block,
+            num_warps=4,
+        )
         _COUNTS["sigmoid_gate"] += 1
-        ctx.save_for_backward(a, g)
-        return out
+        ctx.save_for_backward(a2d, g2d)
+        ctx.orig_shape = orig_shape
+        return out2d.view(orig_shape)
 
     @staticmethod
     def backward(ctx, do: torch.Tensor):
-        a, g = ctx.saved_tensors
-        do_c = do.contiguous()
-        da = torch.empty_like(a)
-        dg = torch.empty_like(g)
-        n = a.numel()
+        a2d, g2d = ctx.saved_tensors
+        do2d, _ = _as_2d(do)
+        n_rows, cols = a2d.shape
+        da2d = torch.empty((n_rows, cols), device=a2d.device, dtype=a2d.dtype)
+        dg2d = torch.empty((n_rows, cols), device=g2d.device, dtype=g2d.dtype)
         block = 1024
-        _mg_sigmoid_gate_bwd_kernel[(triton.cdiv(n, block),)](a, g, do_c, da, dg, n, BLOCK=block, num_warps=4)
-        return da, dg
+        _mg_sigmoid_gate_bwd_kernel[(n_rows, triton.cdiv(cols, block))](
+            a2d,
+            g2d,
+            do2d,
+            da2d,
+            dg2d,
+            a2d.stride(0),
+            g2d.stride(0),
+            do2d.stride(0),
+            da2d.stride(0),
+            dg2d.stride(0),
+            cols,
+            BLOCK=block,
+            num_warps=4,
+        )
+        return da2d.view(ctx.orig_shape), dg2d.view(ctx.orig_shape)
 
 
 class _MuseGlimmerSwiGLUFn(torch.autograd.Function):
@@ -1074,6 +1157,50 @@ class _MuseGlimmerSwiGLUFn(torch.autograd.Function):
         block = 1024
         _mg_swiglu_bwd_kernel[(triton.cdiv(n, block),)](g, u, do_c, dg, du, n, BLOCK=block, num_warps=4)
         return dg, du
+
+
+class _MuseGlimmerSwiGLUPackedFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate_up: torch.Tensor) -> torch.Tensor:
+        gu2d, orig_shape = _as_2d(gate_up)
+        n_rows, two_inter = gu2d.shape
+        inter = two_inter // 2
+        out2d = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
+        block = 1024
+        _mg_swiglu_packed_fwd_kernel[(n_rows, triton.cdiv(inter, block))](
+            gu2d,
+            out2d,
+            gu2d.stride(0),
+            out2d.stride(0),
+            inter,
+            BLOCK=block,
+            num_warps=4,
+        )
+        _COUNTS["swiglu_packed"] += 1
+        ctx.save_for_backward(gu2d)
+        ctx.orig_shape = orig_shape
+        return out2d.view(*orig_shape[:-1], inter)
+
+    @staticmethod
+    def backward(ctx, do: torch.Tensor):
+        (gu2d,) = ctx.saved_tensors
+        do2d, _ = _as_2d(do)
+        n_rows, two_inter = gu2d.shape
+        inter = two_inter // 2
+        dgu2d = torch.empty((n_rows, two_inter), device=gu2d.device, dtype=gu2d.dtype)
+        block = 1024
+        _mg_swiglu_packed_bwd_kernel[(n_rows, triton.cdiv(inter, block))](
+            gu2d,
+            do2d,
+            dgu2d,
+            gu2d.stride(0),
+            do2d.stride(0),
+            dgu2d.stride(0),
+            inter,
+            BLOCK=block,
+            num_warps=4,
+        )
+        return dgu2d.view(ctx.orig_shape)
 
 
 def muse_glimmer_rms_norm(
@@ -1218,3 +1345,20 @@ def muse_glimmer_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     ):
         return _MuseGlimmerSwiGLUFn.apply(gate, up)
     return F.silu(gate) * up
+
+
+def muse_glimmer_swiglu_packed(gate_up: torch.Tensor) -> torch.Tensor:
+    """Fused ``F.silu(gate_up[..., :I]) * gate_up[..., I:]`` operating directly on packed ``[M, 2*I]`` storage."""
+    if (
+        _HAS_TRITON
+        and muse_glimmer_kernels_enabled()
+        and gate_up.is_cuda
+        and gate_up.dtype in _SUPPORTED_DTYPES
+        and gate_up.ndim >= 2
+        and gate_up.shape[-1] > 0
+        and gate_up.shape[-1] % 2 == 0
+        and not isinstance(gate_up, DTensor)
+    ):
+        return _MuseGlimmerSwiGLUPackedFn.apply(gate_up)
+    g, u = gate_up.chunk(2, dim=-1)
+    return F.silu(g) * u

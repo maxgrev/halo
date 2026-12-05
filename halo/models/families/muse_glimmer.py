@@ -32,6 +32,11 @@ from halo.kernels.fused_linear_ce import (
     sync_free_causal_lm_loss,
     sync_free_flce_enabled,
 )
+from halo.kernels.fused_lora import (
+    fused_lora_linear,
+    fused_packed_gate_up_lora,
+    fused_packed_qkv_gate_lora,
+)
 from halo.kernels.muse_glimmer import (
     muse_glimmer_centered_norm_add,
     muse_glimmer_kernels_enabled,
@@ -40,6 +45,7 @@ from halo.kernels.muse_glimmer import (
     muse_glimmer_sandwich_norm_add_norm,
     muse_glimmer_sigmoid_gate,
     muse_glimmer_swiglu,
+    muse_glimmer_swiglu_packed,
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
 
@@ -84,7 +90,13 @@ def _centered_rms_norm_forward(self, x: torch.Tensor) -> torch.Tensor:
 
 def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     if x.is_cuda and muse_glimmer_kernels_enabled() and _is_silu_cached(self.act_fn):
-        return self.down_proj(muse_glimmer_swiglu(self.gate_proj(x), self.up_proj(x)))
+        gu = fused_packed_gate_up_lora(self, x)
+        if gu is not None:
+            return fused_lora_linear(self.down_proj, muse_glimmer_swiglu_packed(gu))
+        return fused_lora_linear(
+            self.down_proj,
+            muse_glimmer_swiglu(fused_lora_linear(self.gate_proj, x), fused_lora_linear(self.up_proj, x)),
+        )
     return _UPSTREAM_MLP_FORWARD(self, x)
 
 
@@ -116,9 +128,17 @@ def _attn_forward(
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
-    q_bshd = self.q_proj(hidden_states).view(hidden_shape)
-    k_bshd = self.k_proj(hidden_states).view(hidden_shape)
-    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    packed = fused_packed_qkv_gate_lora(self, hidden_states)
+    if packed is not None:
+        q_flat, k_flat, v_flat, gate_states = packed
+        q_bshd = q_flat.view(hidden_shape)
+        k_bshd = k_flat.view(hidden_shape)
+        value_states = v_flat.view(hidden_shape).transpose(1, 2)
+    else:
+        q_bshd = fused_lora_linear(self.q_proj, hidden_states).view(hidden_shape)
+        k_bshd = fused_lora_linear(self.k_proj, hidden_states).view(hidden_shape)
+        value_states = fused_lora_linear(self.v_proj, hidden_states).view(hidden_shape).transpose(1, 2)
+        gate_states = None
 
     if position_embeddings is not None:
         cos, sin = position_embeddings
@@ -154,8 +174,10 @@ def _attn_forward(
     )
 
     attn_output = attn_output.reshape(*input_shape, -1)
-    attn_output = muse_glimmer_sigmoid_gate(attn_output, self.gate_proj(hidden_states))
-    attn_output = self.o_proj(attn_output)
+    if gate_states is None:
+        gate_states = self.gate_proj(hidden_states)
+    attn_output = muse_glimmer_sigmoid_gate(attn_output, gate_states)
+    attn_output = fused_lora_linear(self.o_proj, attn_output)
     return attn_output, attn_weights
 
 

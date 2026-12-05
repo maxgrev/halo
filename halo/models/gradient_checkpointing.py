@@ -20,6 +20,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, ep_dispatch_capacity
 from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
 from halo.env import env_flag, env_int
+from halo.kernels.fused_lora import fused_lora_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -580,9 +581,14 @@ def estimate_dense_layer_activation_bytes(
     intermediate_size: int,
     q_dim: int,
     elem_bytes: int = 2,
+    *,
+    fused_lora: bool = False,
 ) -> int:
     """Conservative per-layer activation footprint (bytes) for an uncheckpointed dense LoRA decoder layer."""
-    elems_per_token = 12 * hidden_size + (7 * intermediate_size) // 2 + 6 * q_dim
+    if fused_lora:
+        elems_per_token = 7 * hidden_size + (13 * intermediate_size) // 4 + 6 * q_dim
+    else:
+        elems_per_token = 12 * hidden_size + (7 * intermediate_size) // 2 + 6 * q_dim
     return max(1, int(num_tokens)) * max(1, elems_per_token) * max(2, int(elem_bytes))
 
 
@@ -597,6 +603,7 @@ def compute_dense_direct_layer_count(
     *,
     reserve_gib: float = 14.0,
     elem_bytes: int = 2,
+    fused_lora: bool = False,
 ) -> int:
     """Return how many decoder layers (0..``num_layers``) safely run without checkpoint recomputation.
 
@@ -611,7 +618,7 @@ def compute_dense_direct_layer_count(
         return 0
     eb = max(2, int(elem_bytes))
     per_layer = estimate_dense_layer_activation_bytes(
-        num_tokens, hidden_size, intermediate_size, q_dim, elem_bytes=eb
+        num_tokens, hidden_size, intermediate_size, q_dim, elem_bytes=eb, fused_lora=fused_lora
     )
     ckpt_input_bytes = max(1, int(num_tokens)) * max(1, int(hidden_size)) * eb
     fixed_bytes = int(num_layers) * ckpt_input_bytes + per_layer
@@ -619,6 +626,26 @@ def compute_dense_direct_layer_count(
         return 0
     delta_per_direct = max(1, per_layer - ckpt_input_bytes)
     return min(int(num_layers), (avail_bytes - fixed_bytes) // delta_per_direct)
+
+
+def _layer_uses_fused_lora(layer: nn.Module) -> bool:
+    """True when ``HALO_FUSED_LORA`` is enabled and the layer carries frozen-base PEFT LoRA projections."""
+    if not fused_lora_enabled():
+        return False
+    for parent_attr, proj_attr in (("mlp", "gate_proj"), ("self_attn", "q_proj")):
+        parent = getattr(layer, parent_attr, None)
+        proj = getattr(parent, proj_attr, None) if parent is not None else None
+        if (
+            proj is not None
+            and hasattr(proj, "base_layer")
+            and hasattr(proj, "lora_A")
+            and not getattr(proj, "merged", False)
+            and not getattr(proj, "disable_adapters", False)
+        ):
+            base_weight = getattr(proj.base_layer, "weight", None)
+            if isinstance(base_weight, torch.Tensor) and not base_weight.requires_grad:
+                return True
+    return False
 
 
 def _infer_layer_dims(layer: nn.Module, hidden_size: int) -> tuple[int, int]:
@@ -680,6 +707,7 @@ def _make_dense_budget_checkpoint_func(
                         alloc_now,
                         reserve_gib=state.reserve_gib,
                         elem_bytes=hs.element_size(),
+                        fused_lora=_layer_uses_fused_lora(layer),
                     )
                     if max_override >= 0:
                         k_direct = min(k_direct, max_override)

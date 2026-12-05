@@ -544,6 +544,15 @@ class DistributedTrainerMixin(
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         self._install_dense_adaptive_gradient_checkpointing()
+        if (
+            not self._ep_layers()
+            and not config.is_tp_mode
+            and not config.is_pp_mode
+            and get_global_world_size() == 1
+            and torch.cuda.is_available()
+            and env_flag("HALO_SINGLE_GPU_FUSED_CLIP", True)
+        ):
+            self._install_single_gpu_clip()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
         # so they see a frozen base.
         peft_model = find_peft_model(self.model)
