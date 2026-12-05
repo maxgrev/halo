@@ -15,7 +15,6 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 from transformers import masking_utils
-from transformers.modeling_layers import GradientCheckpointingLayer
 
 import halo.models.gradient_checkpointing as _gc_mod
 from halo.env import env_flag
@@ -29,7 +28,9 @@ from halo.kernels.fused_rmsnorm_residual import fused_add_rmsnorm, fused_rmsnorm
 from halo.kernels.nemotron_mamba_memopt import (
     can_use_nemotron_mamba_memopt,
     nemotron_add_rmsnorm_mamba_memopt_forward,
+    nemotron_mamba_memopt_enabled,
     nemotron_mamba_memopt_forward,
+    resolve_mamba_memopt_mode,
 )
 from halo.kernels.nemotron_ssd import (
     can_use_nemotron_ssd,
@@ -54,6 +55,11 @@ from halo.models.upstream.upstream_guard import verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+_LOGGED_MAMBA_MEMOPT_HIT = False
+_LOGGED_MAMBA_MEMOPT_MISS = False
+_MAMBA_STATE_KWARGS = ("initial_states", "return_final_states", "final_states_out", "cache_params")
+_CAUSAL_CONV1D_KWARGS = ("seq_idx", "initial_states", "return_final_states", "final_states_out")
 
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
@@ -311,7 +317,7 @@ def _mamba_mixer_zero_cat_forward(mixer: nn.Module, hidden_states: torch.Tensor,
         and active_recompute_scope() is None
         and env_flag("HALO_NEMOTRON_SSD_FUSE_A_LOG", True)
         and can_use_nemotron_mamba_memopt(mixer)
-        and (not kwargs or (len(kwargs) == 1 and "seq_idx" in kwargs))
+        and not any(kwargs.get(k) is not None for k in _MAMBA_STATE_KWARGS)
     ):
         return nemotron_mamba_memopt_forward(mixer, hidden_states, seq_idx=kwargs.get("seq_idx"))
 
@@ -326,12 +332,13 @@ def _mamba_mixer_zero_cat_forward(mixer: nn.Module, hidden_states: torch.Tensor,
         mixer.num_heads,
     )
 
+    conv_kwargs = {k: kwargs[k] for k in _CAUSAL_CONV1D_KWARGS if k in kwargs}
     conv_out = nemotron_modeling.causal_conv1d_fn(
         hidden_states_B_C.transpose(1, 2),
         mixer.conv1d.weight.squeeze(1),
         mixer.conv1d.bias,
         activation=mixer.activation,
-        **kwargs,
+        **conv_kwargs,
     ).transpose(1, 2)
 
     fuse_a_log = env_flag("HALO_NEMOTRON_SSD_FUSE_A_LOG", True)
@@ -644,6 +651,7 @@ def _patch_block_forward() -> None:
         in_recompute = active_recompute_scope() is not None
         plain_norm = _is_plain_nemotron_rms_norm(norm)
 
+        global _LOGGED_MAMBA_MEMOPT_HIT, _LOGGED_MAMBA_MEMOPT_MISS
         if (
             self.block_type == "linear_attention"
             and not in_recompute
@@ -651,8 +659,7 @@ def _patch_block_forward() -> None:
             and torch.is_grad_enabled()
             and cache is None
             and attention_mask is None
-            and "cache_params" not in kwargs
-            and (not kwargs or (len(kwargs) == 1 and "seq_idx" in kwargs))
+            and not any(kwargs.get(k) is not None for k in _MAMBA_STATE_KWARGS)
             and hidden_states.dtype == norm.weight.dtype
             and (
                 prev_residual is None
@@ -679,6 +686,21 @@ def _patch_block_forward() -> None:
                 and _can_use_mamba_zero_cat(mixer, hidden_states, kwargs.get("seq_idx"))
                 and can_use_nemotron_mamba_memopt(mixer)
             ):
+                if not _LOGGED_MAMBA_MEMOPT_HIT:
+                    _LOGGED_MAMBA_MEMOPT_HIT = True
+                    if is_global_main_process():
+                        n_tok = hidden_states.shape[0] * hidden_states.shape[1]
+                        resolved_mode = resolve_mamba_memopt_mode(
+                            n_tok,
+                            getattr(mixer, "_halo_mamba_rank_from_top", None),
+                            hidden_states.device,
+                        )
+                        logger.info(
+                            "NemotronH fused Add+RMSNorm+MemOptMamba2 active (mode=%s, tokens=%d, has_prev_res=%s)",
+                            resolved_mode,
+                            n_tok,
+                            prev_residual is not None,
+                        )
                 residual, delta = nemotron_add_rmsnorm_mamba_memopt_forward(
                     mixer,
                     prev_residual,
@@ -690,6 +712,60 @@ def _patch_block_forward() -> None:
                 if defer_residual:
                     return (residual, delta)
                 return residual + delta
+
+        if (
+            not _LOGGED_MAMBA_MEMOPT_MISS
+            and self.block_type == "linear_attention"
+            and not in_recompute
+            and torch.is_grad_enabled()
+            and nemotron_mamba_memopt_enabled()
+        ):
+            _LOGGED_MAMBA_MEMOPT_MISS = True
+            if is_global_main_process():
+                mixer = self.mixer
+                failed: list[str] = []
+                if not plain_norm:
+                    failed.append("plain_norm")
+                if cache is not None:
+                    failed.append("cache")
+                if attention_mask is not None:
+                    failed.append("attention_mask")
+                if any(kwargs.get(k) is not None for k in _MAMBA_STATE_KWARGS):
+                    failed.append("state_kwargs")
+                if hidden_states.dtype != norm.weight.dtype:
+                    failed.append(f"dtype({hidden_states.dtype}!={norm.weight.dtype})")
+                if prev_residual is not None and not (
+                    _is_fused_residual_eligible_tensor(prev_residual)
+                    and prev_residual.shape == hidden_states.shape
+                    and prev_residual.dtype == hidden_states.dtype
+                ):
+                    failed.append("prev_residual")
+                if not env_flag("HALO_NEMOTRON_FUSED_ADD_RMSNORM_MAMBA", True):
+                    failed.append("fused_flag")
+                if not nemotron_mamba_zero_cat_enabled():
+                    failed.append("zero_cat_flag")
+                if not nemotron_ssd_enabled():
+                    failed.append("ssd_flag")
+                if not env_flag("HALO_NEMOTRON_SSD_FUSE_A_LOG", True):
+                    failed.append("fuse_a_log_flag")
+                if (
+                    mixer._forward_hooks
+                    or mixer._forward_pre_hooks
+                    or mixer._backward_hooks
+                    or mixer._backward_pre_hooks
+                ):
+                    failed.append("mixer_hooks")
+                if hasattr(getattr(mixer, "conv1d", None), "_hf_hook"):
+                    failed.append("conv1d_hf_hook")
+                if not _can_use_mamba_zero_cat(mixer, hidden_states, kwargs.get("seq_idx")):
+                    failed.append("can_use_zero_cat")
+                if not can_use_nemotron_mamba_memopt(mixer):
+                    failed.append("can_use_memopt")
+                logger.warning(
+                    "NemotronH fused Add+RMSNorm+MemOptMamba2 bypassed (failed=%s, kwargs=%s)",
+                    failed,
+                    list(kwargs.keys()),
+                )
 
         if prev_residual is not None:
             if (
@@ -1059,7 +1135,15 @@ def _patch_model_forward() -> None:
                 {
                     k: v
                     for k, v in kwargs.items()
-                    if k not in ("output_hidden_states", "output_attentions", "output_router_logits", "return_dict")
+                    if k
+                    not in (
+                        "output_hidden_states",
+                        "output_attentions",
+                        "output_router_logits",
+                        "return_dict",
+                        "num_items_in_batch",
+                        "use_return_dict",
+                    )
                 }
                 if kwargs
                 else kwargs
@@ -1111,14 +1195,37 @@ def _patch_model_forward() -> None:
                     and can_fuse_here
                     and direct_bucket is not None
                     and direct_bucket != "no_gc"
-                    and type(mixer_block).__call__ is GradientCheckpointingLayer.__call__
+                    and getattr(mixer_block, "gradient_checkpointing", False)
                 )
                 if use_direct_fast_call:
                     _gc_mod._GC_HITS[direct_bucket] += 1
-
-                if prev_res_arg is not None or defer_res_arg:
-                    if has_layer_kwargs:
-                        if use_direct_fast_call:
+                    mixer_block.gradient_checkpointing = False
+                    try:
+                        if prev_res_arg is not None or defer_res_arg:
+                            if has_layer_kwargs:
+                                out = nn.Module.__call__(
+                                    mixer_block,
+                                    block_input,
+                                    attention_mask=causal_mask_mapping.get(mixer_block.block_type),
+                                    position_ids=position_ids,
+                                    cache=None,
+                                    use_cache=False,
+                                    _halo_prev_residual=prev_res_arg,
+                                    _halo_defer_residual=defer_res_arg,
+                                    **layer_kwargs,
+                                )
+                            else:
+                                out = nn.Module.__call__(
+                                    mixer_block,
+                                    block_input,
+                                    attention_mask=causal_mask_mapping.get(mixer_block.block_type),
+                                    position_ids=position_ids,
+                                    cache=None,
+                                    use_cache=False,
+                                    _halo_prev_residual=prev_res_arg,
+                                    _halo_defer_residual=defer_res_arg,
+                                )
+                        elif has_layer_kwargs:
                             out = nn.Module.__call__(
                                 mixer_block,
                                 block_input,
@@ -1126,24 +1233,22 @@ def _patch_model_forward() -> None:
                                 position_ids=position_ids,
                                 cache=None,
                                 use_cache=False,
-                                _halo_prev_residual=prev_res_arg,
-                                _halo_defer_residual=defer_res_arg,
                                 **layer_kwargs,
                             )
                         else:
-                            out = mixer_block(
+                            out = nn.Module.__call__(
+                                mixer_block,
                                 block_input,
                                 attention_mask=causal_mask_mapping.get(mixer_block.block_type),
                                 position_ids=position_ids,
                                 cache=None,
                                 use_cache=False,
-                                _halo_prev_residual=prev_res_arg,
-                                _halo_defer_residual=defer_res_arg,
-                                **layer_kwargs,
                             )
-                    elif use_direct_fast_call:
-                        out = nn.Module.__call__(
-                            mixer_block,
+                    finally:
+                        mixer_block.gradient_checkpointing = True
+                elif prev_res_arg is not None or defer_res_arg:
+                    if has_layer_kwargs:
+                        out = mixer_block(
                             block_input,
                             attention_mask=causal_mask_mapping.get(mixer_block.block_type),
                             position_ids=position_ids,
@@ -1151,6 +1256,7 @@ def _patch_model_forward() -> None:
                             use_cache=False,
                             _halo_prev_residual=prev_res_arg,
                             _halo_defer_residual=defer_res_arg,
+                            **layer_kwargs,
                         )
                     else:
                         out = mixer_block(
@@ -1163,33 +1269,13 @@ def _patch_model_forward() -> None:
                             _halo_defer_residual=defer_res_arg,
                         )
                 elif has_layer_kwargs:
-                    if use_direct_fast_call:
-                        out = nn.Module.__call__(
-                            mixer_block,
-                            block_input,
-                            attention_mask=causal_mask_mapping.get(mixer_block.block_type),
-                            position_ids=position_ids,
-                            cache=None,
-                            use_cache=False,
-                            **layer_kwargs,
-                        )
-                    else:
-                        out = mixer_block(
-                            block_input,
-                            attention_mask=causal_mask_mapping.get(mixer_block.block_type),
-                            position_ids=position_ids,
-                            cache=None,
-                            use_cache=False,
-                            **layer_kwargs,
-                        )
-                elif use_direct_fast_call:
-                    out = nn.Module.__call__(
-                        mixer_block,
+                    out = mixer_block(
                         block_input,
                         attention_mask=causal_mask_mapping.get(mixer_block.block_type),
                         position_ids=position_ids,
                         cache=None,
                         use_cache=False,
+                        **layer_kwargs,
                     )
                 else:
                     out = mixer_block(

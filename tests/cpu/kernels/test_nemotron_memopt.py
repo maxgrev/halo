@@ -962,5 +962,126 @@ def test_wave5f1_balancing_callback_vectorized_parity(exclude_last_slot):
     assert cb._run_counts == []
 
 
+def test_wave5f11_real_nemotron_model_fused_mamba_memopt_and_direct_gc(monkeypatch, caplog):
+    """Wave 5F.1.1: real NemotronHForCausalLM strips num_items_in_batch, enters fused Add+RMSNorm+MemOptMamba2
+    on both linear_attention layers, and executes direct fast-call without double-counting _GC_HITS."""
+    import logging
+
+    from transformers import NemotronHConfig, NemotronHForCausalLM
+
+    from halo.kernels import nemotron_mamba_memopt as mm_mod
+    from halo.models.families import nemotron_h as nemotron_h_mod
+    from halo.models.gradient_checkpointing import (
+        get_checkpoint_scope_hits,
+        reset_checkpoint_scope_hits,
+    )
+    from tests.common.models import TINY_NEMOTRON_H_CONFIG
+
+    nemotron_h_mod.apply_nemotron_h_patches()
+    torch.manual_seed(2026)
+
+    cfg = NemotronHConfig(
+        **{
+            **TINY_NEMOTRON_H_CONFIG,
+            "num_hidden_layers": 4,
+            "layers_block_type": ["mamba", "full_attention", "moe", "mamba"],
+            "attn_implementation": "sdpa",
+        }
+    )
+    model = NemotronHForCausalLM(cfg).train()
+    enable_scoped_gradient_checkpointing(
+        model,
+        gradient_checkpointing_kwargs={"use_reentrant": True},
+        direct_max_tokens=4096,
+    )
+
+    mamba_layers = [blk for blk in model.model.layers if blk.block_type == "linear_attention"]
+    assert len(mamba_layers) == 2
+
+    # Real NemotronHMamba2Mixer must pass can_use_nemotron_mamba_memopt when causal_conv1d is available.
+    with patch.object(mm_mod, "_get_causal_conv1d_funcs", return_value=(object(), object())):
+        for blk in mamba_layers:
+            assert mm_mod.can_use_nemotron_mamba_memopt(blk.mixer) is True
+
+    # Spy on nemotron_add_rmsnorm_mamba_memopt_forward with a faithful CPU equivalent so backward runs too.
+    fused_calls: list[dict] = []
+    seen_layer_kwargs: list[dict] = []
+    orig_attn_fwd = model.model.layers[1].mixer.forward
+
+    def _spy_attn_fwd(*args, **kwargs):
+        seen_layer_kwargs.append(dict(kwargs))
+        return orig_attn_fwd(*args, **kwargs)
+
+    def _spy_fused_mamba(mixer, prev_residual, hidden_states, norm_w, norm_eps, *, seq_idx=None, mode=None):
+        fused_calls.append({"mixer": mixer, "has_prev_res": prev_residual is not None, "seq_idx": seq_idx})
+        residual = hidden_states if prev_residual is None else prev_residual + hidden_states
+        x_f = residual.float()
+        x_norm = (x_f * torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + norm_eps) * norm_w.float()).to(residual.dtype)
+        delta = mixer(x_norm)
+        return residual, delta
+
+    ids = torch.randint(4, cfg.vocab_size, (2, 16))
+    ones = torch.ones_like(ids)
+    monkeypatch.setattr(nemotron_h_mod, "_LOGGED_MAMBA_MEMOPT_HIT", False)
+    monkeypatch.setattr(nemotron_h_mod, "_LOGGED_MAMBA_MEMOPT_MISS", False)
+    reset_checkpoint_scope_hits()
+
+    with (
+        caplog.at_level(logging.INFO, logger=nemotron_h_mod.logger.name),
+        patch.object(mm_mod, "_get_causal_conv1d_funcs", return_value=(object(), object())),
+        patch.object(nemotron_h_mod, "_is_fused_residual_eligible_tensor", return_value=True),
+        patch("halo.models.gradient_checkpointing._is_direct_eligible_tensor", return_value=True),
+        patch.object(nemotron_h_mod, "_can_use_mamba_zero_cat", return_value=True),
+        patch.object(nemotron_h_mod, "nemotron_add_rmsnorm_mamba_memopt_forward", side_effect=_spy_fused_mamba),
+        patch.object(model.model.layers[1].mixer, "forward", side_effect=_spy_attn_fwd),
+    ):
+        out = model(
+            input_ids=ids,
+            attention_mask=ones,
+            labels=ids,
+            use_cache=False,
+            num_items_in_batch=torch.tensor(32),
+        )
+        out.loss.backward()
+
+    # 1. num_items_in_batch stripped from layer_kwargs.
+    assert len(seen_layer_kwargs) == 1
+    assert "num_items_in_batch" not in seen_layer_kwargs[0]
+    assert "use_return_dict" not in seen_layer_kwargs[0]
+
+    # 2. Both linear_attention layers entered nemotron_add_rmsnorm_mamba_memopt_forward (Layer 0 has_prev_res=False, Layer 3 True).
+    assert len(fused_calls) == 2
+    assert fused_calls[0]["mixer"] is mamba_layers[0].mixer and fused_calls[0]["has_prev_res"] is False
+    assert fused_calls[1]["mixer"] is mamba_layers[1].mixer and fused_calls[1]["has_prev_res"] is True
+
+    # 3. Direct fast-call bypassed forward_with_checkpointing and counted _GC_HITS["direct_hits"] == 4 (NOT 8!).
+    hits = get_checkpoint_scope_hits()
+    assert hits["direct_hits"] == 4, f"expected exact 4 direct_hits (1 per layer), got {hits}"
+    assert hits["checkpoint_hits"] == 0
+    assert all(blk.gradient_checkpointing is True for blk in model.model.layers)
+    assert model.model.embeddings.weight.grad is not None
+    assert mamba_layers[0].mixer.in_proj.weight.grad is not None
+
+    # 4. One-time hit telemetry fired on rank 0 without miss warning.
+    assert any("NemotronH fused Add+RMSNorm+MemOptMamba2 active" in rec.message for rec in caplog.records)
+    assert not any("NemotronH fused Add+RMSNorm+MemOptMamba2 bypassed" in rec.message for rec in caplog.records)
+
+    # 5. Miss telemetry fires once with failed gate name when fused flag is disabled.
+    caplog.clear()
+    monkeypatch.setattr(nemotron_h_mod, "_LOGGED_MAMBA_MEMOPT_MISS", False)
+    with (
+        caplog.at_level(logging.WARNING, logger=nemotron_h_mod.logger.name),
+        env_pinned("HALO_NEMOTRON_FUSED_ADD_RMSNORM_MAMBA", "0"),
+        patch.object(mm_mod, "_get_causal_conv1d_funcs", return_value=(object(), object())),
+        patch.object(nemotron_h_mod, "_is_fused_residual_eligible_tensor", return_value=True),
+        patch("halo.models.gradient_checkpointing._is_direct_eligible_tensor", return_value=True),
+        patch.object(nemotron_h_mod, "_can_use_mamba_zero_cat", return_value=True),
+    ):
+        model(input_ids=ids, attention_mask=ones, use_cache=False)
+    miss_logs = [rec.message for rec in caplog.records if "NemotronH fused Add+RMSNorm+MemOptMamba2 bypassed" in rec.message]
+    assert len(miss_logs) == 1
+    assert "fused_flag" in miss_logs[0]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
