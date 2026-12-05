@@ -20,6 +20,7 @@ from halo.optimizers.adamw_bf16 import (
     _ADAM_MAX_REGISTERS,
     _ADAM_NUM_WARPS,
     _BLOCKS_PER_PROGRAM,
+    _CHUNK_TABLE_CACHE_CAP,
     _MAX_TENSORS_PER_LAUNCH,
     _MULTI_TENSOR_LAUNCH_CAPABILITIES,
     _ROLE_ROWS,
@@ -34,6 +35,7 @@ from halo.optimizers.adamw_bf16 import (
     _FusedUpdate,
     _launch_fused,
     _launch_tables,
+    _launch_tables_cached,
     _specialization,
     _tensors_per_launch,
     adamw_bf16_optimizer_from_args,
@@ -566,6 +568,82 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
     assert data_accesses(fused["ptx"]) == expected
     assert float_ops(fused["ptx"]) == float_ops(oracle["ptx"])
     assert _GLOBAL_ACCESS.findall(fused["ptx"]).count(_SKIP_FLAG_LOAD) == int(has_skip)
+
+
+def test_launch_tables_cached_hit_invalidation_and_bit_exactness():
+    """Cached static rows match fresh _launch_tables bit-for-bit across moving grads, seeds, hparams, and evictions."""
+    cache = {}
+    params = [torch.zeros(n, dtype=torch.bfloat16) for n in (32, 1024, 17, 20000)]
+    eas = [torch.zeros_like(p) for p in params]
+    easqs = [torch.zeros_like(p) for p in params]
+
+    def _make_updates(grads, seeds, hparams_list):
+        result = []
+        for p, g, ea, easq, seed, hp in zip(params, grads, eas, easqs, seeds, hparams_list, strict=True):
+            tensors = (p, g, ea, easq)
+            result.append(_FusedUpdate(p, tensors, hp, seed, _divisibility(tensors)))
+        return result
+
+    grads1 = [torch.randn_like(p) for p in params]
+    u1 = _make_updates(grads1, (101, 202, 303, 404), [_HPARAMS] * 4)
+    idx1, hp1, np1 = _launch_tables_cached(u1, cache)
+    ref_idx1, ref_hp1, ref_np1 = _launch_tables(u1)
+    assert len(cache) == 1
+    assert np1 == ref_np1 and torch.equal(idx1, ref_idx1) and torch.equal(hp1, ref_hp1)
+
+    # Cache hit: moved grads, new seeds, and 9-row pre-scale hparams resize cleanly and stay bit-exact.
+    grads2 = [torch.randn_like(p) for p in params]
+    hp9 = [(*_HPARAMS, 0.5), (*_HPARAMS, 1.0), (*_HPARAMS, 0.25), (*_HPARAMS, 1.0)]
+    u2 = _make_updates(grads2, (505, 606, 707, 808), hp9)
+    idx2, hp2, np2 = _launch_tables_cached(u2, cache)
+    ref_idx2, ref_hp2, ref_np2 = _launch_tables(u2)
+    assert len(cache) == 1
+    assert np2 == ref_np2 and torch.equal(idx2, ref_idx2) and torch.equal(hp2, ref_hp2)
+
+    # Cache hit: switching back to 8-row uniform hparams resizes back cleanly.
+    hp8_new = (0.85, 0.99, 0.25, 0.5, 1e-6, 0.98, 0.15, 0.01)
+    u3 = _make_updates(grads1, (901, 902, 903, 904), [hp8_new] * 4)
+    idx3, hp3, np3 = _launch_tables_cached(u3, cache)
+    ref_idx3, ref_hp3, ref_np3 = _launch_tables(u3)
+    assert len(cache) == 1
+    assert np3 == ref_np3 and torch.equal(idx3, ref_idx3) and torch.equal(hp3, ref_hp3)
+
+    # Cache hit still rejects non-contiguous or wrong-numel gradients identically to _launch_tables.
+    bad_grads = [grads1[0], torch.zeros(32, 32, dtype=torch.bfloat16).t(), grads1[2], grads1[3]]
+    with pytest.raises(ValueError, match="contiguous, element-aligned local shards"):
+        _launch_tables_cached(_make_updates(bad_grads, (1, 2, 3, 4), [_HPARAMS] * 4), cache)
+
+    # Moving a param invalidates into a new cache entry; cache stays bounded at _CHUNK_TABLE_CACHE_CAP.
+    for i in range(_CHUNK_TABLE_CACHE_CAP + 5):
+        p_tmp = torch.zeros(32, dtype=torch.bfloat16)
+        _launch_tables_cached([_update(p_tmp, i)], cache)
+    assert len(cache) <= _CHUNK_TABLE_CACHE_CAP
+
+
+def test_step_stages_all_chunks_before_launching_any(monkeypatch, capability):
+    """Multi-chunk steps stage every chunk's tables to device before issuing kernel launches back-to-back."""
+    capability((9, 0))
+    events: list[str] = []
+    orig_stage = adamw_bf16._stage_to_device
+
+    def _recording_stage(cpu_tensor, device):
+        events.append("stage")
+        return orig_stage(cpu_tensor, device)
+
+    monkeypatch.setattr(adamw_bf16, "_stage_to_device", _recording_stage)
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", lambda *args: events.append("launch"))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+
+    # 600 aligned bf16 params -> 3 chunks (256 + 256 + 88), 6 staged tables before 3 launches.
+    params = [_CudaParameter(torch.zeros(32, dtype=torch.bfloat16)) for _ in range(600)]
+    optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
+    for step in (1, 2):
+        for p in params:
+            p.grad = torch.ones_like(p)
+        events.clear()
+        optimizer.step()
+        assert events == ["stage"] * 6 + ["launch"] * 3, (step, events)
+        assert len(optimizer._chunk_table_cache) == 3
 
 
 def test_lookup_matches_the_block_scan_interpreted():

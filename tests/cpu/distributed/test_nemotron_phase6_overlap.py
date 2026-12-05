@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 from typing import Any
 
@@ -20,8 +21,14 @@ from halo.distributed.expert_parallel.families import nemotron_h as nemotron_ep_
 from halo.distributed.expert_parallel.families.nemotron_h import (
     _NemotronAsyncMoERoutedAndShared,
     _NemotronDualChunkMoERoutedAndShared,
+    moe_place_fast_scatter_enabled,
+    nemotron_fused_relu2_fwd_bwd_enabled,
+    nemotron_save_relu2_small_enabled,
 )
 from halo.distributed.expert_parallel.moe_layer import grad_sync as grad_sync_mod
+from halo.kernels.moe_permute import padded_gather_reduce
+from halo.kernels.moe_route_sort import counting_sort_forward_cuda
+from halo.kernels.nemotron_mamba_memopt import resolve_mamba_memopt_mode
 from halo.kernels.nemotron_memopt import get_nemotron_memopt_hits, reset_nemotron_memopt_hits
 
 
@@ -72,10 +79,12 @@ class _MockDeepEPBackend:
         *,
         async_dispatch: bool = True,
         pad_extra_rows: int = 0,
+        exact_counts_when_async: bool = False,
     ) -> None:
         self.num_local_experts = num_local_experts
         self.async_dispatch = async_dispatch
         self.pad_extra_rows = pad_extra_rows
+        self.exact_counts_when_async = exact_counts_when_async
         self.in_flight: str | None = None
         self.trace: list[str] = []
         self.events: list[_MockEventOverlap] = []
@@ -106,7 +115,7 @@ class _MockDeepEPBackend:
         recv_tw = torch.where(local_mask, topk_weights, torch.zeros_like(topk_weights))
         recv_x = x.clone()
 
-        if is_async:
+        if is_async and not self.exact_counts_when_async:
             if self.pad_extra_rows > 0:
                 pad_x = torch.zeros((self.pad_extra_rows, x.shape[-1]), dtype=x.dtype, device=x.device)
                 pad_ti = torch.full((self.pad_extra_rows, top_k), -1, dtype=topk_idx.dtype, device=topk_idx.device)
@@ -310,14 +319,25 @@ def test_legacy_backend_hopper_sms_default_24_and_dispatch_forward_async(monkeyp
         assert dispatch_calls[-1]["previous_event"] == "captured_evt"
         assert dispatch_calls[-1]["async_finish"] is True
 
-        # Large batch (> 4096): num_worst_tokens == 0 -> sync fallback returning event=None
+        # Large batch (> 4096): num_worst_tokens == 0 -> sync fallback by default (returns exact counts, event=None)
+        monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", raising=False)
         capacity_scope.bump()
         capacity_scope.store(fake_group, id(fake_group), 2, 49152)
         _, _, _, _, rc2, evt2 = backend.dispatch_forward_async(x, ti, tw)
         assert rc2 == (3, 1)
         assert evt2 is None
         assert backend._allow_sync_free_counts is False
+        assert "num_worst_tokens" not in dispatch_calls[-1]
         assert "async_finish" not in dispatch_calls[-1]
+
+        # Opt-in HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH=1 enables async large dispatch returning event
+        monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", "1")
+        _, _, _, _, rc3, evt3 = backend.dispatch_forward_async(x, ti, tw)
+        assert rc3 == (3, 1)
+        assert isinstance(evt3, _FakeEvt)
+        assert backend._allow_sync_free_counts is False
+        assert dispatch_calls[-1]["previous_event"] == "captured_evt"
+        assert dispatch_calls[-1]["async_finish"] is True
     finally:
         capacity_scope.open_forwards = prev_open
         capacity_scope.clear()
@@ -647,6 +667,337 @@ def test_nemotron_layer_dual_chunk_gating(monkeypatch):
         fake_layer, flat16, exp16, w16, torch.float32, torch.Size([1, 16, 8]), lambda: flat16  # type: ignore[arg-type]
     )
     assert called == ["dual", "single", "single"]
+
+
+@pytest.mark.parametrize("recompute_up", [False, True])
+@pytest.mark.parametrize("recompute_shared_h", [False, True])
+def test_single_chunk_async_large_dispatch_with_exact_counts_parity(
+    monkeypatch, recompute_up: bool, recompute_shared_h: bool
+):
+    """Phase 7: ``_NemotronAsyncMoERoutedAndShared`` handles ``(recv_counts is not None, disp_evt is not None)``
+    (large-batch ``49k`` async dispatch with exact counts) with exact forward/backward parity and 4 overlapped events."""
+    monkeypatch.delenv("HALO_NEMOTRON_ASYNC_DISPATCH_OVERLAP", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_ASYNC_MOE_DEFER_DW_UP", raising=False)
+    reset_nemotron_memopt_hits()
+
+    num_local = 4
+    flat, experts, weights, up_p, down_p, su_w, sd_w, grad_out = _make_problem(
+        n_tokens=16, num_local_experts=num_local, num_global_experts=6, dtype=torch.float32, seed=271
+    )
+
+    ref_tensors = [t.clone().requires_grad_(True) for t in (flat, weights, up_p, down_p, su_w, sd_w)]
+    ref_out = _eager_nemotron_moe_and_shared(
+        ref_tensors[0], experts, ref_tensors[1], ref_tensors[2], ref_tensors[3], ref_tensors[4], ref_tensors[5], num_local
+    )
+    ref_out.backward(grad_out)
+
+    backend = _MockDeepEPBackend(num_local, async_dispatch=True, exact_counts_when_async=True)
+    cand_tensors = [t.clone().requires_grad_(True) for t in (flat, weights, up_p, down_p, su_w, sd_w)]
+    cand_out = _NemotronAsyncMoERoutedAndShared.apply(
+        cand_tensors[0],
+        experts,
+        cand_tensors[1],
+        cand_tensors[2],
+        cand_tensors[3],
+        cand_tensors[4],
+        cand_tensors[5],
+        backend,
+        num_local,
+        torch.float32,
+        0,
+        False,
+        701,
+        recompute_up,
+        recompute_shared_h,
+    )
+    cand_out.backward(grad_out)
+
+    torch.testing.assert_close(cand_out, ref_out, atol=1e-5, rtol=1e-5)
+    for name, ref_t, cand_t in zip(
+        ("flat", "weights", "up_proj", "down_proj", "shared_up_w", "shared_down_w"),
+        ref_tensors,
+        cand_tensors,
+        strict=True,
+    ):
+        assert cand_t.grad is not None, f"Missing grad for {name}"
+        torch.testing.assert_close(cand_t.grad, ref_t.grad, atol=1e-4, rtol=1e-4, msg=f"Grad mismatch on {name}")
+
+    hits = get_nemotron_memopt_hits()
+    assert hits["async_dispatch_overlap"] == 1
+    assert backend.in_flight is None
+    assert len(backend.events) == 4
+    assert all(ev.waited for ev in backend.events)
+
+
+def test_place_fast_scatter_signature_flag_and_unsorted_inv_map_equivalence(monkeypatch):
+    """Phase 7B: ``counting_sort_forward_cuda`` defaults ``sorted_inv_map=True``, ``moe_place_fast_scatter_enabled``
+    defaults ``True``, and unsorted ``inv_map`` matches sorted ``inv_map`` under ``padded_gather_reduce``."""
+    sig = inspect.signature(counting_sort_forward_cuda)
+    assert "sorted_inv_map" in sig.parameters
+    assert sig.parameters["sorted_inv_map"].default is True
+
+    monkeypatch.delenv("HALO_MOE_PLACE_FAST_SCATTER", raising=False)
+    assert moe_place_fast_scatter_enabled() is True
+    monkeypatch.setenv("HALO_MOE_PLACE_FAST_SCATTER", "0")
+    assert moe_place_fast_scatter_enabled() is False
+
+    # Construct routing with mixed local and non-local (-1) slots in unsorted expert order.
+    g = torch.Generator().manual_seed(909)
+    n_rows, top_k, num_local, hidden = 20, 4, 4, 16
+    experts = torch.tensor(
+        [
+            [3, -1, 0, 2],
+            [-1, 2, -1, 1],
+            [1, 0, 3, -1],
+            [-1, -1, -1, -1],
+        ]
+        * 5,
+        dtype=torch.long,
+    )
+    weights = torch.rand((n_rows, top_k), generator=g, dtype=torch.float32)
+
+    s_tok_s, s_w_s, s_eid_s, offs_s, inv_sorted, dest_s = nemotron_ep_mod._cpu_counting_sort_forward(
+        experts, weights, num_local, None, allow_nonlocal=True, out_weight_dtype=torch.float32, sorted_inv_map=True
+    )
+    s_tok_u, s_w_u, s_eid_u, offs_u, inv_unsorted, dest_u = nemotron_ep_mod._cpu_counting_sort_forward(
+        experts, weights, num_local, None, allow_nonlocal=True, out_weight_dtype=torch.float32, sorted_inv_map=False
+    )
+
+    assert torch.equal(s_tok_s, s_tok_u)
+    assert torch.equal(s_w_s, s_w_u)
+    assert torch.equal(s_eid_s, s_eid_u)
+    assert torch.equal(offs_s, offs_u)
+    assert torch.equal(dest_s, dest_u)
+    # Unsorted inv_map contains the exact same multiset of indices/sentinels per row (and is genuinely unsorted).
+    assert torch.equal(inv_unsorted.sort(dim=1).values, inv_sorted)
+    assert not torch.equal(inv_unsorted, inv_sorted)
+
+    src = torch.randn((s_tok_s.shape[0], hidden), generator=g, dtype=torch.float32)
+    out_sorted = padded_gather_reduce(src, inv_sorted, s_w_s)
+    out_unsorted = padded_gather_reduce(src, inv_unsorted, s_w_u)
+    torch.testing.assert_close(out_unsorted, out_sorted, atol=1e-6, rtol=1e-6)
+
+    out_sorted_nw = padded_gather_reduce(src, inv_sorted)
+    out_unsorted_nw = padded_gather_reduce(src, inv_unsorted)
+    torch.testing.assert_close(out_unsorted_nw, out_sorted_nw, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize("fast_scatter", [True, False])
+def test_phase7b_relu2_saved_a_and_fused_fwd_bwd_parity(monkeypatch, fast_scatter: bool):
+    """Phase 7B: verify flags, hit counters, and exact gradient parity across saved-``a`` small-batch path,
+    fused ``_relu2_fwd_bwd_and_router_wgrad`` path, and legacy fallback path."""
+    monkeypatch.setenv("HALO_MOE_PLACE_FAST_SCATTER", "1" if fast_scatter else "0")
+    monkeypatch.delenv("HALO_NEMOTRON_FUSED_RELU2_FWD_BWD", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_SAVE_RELU2_SMALL", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_SAVE_RELU2_MAX_TOKENS", raising=False)
+
+    assert nemotron_fused_relu2_fwd_bwd_enabled() is True
+    assert nemotron_save_relu2_small_enabled(4096) is True
+    assert nemotron_save_relu2_small_enabled(8192) is True
+    assert nemotron_save_relu2_small_enabled(16384) is False
+
+    num_local = 4
+    flat, experts, weights, up_p, down_p, su_w, sd_w, grad_out = _make_problem(
+        n_tokens=14, num_local_experts=num_local, num_global_experts=6, dtype=torch.float32, seed=707
+    )
+
+    ref_t = [t.clone().requires_grad_(True) for t in (flat, weights, up_p, down_p, su_w, sd_w)]
+    ref_out = _eager_nemotron_moe_and_shared(
+        ref_t[0], experts, ref_t[1], ref_t[2], ref_t[3], ref_t[4], ref_t[5], num_local
+    )
+    ref_out.backward(grad_out)
+
+    def _run_mode(*, save_small: bool, fused_relu2: bool, recompute_up: bool):
+        monkeypatch.setenv("HALO_NEMOTRON_SAVE_RELU2_SMALL", "1" if save_small else "0")
+        monkeypatch.setenv("HALO_NEMOTRON_FUSED_RELU2_FWD_BWD", "1" if fused_relu2 else "0")
+        reset_nemotron_memopt_hits()
+        backend = _MockDeepEPBackend(num_local, async_dispatch=True, exact_counts_when_async=True)
+        cand_t = [t.clone().requires_grad_(True) for t in (flat, weights, up_p, down_p, su_w, sd_w)]
+        out = _NemotronAsyncMoERoutedAndShared.apply(
+            cand_t[0],
+            experts,
+            cand_t[1],
+            cand_t[2],
+            cand_t[3],
+            cand_t[4],
+            cand_t[5],
+            backend,
+            num_local,
+            torch.float32,
+            0,
+            False,
+            710,
+            recompute_up,
+            False,
+        )
+        out.backward(grad_out)
+        return out, cand_t, get_nemotron_memopt_hits()
+
+    # 1. Small-batch saved_a path (save_small=True, recompute_up=False)
+    out_sa, t_sa, hits_sa = _run_mode(save_small=True, fused_relu2=True, recompute_up=False)
+    assert hits_sa["save_relu2_small"] == 1
+    assert hits_sa["fused_relu2_fwd_bwd"] == 0
+
+    # 2. Fused relu2 fwd+bwd path (save_small=False, fused_relu2=True, recompute_up=False)
+    out_fb, t_fb, hits_fb = _run_mode(save_small=False, fused_relu2=True, recompute_up=False)
+    assert hits_fb["save_relu2_small"] == 0
+    assert hits_fb["fused_relu2_fwd_bwd"] == 1
+
+    # 3. Fused relu2 fwd+bwd path with recompute_up=True (ignores save_small even when True)
+    out_fbr, t_fbr, hits_fbr = _run_mode(save_small=True, fused_relu2=True, recompute_up=True)
+    assert hits_fbr["save_relu2_small"] == 0
+    assert hits_fbr["fused_relu2_fwd_bwd"] == 1
+
+    # 4. Legacy path (both off)
+    out_leg, t_leg, hits_leg = _run_mode(save_small=False, fused_relu2=False, recompute_up=False)
+    assert hits_leg["save_relu2_small"] == 0
+    assert hits_leg["fused_relu2_fwd_bwd"] == 0
+
+    for label, cand_out, cand_t in (
+        ("saved_a", out_sa, t_sa),
+        ("fused_fwd_bwd", out_fb, t_fb),
+        ("fused_fwd_bwd_recompute_up", out_fbr, t_fbr),
+        ("legacy", out_leg, t_leg),
+    ):
+        torch.testing.assert_close(cand_out, ref_out, atol=1e-5, rtol=1e-5, msg=f"Forward mismatch ({label})")
+        for name, rt, ct in zip(
+            ("flat", "weights", "up_proj", "down_proj", "shared_up_w", "shared_down_w"),
+            ref_t,
+            cand_t,
+            strict=True,
+        ):
+            torch.testing.assert_close(ct.grad, rt.grad, atol=1e-4, rtol=1e-4, msg=f"Grad mismatch ({label}) on {name}")
+        # Verify exact match against legacy path too
+        for name, lt, ct in zip(
+            ("flat", "weights", "up_proj", "down_proj", "shared_up_w", "shared_down_w"),
+            t_leg,
+            cand_t,
+            strict=True,
+        ):
+            torch.testing.assert_close(ct.grad, lt.grad, atol=1e-5, rtol=1e-5, msg=f"Legacy mismatch ({label}) on {name}")
+
+
+@pytest.mark.parametrize("save_small", [True, False])
+@pytest.mark.parametrize(
+    "grad_flags",
+    [
+        # Flags order: flat, weights, up_proj, down_proj, shared_up_w, shared_down_w.
+        (True, True, True, False, True, True),
+        (False, False, False, True, False, False),
+        (False, True, False, True, False, False),
+        (True, False, True, True, False, False),
+    ],
+)
+def test_phase7b_partial_grad_masks_saved_a_and_fused(
+    monkeypatch, save_small: bool, grad_flags: tuple[bool, bool, bool, bool, bool, bool]
+):
+    """Verify partial ``needs_input_grad`` combinations on both saved-``a`` and fused ``relu2`` backward paths."""
+    monkeypatch.setenv("HALO_NEMOTRON_SAVE_RELU2_SMALL", "1" if save_small else "0")
+    monkeypatch.setenv("HALO_NEMOTRON_FUSED_RELU2_FWD_BWD", "1")
+    num_local = 4
+    flat, experts, weights, up_p, down_p, su_w, sd_w, grad_out = _make_problem(
+        n_tokens=12, num_local_experts=num_local, num_global_experts=6, dtype=torch.float32, seed=811
+    )
+
+    ref_t = [
+        t.clone().requires_grad_(req)
+        for t, req in zip((flat, weights, up_p, down_p, su_w, sd_w), grad_flags, strict=True)
+    ]
+    ref_out = _eager_nemotron_moe_and_shared(
+        ref_t[0], experts, ref_t[1], ref_t[2], ref_t[3], ref_t[4], ref_t[5], num_local
+    )
+    ref_out.backward(grad_out)
+
+    backend = _MockDeepEPBackend(num_local, async_dispatch=True, pad_extra_rows=2)
+    cand_t = [
+        t.clone().requires_grad_(req)
+        for t, req in zip((flat, weights, up_p, down_p, su_w, sd_w), grad_flags, strict=True)
+    ]
+    cand_out = _NemotronAsyncMoERoutedAndShared.apply(
+        cand_t[0],
+        experts,
+        cand_t[1],
+        cand_t[2],
+        cand_t[3],
+        cand_t[4],
+        cand_t[5],
+        backend,
+        num_local,
+        torch.float32,
+        0,
+        False,
+        812,
+        False,
+        False,
+    )
+    cand_out.backward(grad_out)
+
+    torch.testing.assert_close(cand_out, ref_out, atol=1e-5, rtol=1e-5)
+    for name, req, rt, ct in zip(
+        ("flat", "weights", "up_proj", "down_proj", "shared_up_w", "shared_down_w"),
+        grad_flags,
+        ref_t,
+        cand_t,
+        strict=True,
+    ):
+        if req:
+            assert ct.grad is not None, f"Missing grad for {name}"
+            torch.testing.assert_close(ct.grad, rt.grad, atol=1e-4, rtol=1e-4, msg=f"Grad mismatch on {name}")
+        else:
+            assert ct.grad is None, f"Unexpected grad for {name}"
+
+
+def test_mamba_memopt_mode_32k_tiering_and_overrides(monkeypatch):
+    """Phase 7B: ``resolve_mamba_memopt_mode`` uses ``full`` at ``<=16384``, 12 Mode-A + 11 Mode-B at ``32768`` on
+    140 GiB H200, 0 Mode-A + 23 Mode-B at ``49152`` on 140 GiB H200, and respects explicit overrides."""
+    monkeypatch.delenv("HALO_NEMOTRON_MAMBA_MEMOPT_MIN_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_32K", raising=False)
+    dev = torch.device("cpu")
+
+    # <= 16384 -> full across all 23 layers
+    for n_tok in (4096, 8192, 16384):
+        assert [resolve_mamba_memopt_mode(n_tok, r, dev, vram_gib_override=140.0) for r in range(23)] == ["full"] * 23
+
+    # 32768 on 140 GiB H200 -> 12 Mode-A (rank 0..11) + 11 Mode-B (rank 12..22)
+    modes_32k = [resolve_mamba_memopt_mode(32768, r, dev, vram_gib_override=140.0) for r in range(23)]
+    assert modes_32k.count("recompute_conv_norm") == 12
+    assert modes_32k.count("recompute_proj_conv_norm") == 11
+    assert modes_32k[:12] == ["recompute_conv_norm"] * 12
+    assert modes_32k[12:] == ["recompute_proj_conv_norm"] * 11
+
+    # 49152 on 140 GiB H200 -> 0 Mode-A + 23 Mode-B
+    modes_49k = [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)]
+    assert modes_49k == ["recompute_proj_conv_norm"] * 23
+
+    # B200 (>= 170 GiB) -> all 23 Mode-A at both 32768 and 49152
+    assert [resolve_mamba_memopt_mode(32768, r, dev, vram_gib_override=180.0) for r in range(23)] == [
+        "recompute_conv_norm"
+    ] * 23
+    assert [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=180.0) for r in range(23)] == [
+        "recompute_conv_norm"
+    ] * 23
+
+    # HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_32K tunes the 32k tier without affecting 49k
+    monkeypatch.setenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_32K", "8")
+    modes_32k_custom = [resolve_mamba_memopt_mode(32768, r, dev, vram_gib_override=140.0) for r in range(23)]
+    assert modes_32k_custom[:8] == ["recompute_conv_norm"] * 8
+    assert modes_32k_custom[8:] == ["recompute_proj_conv_norm"] * 15
+    assert [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)] == [
+        "recompute_proj_conv_norm"
+    ] * 23
+
+    # Explicit HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS overrides ALL token counts (> min_tokens)
+    monkeypatch.setenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", "5")
+    for n_tok in (32768, 49152):
+        modes = [resolve_mamba_memopt_mode(n_tok, r, dev, vram_gib_override=140.0) for r in range(23)]
+        assert modes[:5] == ["recompute_conv_norm"] * 5
+        assert modes[5:] == ["recompute_proj_conv_norm"] * 18
+
+    monkeypatch.setenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", "0")
+    assert [resolve_mamba_memopt_mode(32768, r, dev, vram_gib_override=140.0) for r in range(23)] == [
+        "recompute_proj_conv_norm"
+    ] * 23
 
 
 if __name__ == "__main__":

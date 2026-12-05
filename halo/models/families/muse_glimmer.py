@@ -21,11 +21,15 @@ import functools
 import logging
 
 import torch
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState, is_bw
 from torch.distributed.tensor import DTensor
+from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import env_flag
+from halo.distributed.mesh import has_tp_dim
+from halo.env import env_flag, env_float
 from halo.kernels.fused_glu import is_silu_activation
 from halo.kernels.fused_linear_ce import (
     prepare_async_flce_compaction,
@@ -36,6 +40,7 @@ from halo.kernels.fused_lora import (
     fused_lora_linear,
     fused_packed_gate_up_lora,
     fused_packed_qkv_gate_lora,
+    fused_swiglu_down_lora,
 )
 from halo.kernels.muse_glimmer import (
     muse_glimmer_centered_norm_add,
@@ -47,9 +52,17 @@ from halo.kernels.muse_glimmer import (
     muse_glimmer_swiglu,
     muse_glimmer_swiglu_packed,
 )
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import (
+    dense_budgeted_gc_fsdp_enabled,
+    in_backward_pass,
+    install_dense_budgeted_gc,
+    patch_layer_forward,
+)
 
 logger = logging.getLogger(__name__)
+
+# Must match halo.trainers.distributed_trainer.ALL_ONES_MASK_VERSION_ATTR without importing trainer modules.
+ALL_ONES_MASK_VERSION_ATTR = "_halo_all_ones_version"
 
 _UPSTREAM_RMS_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerRMSNorm.forward
 _UPSTREAM_CENTERED_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm.forward
@@ -92,6 +105,9 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     if x.is_cuda and muse_glimmer_kernels_enabled() and _is_silu_cached(self.act_fn):
         gu = fused_packed_gate_up_lora(self, x)
         if gu is not None:
+            out = fused_swiglu_down_lora(self.down_proj, gu)
+            if out is not None:
+                return out
             return fused_lora_linear(self.down_proj, muse_glimmer_swiglu_packed(gu))
         return fused_lora_linear(
             self.down_proj,
@@ -181,6 +197,54 @@ def _attn_forward(
     return attn_output, attn_weights
 
 
+def _run_decoder_self_attn(
+    layer: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.LongTensor | None,
+    cache,
+    kwargs: dict,
+) -> torch.Tensor:
+    """Execute ``layer.self_attn``, selectively checkpointing ONLY attention when ``_halo_ckpt_attn_only`` is armed."""
+    if (
+        getattr(layer, "_halo_ckpt_attn_only", False)
+        and layer.training
+        and torch.is_grad_enabled()
+        and not in_backward_pass()
+    ):
+
+        def _attn_ckpt_fn(hs, pos_emb, attn_mask, pos_ids):
+            attn_out, _ = layer.self_attn(
+                hidden_states=hs,
+                position_embeddings=pos_emb,
+                attention_mask=attn_mask,
+                position_ids=pos_ids,
+                cache=cache,
+                **kwargs,
+            )
+            return attn_out
+
+        return torch_checkpoint(
+            _attn_ckpt_fn,
+            hidden_states,
+            position_embeddings,
+            attention_mask,
+            position_ids,
+            use_reentrant=False,
+        )
+
+    attn_out, _ = layer.self_attn(
+        hidden_states=hidden_states,
+        position_embeddings=position_embeddings,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
+        cache=cache,
+        **kwargs,
+    )
+    return attn_out
+
+
 def _decoder_layer_forward(
     self,
     hidden_states: torch.Tensor,
@@ -216,13 +280,14 @@ def _decoder_layer_forward(
         hidden_states, self.input_layernorm.weight, self.input_layernorm.eps, centered=True
     )
 
-    hidden_states, _ = self.self_attn(
-        hidden_states=hidden_states,
-        position_embeddings=position_embeddings,
-        attention_mask=attention_mask,
-        position_ids=position_ids,
-        cache=cache,
-        **kwargs,
+    hidden_states = _run_decoder_self_attn(
+        self,
+        hidden_states,
+        position_embeddings,
+        attention_mask,
+        position_ids,
+        cache,
+        kwargs,
     )
 
     residual, hidden_states = muse_glimmer_sandwich_norm_add_norm(
@@ -244,6 +309,119 @@ def _decoder_layer_forward(
     return hidden_states
 
 
+def _can_use_fused_muse_glimmer_head(
+    model: torch.nn.Module,
+    labels: torch.Tensor | None,
+    logits_to_keep: int | torch.Tensor,
+    kwargs: dict,
+) -> bool:
+    """True when Muse-Glimmer's softcapped head can run through sync-free FLCE (including FSDP2-sharded ``lm_head``)."""
+    lm_head = getattr(model, "lm_head", None)
+    lm_weight = getattr(lm_head, "weight", None)
+    if not (
+        model.training
+        and labels is not None
+        and env_flag("HALO_MUSE_GLIMMER_FUSED_HEAD", True)
+        and sync_free_flce_enabled()
+        and isinstance(logits_to_keep, int)
+        and not isinstance(logits_to_keep, bool)
+        and logits_to_keep == 0
+        and isinstance(lm_weight, torch.Tensor)
+        and lm_weight.is_cuda
+        and getattr(lm_head, "bias", None) is None
+        and not hasattr(lm_head, "lora_A")
+        and not kwargs.get("return_logits", False)
+        and kwargs.get("return_dict", True) is not False
+    ):
+        return False
+    if isinstance(lm_weight, DTensor):
+        if not isinstance(lm_head, FSDPModule):
+            return False
+        if has_tp_dim(getattr(lm_weight, "device_mesh", None)):
+            return False
+    return True
+
+
+def _ensure_fsdp_lm_head_unsharded(
+    lm_head: torch.nn.Module,
+    hidden_states: torch.Tensor,
+) -> torch.Tensor:
+    """Ensure an FSDP2-wrapped ``lm_head`` is unsharded and wired for post-backward reduction.
+
+    When Halo's ``_install_lm_head_backbone_hook`` already unsharded ``lm_head`` and attached the post-backward
+    hook at the end of ``embed_backbone``, this is a no-op so the hook is never registered twice.
+    """
+    if not isinstance(lm_head, FSDPModule):
+        return hidden_states
+    lm_group = getattr(lm_head._get_fsdp_state(), "_fsdp_param_group", None)
+    if lm_group is None:
+        return hidden_states
+    we_unsharded = False
+    if not lm_group.is_unsharded:
+        with lm_group.use_training_state(TrainingState.FORWARD):
+            lm_group.unshard(lm_group.unshard_async_op)
+            lm_group.wait_for_unshard()
+        we_unsharded = True
+    elif lm_group._all_gather_result is not None:
+        with lm_group.use_training_state(TrainingState.FORWARD):
+            lm_group.wait_for_unshard()
+        we_unsharded = True
+    if (
+        we_unsharded
+        and torch.is_grad_enabled()
+        and not is_bw()
+        and lm_group.reduce_grads
+        and lm_group._training_state != TrainingState.POST_BACKWARD
+        and hidden_states.requires_grad
+    ):
+        (hidden_states,), _ = lm_group._register_post_backward_hook((hidden_states,), {})
+    return hidden_states
+
+
+def _maybe_arm_fsdp_dense_budgeted_gc(model: torch.nn.Module) -> None:
+    """Lazily arm FSDP2-aware dense HBM-budgeted GC on high-VRAM GPUs when the trainer skipped multi-GPU GC."""
+    if getattr(model, "_halo_fsdp_dense_gc_checked", False):
+        return
+    if not (
+        model.training
+        and env_flag("HALO_DENSE_ADAPTIVE_GC", True)
+        and dense_budgeted_gc_fsdp_enabled()
+        and torch.cuda.is_available()
+    ):
+        return
+    model._halo_fsdp_dense_gc_checked = True
+    total_gib = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024**3)
+    if total_gib < 75.0:
+        return
+    for param in model.parameters():
+        if isinstance(param, DTensor) and has_tp_dim(getattr(param, "device_mesh", None)):
+            return
+    for mod in model.modules():
+        gc_fn = getattr(mod, "_gradient_checkpointing_func", None)
+        if gc_fn is not None and (getattr(gc_fn, "_dense_budget_wrapped", False) or getattr(gc_fn, "_ep_scoped", False)):
+            return
+    install_dense_budgeted_gc(model, reserve_gib=env_float("HALO_DENSE_GC_FSDP_RESERVE_GIB", 12.0))
+
+
+def _maybe_fast_attention_mask(
+    attention_mask: torch.Tensor | None,
+    pixel_values: torch.Tensor | None,
+    pixel_values_videos: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Drop an unmodified stamped all-ones 2D text mask to avoid GPU-to-CPU sync and 4D mask construction."""
+    if (
+        isinstance(attention_mask, torch.Tensor)
+        and attention_mask.ndim == 2
+        and not attention_mask.is_inference()
+        and getattr(attention_mask, ALL_ONES_MASK_VERSION_ATTR, None) == attention_mask._version
+        and pixel_values is None
+        and pixel_values_videos is None
+        and env_flag("HALO_MUSE_GLIMMER_FAST_MASK", True)
+    ):
+        return None
+    return attention_mask
+
+
 @functools.wraps(_UPSTREAM_FOR_COND_GEN_FORWARD)
 def _for_conditional_generation_forward(
     self,
@@ -263,25 +441,14 @@ def _for_conditional_generation_forward(
     **kwargs,
 ):
     lm_head = self.lm_head
-    lm_weight = getattr(lm_head, "weight", None)
-    use_fused_head = (
-        self.training
-        and labels is not None
-        and env_flag("HALO_MUSE_GLIMMER_FUSED_HEAD", True)
-        and sync_free_flce_enabled()
-        and isinstance(logits_to_keep, int)
-        and not isinstance(logits_to_keep, bool)
-        and logits_to_keep == 0
-        and isinstance(lm_weight, torch.Tensor)
-        and lm_weight.is_cuda
-        and not isinstance(lm_weight, DTensor)
-        and getattr(lm_head, "bias", None) is None
-        and not hasattr(lm_head, "lora_A")
-        and not kwargs.get("return_logits", False)
-        and kwargs.get("return_dict", True) is not False
-    )
+    if self.training and (isinstance(self, FSDPModule) or isinstance(lm_head, FSDPModule)):
+        _maybe_arm_fsdp_dense_budgeted_gc(self)
+
+    model_attention_mask = _maybe_fast_attention_mask(attention_mask, pixel_values, pixel_values_videos)
+    use_fused_head = _can_use_fused_muse_glimmer_head(self, labels, logits_to_keep, kwargs)
 
     if not use_fused_head:
+        effective_mask = model_attention_mask if (cache is None and "past_key_values" not in kwargs) else attention_mask
         return _UPSTREAM_FOR_COND_GEN_FORWARD(
             self,
             input_ids=input_ids,
@@ -289,7 +456,7 @@ def _for_conditional_generation_forward(
             image_grid_thw=image_grid_thw,
             pixel_values_videos=pixel_values_videos,
             video_grid_thw=video_grid_thw,
-            attention_mask=attention_mask,
+            attention_mask=effective_mask,
             position_ids=position_ids,
             cache=cache,
             inputs_embeds=inputs_embeds,
@@ -312,7 +479,7 @@ def _for_conditional_generation_forward(
         image_grid_thw=image_grid_thw,
         pixel_values_videos=pixel_values_videos,
         video_grid_thw=video_grid_thw,
-        attention_mask=attention_mask,
+        attention_mask=model_attention_mask,
         position_ids=position_ids,
         cache=cache,
         inputs_embeds=inputs_embeds,
@@ -321,13 +488,25 @@ def _for_conditional_generation_forward(
         **kwargs,
     )
 
-    hidden_states = outputs.last_hidden_state
-    if not hidden_states.is_cuda or isinstance(hidden_states, DTensor):
+    hidden_states = _ensure_fsdp_lm_head_unsharded(lm_head, outputs.last_hidden_state)
+    lm_weight = getattr(lm_head, "weight", None)
+    if (
+        not hidden_states.is_cuda
+        or isinstance(hidden_states, DTensor)
+        or not isinstance(lm_weight, torch.Tensor)
+        or not lm_weight.is_cuda
+        or isinstance(lm_weight, DTensor)
+        or hasattr(lm_weight, "_local_tensor")
+        or lm_weight.ndim != 2
+        or lm_weight.shape[-1] != hidden_states.shape[-1]
+    ):
         logits = self.lm_head(hidden_states)
         text_cfg = self.config.text_config
         logits = logits * text_cfg.output_multiplier
         logits = torch.tanh(logits / text_cfg.final_logit_softcapping) * text_cfg.final_logit_softcapping
-        loss = self.loss_function(logits, labels, text_cfg.vocab_size, **kwargs)
+        loss = self.loss_function(
+            logits, labels, text_cfg.vocab_size, num_items_in_batch=num_items_in_batch, **kwargs
+        )
         return modeling_muse_glimmer.MuseGlimmerCausalLMOutputWithPast(
             loss=loss,
             logits=logits,
@@ -371,6 +550,7 @@ def apply_muse_glimmer_patches() -> None:
     modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm.forward = _centered_rms_norm_forward
     modeling_muse_glimmer.MuseGlimmerTextMLP.forward = _mlp_forward
     modeling_muse_glimmer.MuseGlimmerTextAttention.forward = _attn_forward
+    modeling_muse_glimmer.MuseGlimmerTextDecoderLayer._supports_halo_ckpt_attn_only = True
     patch_layer_forward(modeling_muse_glimmer.MuseGlimmerTextDecoderLayer, _decoder_layer_forward)
     modeling_muse_glimmer.MuseGlimmerForConditionalGeneration.forward = _for_conditional_generation_forward
     _PATCHED = True

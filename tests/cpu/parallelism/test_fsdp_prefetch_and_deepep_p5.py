@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import gc
 import weakref
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,17 +17,29 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from accelerate.data_loader import DataLoaderShard, prepare_data_loader
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
+from torch.distributed.tensor import DTensor
+from torch.utils.data import DataLoader
 
 from halo.distributed import fsdp as fsdp_mod
 from halo.distributed.expert_parallel.deepep import backends as backends_mod
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
 from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoELayer
 from halo.distributed.expert_parallel.moe_layer import grad_sync as grad_sync_mod
-from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.env import env_flag
+from halo.models.gradient_checkpointing import (
+    enable_scoped_gradient_checkpointing,
+    estimate_fsdp_transient_overhead_bytes,
+)
+from halo.trainers.distributed_trainer import (
+    ALL_ONES_MASK_VERSION_ATTR,
+    DistributedTrainerMixin,
+    _wrap_dataloader_stamp_all_ones_mask,
+)
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
 # ---------------------------------------------------------------------------
@@ -1144,6 +1157,376 @@ def test_wave5f_fsdp_first_unit_and_async_overlap_and_launch_dp(monkeypatch):
         grad_sync_mod._READY_BUCKETS.clear()
         grad_sync_mod._PENDING_LAYERS.clear()
         grad_sync_mod._PENDING_DP_GRAD_REDUCTIONS.clear()
+
+
+# ---------------------------------------------------------------------------
+# 4. Phase 7: Deferred lm_head ReduceScatter, root->unit0 prefetch, and
+#    zero-sync DataLoaderShard attention_mask stamping
+# ---------------------------------------------------------------------------
+
+
+def test_defer_lm_head_post_backward_runs_after_decoder_units_and_grad_accum(single_rank_mesh, monkeypatch):
+    """Phase 7 Fix A: deferring ``lm_head`` post-backward prevents its ``ReduceScatter`` from firing immediately
+    after FLCE backward (before decoder units), while preserving exact gradients for both ``grad_accum=1`` and
+    ``grad_accum=2``."""
+    ref_model = _tiny_qwen(num_layers=4, tie_word_embeddings=False).train()
+    model = copy.deepcopy(ref_model).train()
+    policy = fsdp_mod.mixed_precision_policy(torch.float32, fp32_reduce=True, cast_forward_inputs=True)
+
+    lm_head = model.lm_head
+    fsdp_mod.fully_shard(
+        [model.model.layers[0], model.model.layers[1]],
+        mesh=single_rank_mesh,
+        mp_policy=policy,
+        reshard_after_forward=False,
+    )
+    fsdp_mod._install_unit_hooks([model.model.layers[0], model.model.layers[1]])
+    fsdp_mod.fully_shard(
+        [model.model.layers[2], model.model.layers[3]],
+        mesh=single_rank_mesh,
+        mp_policy=policy,
+        reshard_after_forward=False,
+    )
+    fsdp_mod._install_unit_hooks([model.model.layers[2], model.model.layers[3]])
+    fsdp_mod.fully_shard(model.model, mesh=single_rank_mesh, mp_policy=policy, reshard_after_forward=False)
+    fsdp_mod.fully_shard(lm_head, mesh=single_rank_mesh, mp_policy=policy, reshard_after_forward=False)
+    fsdp_mod._install_lm_head_backbone_hook(model.model, lm_head, defer_post_backward=True)
+    fsdp_mod._defer_lm_head_post_backward(lm_head)
+    fsdp_mod.fully_shard(model, mesh=single_rank_mesh, mp_policy=policy, reshard_after_forward=False)
+
+    groups = fsdp_mod.fsdp2_param_groups(model)
+    for grp in groups:
+        fsdp_mod._install_async_reduce_scatter(grp)
+
+    lm_group = lm_head._get_fsdp_state()._fsdp_param_group
+    u0_group = model.model.layers[0]._get_fsdp_state()._fsdp_param_group
+    u1_group = model.model.layers[2]._get_fsdp_state()._fsdp_param_group
+    assert lm_group is not None and getattr(lm_group, "_halo_defer_post_backward", False)
+
+    pb_order: list[str] = []
+    for name, grp in (("lm_head", lm_group), ("unit1", u1_group), ("unit0", u0_group)):
+        orig_pb = grp.post_backward
+
+        def _wrap(orig=orig_pb, tag=name):
+            def _fn(*unused):
+                pb_order.append(tag)
+                return orig(*unused)
+
+            return _fn
+
+        grp.post_backward = _wrap()
+
+    orig_forward = model.forward
+
+    def flce_like_forward(input_ids):
+        out = model.model(input_ids=input_ids)
+        assert lm_group.is_unsharded
+        return F.linear(out.last_hidden_state, model.lm_head.weight).float().square().mean()
+
+    model.forward = flce_like_forward
+    try:
+        # 1-step forward/backward: lm_head post_backward must run AFTER unit1 and unit0.
+        ids1 = torch.randint(0, 64, (1, 6), generator=torch.Generator().manual_seed(31))
+        ref_h1 = ref_model.model(input_ids=ids1).last_hidden_state
+        F.linear(ref_h1, ref_model.lm_head.weight).float().square().mean().backward()
+
+        model(input_ids=ids1).backward()
+        fsdp_mod.complete_fsdp2_post_backward(groups)
+        fsdp_mod.reject_unfinished_fsdp2_backward(groups)
+
+        assert pb_order.index("unit1") < pb_order.index("unit0") < pb_order.index("lm_head"), pb_order
+        for (name, param), ref_param in zip(model.named_parameters(), ref_model.parameters(), strict=True):
+            assert param.grad is not None, name
+            torch.testing.assert_close(param.grad.full_tensor(), ref_param.grad, msg=name)
+
+        # 2-microstep grad accumulation (reduce_grads=False on microstep 0, True on microstep 1).
+        model.zero_grad()
+        ref_model.zero_grad()
+        pb_order.clear()
+        fsdp_mods = fsdp_mod.fsdp2_modules(model)
+        ids_a = torch.randint(0, 64, (1, 6), generator=torch.Generator().manual_seed(41))
+        ids_b = torch.randint(0, 64, (1, 6), generator=torch.Generator().manual_seed(42))
+
+        for ids_step in (ids_a, ids_b):
+            rh = ref_model.model(input_ids=ids_step).last_hidden_state
+            (0.5 * F.linear(rh, ref_model.lm_head.weight).float().square().mean()).backward()
+
+        for is_last, ids_step in ((False, ids_a), (True, ids_b)):
+            for m in fsdp_mods:
+                m.set_requires_gradient_sync(is_last, recurse=False)
+                m.set_reshard_after_backward(is_last, recurse=False)
+            (0.5 * model(input_ids=ids_step)).backward()
+            fsdp_mod.complete_fsdp2_post_backward(groups)
+            fsdp_mod.reject_unfinished_fsdp2_backward(groups)
+
+        for (name, param), ref_param in zip(model.named_parameters(), ref_model.parameters(), strict=True):
+            assert param.grad is not None, name
+            torch.testing.assert_close(param.grad.full_tensor(), ref_param.grad, msg=f"ga2:{name}")
+    finally:
+        model.forward = orig_forward
+
+
+def test_fsdp2_root_prefetch_first_unit_and_kill_switch(single_rank_mesh, monkeypatch):
+    """Phase 7 Fix B: root FSDP2 module forward-prefetches ``[embed_backbone, unit_roots[0]]`` via
+    ``_ForwardOnlyPrefetchList`` (suppressing backward), respects ``HALO_FSDP_PREFETCH_FIRST_UNIT=0``, and
+    ``_install_root_prefetch_hook_if_paramless`` triggers prefetch on a param-less root."""
+    monkeypatch.delenv("HALO_FSDP_EXPLICIT_PREFETCH", raising=False)
+    monkeypatch.delenv("HALO_FSDP_PREFETCH_FIRST_UNIT", raising=False)
+
+    model = _tiny_qwen(num_layers=4, tie_word_embeddings=True).train()
+    policy = fsdp_mod.mixed_precision_policy(torch.float32, fp32_reduce=True, cast_forward_inputs=True)
+    fsdp_mod.apply_fsdp2_per_layer(
+        model,
+        single_rank_mesh,
+        policy,
+        reshard_after_forward=False,
+        ignored_params=fsdp_mod.IdentityParamSet(),
+        layers_per_unit=2,
+    )
+    root_state = model._get_fsdp_state()
+    embed_state = model.model._get_fsdp_state()
+    u0_state = model.model.layers[0]._get_fsdp_state()
+    assert isinstance(root_state._states_to_forward_prefetch, fsdp_mod._ForwardOnlyPrefetchList)
+    assert list(root_state._states_to_forward_prefetch) == [embed_state, u0_state]
+
+    monkeypatch.setattr(fsdp_mod, "is_bw", lambda: True)
+    assert list(root_state._states_to_forward_prefetch) == []
+    monkeypatch.setattr(fsdp_mod, "is_bw", lambda: False)
+    assert list(root_state._states_to_forward_prefetch) == [embed_state, u0_state]
+
+    # Kill-switch disables root prefetch.
+    monkeypatch.setenv("HALO_FSDP_PREFETCH_FIRST_UNIT", "0")
+    model_off = _tiny_qwen(num_layers=4, tie_word_embeddings=True).train()
+    fsdp_mod.apply_fsdp2_per_layer(
+        model_off,
+        single_rank_mesh,
+        policy,
+        reshard_after_forward=False,
+        ignored_params=fsdp_mod.IdentityParamSet(),
+        layers_per_unit=2,
+    )
+    assert list(model_off._get_fsdp_state()._states_to_forward_prefetch) == []
+
+    # Param-less root (untied lm_head sharded separately) invokes _prefetch_unshard via the pre-forward hook.
+    monkeypatch.delenv("HALO_FSDP_PREFETCH_FIRST_UNIT", raising=False)
+    untied = _tiny_qwen(num_layers=4, tie_word_embeddings=False).train()
+    fsdp_mod.fully_shard(
+        [untied.model.layers[0], untied.model.layers[1]],
+        mesh=single_rank_mesh,
+        mp_policy=policy,
+        reshard_after_forward=False,
+    )
+    fsdp_mod._install_unit_hooks([untied.model.layers[0], untied.model.layers[1]])
+    fsdp_mod.fully_shard(
+        [untied.model.layers[2], untied.model.layers[3]],
+        mesh=single_rank_mesh,
+        mp_policy=policy,
+        reshard_after_forward=False,
+    )
+    fsdp_mod._install_unit_hooks([untied.model.layers[2], untied.model.layers[3]])
+    fsdp_mod.fully_shard(untied.model, mesh=single_rank_mesh, mp_policy=policy, reshard_after_forward=False)
+    fsdp_mod.fully_shard(untied.lm_head, mesh=single_rank_mesh, mp_policy=policy, reshard_after_forward=False)
+    fsdp_mod.fully_shard(untied, mesh=single_rank_mesh, mp_policy=policy, reshard_after_forward=False)
+    assert untied._get_fsdp_state()._fsdp_param_group is None
+
+    fsdp_mod._set_forward_prefetch(untied, [untied.model, untied.model.layers[0]], async_prefetch=False)
+    fsdp_mod._install_root_prefetch_hook_if_paramless(untied)
+    assert getattr(untied._get_fsdp_state(), "_halo_root_prefetch_hook", False) is True
+
+    ids = torch.randint(0, 64, (1, 6))
+    untied(input_ids=ids).logits.float().square().mean().backward()
+    groups = fsdp_mod.fsdp2_param_groups(untied)
+    fsdp_mod.complete_fsdp2_post_backward(groups)
+    fsdp_mod.reject_unfinished_fsdp2_backward(groups)
+    assert all(g.is_sharded for g in groups)
+
+
+def test_dataloader_shard_stamps_all_ones_attention_mask_before_device_transfer(monkeypatch):
+    """Phase 7 Task 2: ``_wrap_dataloader_stamp_all_ones_mask`` checks 2D CPU ``attention_mask`` right before
+    ``send_to_device`` on ``DataLoaderShard`` and stamps ``ALL_ONES_MASK_VERSION_ATTR`` on all-ones masks only,
+    and ``DistributedTrainerMixin._prepare_inputs`` preserves the stamp across tensor copies."""
+    monkeypatch.delenv("HALO_CPU_PRECHECK_ATTENTION_MASK", raising=False)
+
+    rows = [
+        {"input_ids": torch.tensor([1, 2, 3, 4]), "attention_mask": torch.ones(4, dtype=torch.long)},
+        {"input_ids": torch.tensor([5, 6, 7, 8]), "attention_mask": torch.tensor([1, 1, 1, 0], dtype=torch.long)},
+        {"input_ids": torch.tensor([9, 10, 11, 12]), "attention_mask": torch.ones(4, dtype=torch.bool)},
+    ]
+    base_loader = DataLoader(rows, batch_size=1, shuffle=False)
+    shard_loader = prepare_data_loader(
+        base_loader,
+        device=torch.device("cpu"),
+        num_processes=1,
+        process_index=0,
+        put_on_device=True,
+    )
+    assert isinstance(shard_loader, DataLoaderShard)
+    wrapped = _wrap_dataloader_stamp_all_ones_mask(shard_loader)
+    assert isinstance(wrapped, DataLoaderShard)
+    assert _wrap_dataloader_stamp_all_ones_mask(wrapped) is wrapped
+    assert wrapped.device == torch.device("cpu")
+
+    batches = list(wrapped)
+    assert wrapped.device == torch.device("cpu")
+    assert len(batches) == 3
+    m0, m1, m2 = (b["attention_mask"] for b in batches)
+    assert getattr(m0, ALL_ONES_MASK_VERSION_ATTR, None) == m0._version
+    assert not hasattr(m1, ALL_ONES_MASK_VERSION_ATTR)
+    assert getattr(m2, ALL_ONES_MASK_VERSION_ATTR, None) == m2._version
+
+    # Kill-switch HALO_CPU_PRECHECK_ATTENTION_MASK=0 suppresses stamping even on an already-wrapped loader.
+    monkeypatch.setenv("HALO_CPU_PRECHECK_ATTENTION_MASK", "0")
+    batches_off = list(wrapped)
+    assert all(not hasattr(b["attention_mask"], ALL_ONES_MASK_VERSION_ATTR) for b in batches_off)
+
+    # _prepare_inputs preserves an already-stamped mask even if super()._prepare_inputs clones it.
+    monkeypatch.delenv("HALO_CPU_PRECHECK_ATTENTION_MASK", raising=False)
+
+    class _BaseCloneTrainer:
+        def _prepare_inputs(self, inputs):
+            return {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in inputs.items()}
+
+    class _DummyTrainer(DistributedTrainerMixin, _BaseCloneTrainer):
+        pass
+
+    trainer = _DummyTrainer()
+    # Simulate an already-stamped tensor (e.g. transferred to CUDA by DataLoaderShard) cloned by super().
+    stamped = torch.ones((2, 4), dtype=torch.long)
+    setattr(stamped, ALL_ONES_MASK_VERSION_ATTR, stamped._version)
+    out = trainer._prepare_inputs({"attention_mask": stamped})
+    out_mask = out["attention_mask"]
+    assert out_mask is not stamped
+    assert getattr(out_mask, ALL_ONES_MASK_VERSION_ATTR, None) == out_mask._version
+
+
+def test_stage1_flag_defaults_byte_capped_fsdp_units_and_transient_overhead(monkeypatch):
+    """Stage 1: ``HALO_FSDP_DEFER_LM_HEAD_RS`` and ``HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH`` default False;
+    ``_layer_units(..., max_unit_bytes=4 GiB)`` caps 0.95 GiB/layer dense stacks at 4 layers/unit while leaving
+    55 MiB/layer Nemotron MoE stacks at 16 layers/unit; ``estimate_fsdp_transient_overhead_bytes`` does not
+    double-count ``local_bytes`` under ``SHARD_GRAD_OP``."""
+    monkeypatch.delenv("HALO_FSDP_DEFER_LM_HEAD_RS", raising=False)
+    monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", raising=False)
+    monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_FSDP_MAX_UNIT_BYTES", raising=False)
+
+    # 1. Verify HALO_FSDP_DEFER_LM_HEAD_RS defaults to False in fsdp.py.
+    assert env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", False) is False
+    assert 'env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", False)' in Path(fsdp_mod.__file__).read_text()
+
+    # 2. Verify HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH defaults to False in _LegacyBackend.dispatch_forward_async.
+    seen_dispatch_kwargs: list[dict[str, Any]] = []
+
+    class _FakeLargeBuf:
+        def get_dispatch_layout(self, topk_idx, num_experts):
+            return ("npr", "nprd", "npe", "in_rank", None)
+
+        def dispatch(self, x, **kwargs):
+            seen_dispatch_kwargs.append(kwargs)
+            return (x, kwargs["topk_idx"], kwargs["topk_weights"], [2, 2], ("handle",), "fake_evt")
+
+    monkeypatch.setattr(backends_mod, "deep_ep", lambda: SimpleNamespace(Buffer=SimpleNamespace(capture=lambda: "cap")))
+    disp = SimpleNamespace(ep_size=8, num_experts=16, dispatch_group=object(), spans_domains=False, hidden_dim=2688)
+    backend = backends_mod._LegacyBackend(disp)  # type: ignore[arg-type]
+    backend._arena = SimpleNamespace(buffer=_FakeLargeBuf())  # type: ignore[assignment]
+    x = torch.zeros(4, 16)
+    ti = torch.zeros(4, 6, dtype=torch.long)
+    tw = torch.ones(4, 6, dtype=torch.float32)
+
+    _, _, _, _, rc_sync, evt_sync = backend.dispatch_forward_async(x, ti, tw)
+    assert rc_sync == (2, 2) and evt_sync is None
+    assert "async_finish" not in seen_dispatch_kwargs[-1]
+
+    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", "1")
+    _, _, _, _, rc_async, evt_async = backend.dispatch_forward_async(x, ti, tw)
+    assert rc_async == (2, 2) and evt_async == "fake_evt"
+    assert seen_dispatch_kwargs[-1].get("async_finish") is True
+
+    # 3. Byte-capped _layer_units with meta tensors (zero RAM allocated).
+    four_gib = 4 * (1024**3)
+
+    def _meta_layers(n_layers: int, bytes_per_layer: int) -> list[nn.Module]:
+        elems = bytes_per_layer // 2  # bfloat16 = 2 bytes/elem
+        result: list[nn.Module] = []
+        for _ in range(n_layers):
+            m = nn.Module()
+            m.weight = nn.Parameter(torch.empty((elems,), dtype=torch.bfloat16, device="meta"))
+            result.append(m)
+        return result
+
+    # Muse-Glimmer (~0.95 GiB/layer): 52 layers -> 13 units of 4 layers each (~3.8 GiB/unit).
+    dense_layers = _meta_layers(52, int(0.95 * (1024**3)))
+    dense_units = fsdp_mod._layer_units(
+        dense_layers,
+        [[] for _ in dense_layers],
+        [fsdp_mod.IdentityParamSet() for _ in dense_layers],
+        layers_per_unit=16,
+        first_unit_layers=4,
+        max_unit_bytes=four_gib,
+    )
+    assert len(dense_units) == 13
+    assert all(len(u) == 4 for u in dense_units)
+
+    # Nemotron (~55 MiB/layer non-EP params): stays at first_unit=4 then 16 layers/unit (~0.88 GiB < 4 GiB).
+    moe_layers = _meta_layers(52, 55 * (1024**2))
+    moe_units = fsdp_mod._layer_units(
+        moe_layers,
+        [[] for _ in moe_layers],
+        [fsdp_mod.IdentityParamSet() for _ in moe_layers],
+        layers_per_unit=16,
+        first_unit_layers=4,
+        max_unit_bytes=four_gib,
+    )
+    assert moe_units == [list(range(0, 4)), list(range(4, 20)), list(range(20, 36)), list(range(36, 52))]
+
+    # Single oversized layer (> max_unit_bytes) still stays in a 1-layer unit.
+    huge_layers = _meta_layers(3, 5 * (1024**3))
+    huge_units = fsdp_mod._layer_units(
+        huge_layers,
+        [[] for _ in huge_layers],
+        [fsdp_mod.IdentityParamSet() for _ in huge_layers],
+        layers_per_unit=16,
+        max_unit_bytes=four_gib,
+    )
+    assert huge_units == [[0], [1], [2]]
+
+    # 4. Fixed estimate_fsdp_transient_overhead_bytes under SHARD_GRAD_OP subtracts local_bytes.
+    class _FakeDTensor(DTensor):
+        @staticmethod
+        def __new__(cls, full_numel: int, local_numel: int):
+            t = torch.Tensor._make_subclass(cls, torch.empty((full_numel,), dtype=torch.bfloat16, device="meta"), False)
+            t._local_tensor = torch.empty((local_numel,), dtype=torch.bfloat16, device="meta")
+            return t
+
+        def detach(self):
+            return self
+
+        def requires_grad_(self, mode: bool = True):
+            return self
+
+    class _FakeFSDP(FSDPModule, nn.Module):
+        def __new__(cls, *args, **kwargs):
+            return nn.Module.__new__(cls)
+
+        def __init__(self, group):
+            super().__init__()
+            self._g = group
+
+        def _get_fsdp_state(self):
+            return SimpleNamespace(_fsdp_param_group=self._g)
+
+    # 8 layers across 2 groups of 4 layers, 1M bf16 elems/layer -> full=16 MiB, local=2 MiB, max_unit=8 MiB.
+    groups = [SimpleNamespace(reshard_after_forward=False), SimpleNamespace(reshard_after_forward=False)]
+    stack = []
+    for i in range(8):
+        mod = _FakeFSDP(groups[i // 4])
+        mod.w = nn.Parameter(_FakeDTensor(1024 * 1024, (1024 * 1024) // 8), requires_grad=False)
+        stack.append(mod)
+    full_bytes = 8 * 1024 * 1024 * 2
+    local_bytes = full_bytes // 8
+    max_unit_bytes = 4 * 1024 * 1024 * 2
+    head_and_slack = min(4 * (1024**3), local_bytes)
+    expected = (full_bytes - local_bytes) + 2 * max_unit_bytes + head_and_slack
+    assert estimate_fsdp_transient_overhead_bytes(stack) == expected
 
 
 if __name__ == "__main__":

@@ -2,18 +2,38 @@
 
 from __future__ import annotations
 
+import contextlib
+import inspect
 import types
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.tensor import DTensor
 
 from halo.kernels.fused_linear_ce import sync_free_causal_lm_loss
 from halo.kernels.fused_lora import (
+    _as_mm_2d,
+    _branch_fused_params,
     _get_or_pack_weights,
+    _philox_2d_counter_lane,
+    _philox_dropout,
+    _philox_dropout_2x,
+    _philox_dropout_3x,
+    _philox_dropout_bwd_add_inplace,
+    _philox_dual_dropout_bwd_add_inplace,
+    _philox_triple_dropout_bwd_add_inplace,
+    _qkvg_base_dx_no_cat,
     fused_lora_enabled,
+    fused_lora_matmul_enabled,
+    fused_lora_no_cat_bwd_enabled,
+    fused_swiglu_down_lora,
     get_fused_lora_counts,
+    lora_save_xdrop_active,
+    muse_glimmer_memopt_swiglu_enabled,
     reset_fused_lora_counts,
+    set_lora_save_xdrop_active,
 )
 from halo.kernels.muse_glimmer import (
     muse_glimmer_centered_norm_add,
@@ -24,11 +44,23 @@ from halo.kernels.muse_glimmer import (
     muse_glimmer_swiglu,
     muse_glimmer_swiglu_packed,
 )
-from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
+from halo.models.families.muse_glimmer import (
+    ALL_ONES_MASK_VERSION_ATTR,
+    _can_use_fused_muse_glimmer_head,
+    _ensure_fsdp_lm_head_unsharded,
+    _maybe_fast_attention_mask,
+    _run_decoder_self_attn,
+    apply_muse_glimmer_patches,
+)
 from halo.models.gradient_checkpointing import (
     _layer_uses_fused_lora,
     compute_dense_direct_layer_count,
+    compute_dense_layer_budget,
+    dense_budgeted_gc_fsdp_enabled,
     estimate_dense_layer_activation_bytes,
+    estimate_dense_mlp_only_activation_bytes,
+    estimate_fsdp_transient_overhead_bytes,
+    install_dense_budgeted_gc,
 )
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 
@@ -192,6 +224,7 @@ def test_dense_budgeted_gc_layer_counts_with_fused_lora():
     static_alloc = int(57.7 * (1024**3))
     num_layers, hidden, inter, q_dim = 52, 6656, 19968, 4096
 
+    # MemOpt SwiGLU (default) drops saved swiglu_out and tightens per-layer footprint.
     k_4k = compute_dense_direct_layer_count(
         num_layers, 4096, hidden, inter, q_dim, total_vram, static_alloc, fused_lora=True
     )
@@ -203,11 +236,24 @@ def test_dense_budgeted_gc_layer_counts_with_fused_lora():
     )
 
     assert k_4k == 52
-    assert 12 <= k_16k <= 15
-    assert 3 <= k_32k <= 6
-    assert estimate_dense_layer_activation_bytes(4096, hidden, inter, q_dim, fused_lora=True) < (
+    assert 16 <= k_16k <= 20
+    assert 5 <= k_32k <= 8
+    assert estimate_dense_layer_activation_bytes(4096, hidden, inter, q_dim, fused_lora=True, memopt_swiglu=True) < (
+        estimate_dense_layer_activation_bytes(4096, hidden, inter, q_dim, fused_lora=True, memopt_swiglu=False)
+    )
+    assert estimate_dense_layer_activation_bytes(4096, hidden, inter, q_dim, fused_lora=True, memopt_swiglu=False) < (
         estimate_dense_layer_activation_bytes(4096, hidden, inter, q_dim, fused_lora=False)
     )
+
+    # Legacy (non-MemOpt) SwiGLU estimate remains preserved when memopt_swiglu=False.
+    k_16k_legacy = compute_dense_direct_layer_count(
+        num_layers, 16384, hidden, inter, q_dim, total_vram, static_alloc, fused_lora=True, memopt_swiglu=False
+    )
+    k_32k_legacy = compute_dense_direct_layer_count(
+        num_layers, 32768, hidden, inter, q_dim, total_vram, static_alloc, fused_lora=True, memopt_swiglu=False
+    )
+    assert 12 <= k_16k_legacy <= 15
+    assert 3 <= k_32k_legacy <= 6
 
 
 def test_get_or_pack_weights_zero_extra_memory_and_cache_invalidation_cpu():
@@ -295,8 +341,31 @@ def test_view_return_packed_qkvg_autograd_sanity_cpu():
 
 def test_layer_uses_fused_lora_and_counters(monkeypatch):
     reset_fused_lora_counts()
-    assert get_fused_lora_counts() == {"single_linear": 0, "packed_gate_up": 0, "packed_qkv_gate": 0}
+    assert get_fused_lora_counts() == {
+        "single_linear": 0,
+        "packed_gate_up": 0,
+        "packed_qkv_gate": 0,
+        "fused_lora_matmul": 0,
+        "xdrop_saved": 0,
+        "swiglu_down_lora": 0,
+    }
+    monkeypatch.delenv("HALO_FUSED_LORA_MATMUL", raising=False)
+    monkeypatch.delenv("HALO_FUSED_LORA_NO_CAT_BWD", raising=False)
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU", raising=False)
     assert fused_lora_enabled() is True
+    assert fused_lora_matmul_enabled() is False
+    assert fused_lora_no_cat_bwd_enabled() is False
+    assert muse_glimmer_memopt_swiglu_enabled() is True
+
+    monkeypatch.setenv("HALO_FUSED_LORA_MATMUL", "1")
+    monkeypatch.setenv("HALO_FUSED_LORA_NO_CAT_BWD", "1")
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU", "0")
+    assert fused_lora_matmul_enabled() is True
+    assert fused_lora_no_cat_bwd_enabled() is True
+    assert muse_glimmer_memopt_swiglu_enabled() is False
+    monkeypatch.delenv("HALO_FUSED_LORA_MATMUL")
+    monkeypatch.delenv("HALO_FUSED_LORA_NO_CAT_BWD")
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU")
 
     layer = nn.Module()
     layer.mlp = nn.Module()
@@ -357,3 +426,502 @@ def test_single_gpu_clip_install_and_deferred_scale_cpu():
     norm2 = trainer_eager.accelerator.clip_grad_norm_([p1, p2], 1.0, norm_type=2)
     assert torch.allclose(norm2, torch.tensor(5.0), atol=1e-5)
     assert torch.allclose(torch.sqrt(p1.grad.pow(2).sum() + p2.grad.pow(2).sum()), torch.tensor(1.0), atol=1e-5)
+
+
+def test_philox_2d_counter_layout_matches_1d_and_tile_invariance_cpu():
+    for m, k in ((17, 64), (73, 192), (16, 6656)):
+        k_quads = k // 4
+        # Check every element on smaller shapes and boundary tiles on 6656-wide shape.
+        rows = range(m)
+        cols = range(k) if k <= 256 else [*range(128), *range(k - 128, k)]
+        for row in rows:
+            for col in cols:
+                counter_2d, lane_2d = _philox_2d_counter_lane(row, col, k)
+                flat = row * k + col
+                assert counter_2d == flat // 4
+                assert lane_2d == flat % 4
+                # Verify tile decomposition for both BLOCK_K=64 and BLOCK_K=128 gives identical counter.
+                for block_k in (64, 128):
+                    k_start = (col // block_k) * block_k
+                    col_quad = (k_start // 4) + ((col - k_start) // 4)
+                    assert row * k_quads + col_quad == counter_2d
+
+    has_drop, thresh, eff_scale, seed_i = _branch_fused_params(2.0, 0.05, 12345)
+    assert has_drop is True
+    assert thresh > 0 and seed_i == 12345
+    assert abs(eff_scale - (2.0 / 0.95)) < 1e-12
+
+    has_drop0, thresh0, eff_scale0, seed0 = _branch_fused_params(2.0, 0.05, -1)
+    assert (has_drop0, thresh0, eff_scale0, seed0) == (False, 0, 2.0, 0)
+
+
+def test_qkvg_base_dx_no_cat_matches_cat_matmul_cpu():
+    torch.manual_seed(29)
+    b, s, k_dim = 2, 7, 32
+    m = b * s
+    o1, o2, o3, o4 = 64, 80, 96, 160
+    w_packed = torch.randn(o4, k_dim)
+    dq = torch.randn(b, s, o1)
+    dk = torch.randn(b, s, o2 - o1)
+    # Non-contiguous transpose mimicking attention value backward.
+    dv_src = torch.randn(b, 2, s, (o3 - o2) // 2)
+    dv = dv_src.transpose(1, 2)
+    dg = torch.randn(b, s, o4 - o3)
+
+    dq_2d = _as_mm_2d(dq, m, o1)
+    dk_2d = _as_mm_2d(dk, m, o2 - o1)
+    dv_2d = _as_mm_2d(dv, m, o3 - o2)
+    dg_2d = _as_mm_2d(dg, m, o4 - o3)
+
+    dx_ref = torch.mm(torch.cat((dq_2d, dk_2d, dv_2d, dg_2d), dim=-1), w_packed)
+    dx_opt = _qkvg_base_dx_no_cat(m, k_dim, w_packed, dq_2d, dk_2d, dv_2d, dg_2d, o1, o2, o3, o4)
+    assert torch.allclose(dx_opt, dx_ref, atol=1e-5, rtol=1e-5)
+
+    # Partial None slices match zero-filled cat matmul.
+    dx_partial_ref = torch.mm(
+        torch.cat((dq_2d, torch.zeros_like(dk_2d), dv_2d, torch.zeros_like(dg_2d)), dim=-1), w_packed
+    )
+    dx_partial_opt = _qkvg_base_dx_no_cat(m, k_dim, w_packed, dq_2d, None, dv_2d, None, o1, o2, o3, o4)
+    assert torch.allclose(dx_partial_opt, dx_partial_ref, atol=1e-5, rtol=1e-5)
+
+    # All-None returns exact zeros.
+    dx_zero = _qkvg_base_dx_no_cat(m, k_dim, w_packed, None, None, None, None, o1, o2, o3, o4)
+    assert dx_zero.shape == (m, k_dim) and torch.equal(dx_zero, torch.zeros(m, k_dim))
+
+
+class _FakeCudaTensor(torch.Tensor):
+    @staticmethod
+    def __new__(cls, data: torch.Tensor):
+        return torch.Tensor._make_subclass(cls, data, require_grad=data.requires_grad)
+
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+
+class _FakeCudaDTensor(DTensor):
+    @staticmethod
+    def __new__(cls, data: torch.Tensor, mesh_dim_names: tuple[str, ...], local_numel: int | None = None):
+        t = torch.Tensor._make_subclass(cls, data, require_grad=data.requires_grad)
+        t._fake_mesh_dim_names = mesh_dim_names
+        t._local_tensor = torch.empty(data.numel() if local_numel is None else local_numel, dtype=data.dtype)
+        return t
+
+    @property
+    def is_cuda(self) -> bool:
+        return True
+
+    @property
+    def device_mesh(self):
+        return types.SimpleNamespace(mesh_dim_names=self._fake_mesh_dim_names)
+
+    def detach(self):
+        return self
+
+    def requires_grad_(self, requires_grad: bool = True):
+        return self
+
+
+class _FakeFSDPModule(FSDPModule, nn.Module):
+    def __new__(cls, *args, **kwargs):
+        return nn.Module.__new__(cls)
+
+    def __init__(self, group=None):
+        super().__init__()
+        self._fake_group = group
+
+    def _get_fsdp_state(self):
+        return types.SimpleNamespace(_fsdp_param_group=self._fake_group)
+
+
+def test_fsdp2_muse_glimmer_head_eligibility_and_unshard_cpu():
+    labels = torch.zeros(1, 8, dtype=torch.long)
+
+    # 1. Plain CUDA weight is eligible.
+    plain_head = nn.Module()
+    plain_head.weight = nn.Parameter(_FakeCudaTensor(torch.zeros(32, 16)))
+    plain_head.bias = None
+    model = types.SimpleNamespace(training=True, lm_head=plain_head)
+    assert _can_use_fused_muse_glimmer_head(model, labels, 0, {}) is True
+
+    # 2. DTensor on a non-FSDPModule (e.g. TP-only) is declined.
+    tp_head = nn.Module()
+    tp_head.weight = nn.Parameter(_FakeCudaDTensor(torch.zeros(32, 16), ("tp",)))
+    tp_head.bias = None
+    assert _can_use_fused_muse_glimmer_head(types.SimpleNamespace(training=True, lm_head=tp_head), labels, 0, {}) is False
+
+    # 3. 1D FSDP2 DTensor on FSDPModule is eligible; 2D (dp, tp) DTensor is declined.
+    fsdp_head = _FakeFSDPModule()
+    fsdp_head.weight = nn.Parameter(_FakeCudaDTensor(torch.zeros(32, 16), ("dp",)))
+    fsdp_head.bias = None
+    assert _can_use_fused_muse_glimmer_head(types.SimpleNamespace(training=True, lm_head=fsdp_head), labels, 0, {}) is True
+
+    fsdp_tp_head = _FakeFSDPModule()
+    fsdp_tp_head.weight = nn.Parameter(_FakeCudaDTensor(torch.zeros(32, 16), ("dp", "tp")))
+    fsdp_tp_head.bias = None
+    assert (
+        _can_use_fused_muse_glimmer_head(types.SimpleNamespace(training=True, lm_head=fsdp_tp_head), labels, 0, {})
+        is False
+    )
+
+    # 4. Biased or LoRA-wrapped head is declined even under FSDP2.
+    fsdp_head.bias = nn.Parameter(torch.zeros(32))
+    assert _can_use_fused_muse_glimmer_head(types.SimpleNamespace(training=True, lm_head=fsdp_head), labels, 0, {}) is False
+    fsdp_head.bias = None
+    fsdp_head.lora_A = nn.ModuleDict()
+    assert _can_use_fused_muse_glimmer_head(types.SimpleNamespace(training=True, lm_head=fsdp_head), labels, 0, {}) is False
+
+    # 5. _ensure_fsdp_lm_head_unsharded unshards + hooks once, and skips double-hooking when already unsharded.
+    events: list[str] = []
+
+    class _FakeGroup:
+        def __init__(self, *, is_unsharded: bool):
+            self.is_unsharded = is_unsharded
+            self.unshard_async_op = False
+            self._all_gather_result = None
+            self.reduce_grads = True
+            self._training_state = None
+
+        @contextlib.contextmanager
+        def use_training_state(self, _state):
+            yield
+
+        def unshard(self, _async_op):
+            events.append("unshard")
+            self.is_unsharded = True
+
+        def wait_for_unshard(self):
+            events.append("wait")
+
+        def _register_post_backward_hook(self, args, kwargs):
+            events.append("post_bw_hook")
+            return args, kwargs
+
+    sharded_group = _FakeGroup(is_unsharded=False)
+    head_sharded = _FakeFSDPModule(group=sharded_group)
+    hs = torch.randn(1, 8, 16, requires_grad=True)
+    out_hs = _ensure_fsdp_lm_head_unsharded(head_sharded, hs)
+    assert out_hs is hs
+    assert events == ["unshard", "wait", "post_bw_hook"]
+
+    # Calling again when already unsharded (e.g. backbone hook already ran) is a no-op.
+    events.clear()
+    _ensure_fsdp_lm_head_unsharded(head_sharded, hs)
+    assert events == []
+
+
+def test_dense_budgeted_gc_fsdp2_overhead_and_toggle_cpu(monkeypatch):
+    def _make_fsdp_stack(num_layers: int, param_elems: int, *, reshard_after_forward: bool, layers_per_group: int = 1):
+        layers = nn.ModuleList()
+        groups = [
+            types.SimpleNamespace(reshard_after_forward=reshard_after_forward)
+            for _ in range((num_layers + layers_per_group - 1) // layers_per_group)
+        ]
+        for i in range(num_layers):
+            layer = _FakeFSDPModule(group=groups[i // layers_per_group])
+            layer.w = nn.Parameter(
+                _FakeCudaDTensor(
+                    torch.zeros(param_elems, dtype=torch.bfloat16), ("dp",), local_numel=param_elems // 8
+                )
+            )
+            layer._gradient_checkpointing_func = lambda fn, *a, **kw: fn(*a, **kw)
+            layers.append(layer)
+        return layers
+
+    # Non-FSDP stack has zero FSDP overhead.
+    plain_layers = nn.ModuleList([nn.Linear(16, 16) for _ in range(4)])
+    assert estimate_fsdp_transient_overhead_bytes(list(plain_layers)) == 0
+
+    # FSDP2 FULL_SHARD vs SHARD_GRAD_OP transient overhead ordering.
+    stack_full = _make_fsdp_stack(8, 1024 * 1024, reshard_after_forward=True, layers_per_group=1)
+    stack_grad_op = _make_fsdp_stack(8, 1024 * 1024, reshard_after_forward=False, layers_per_group=4)
+    ov_full = estimate_fsdp_transient_overhead_bytes(list(stack_full))
+    ov_grad_op = estimate_fsdp_transient_overhead_bytes(list(stack_grad_op))
+    assert ov_full > 0
+    assert ov_grad_op > ov_full
+
+    # Muse-Glimmer-30B 8x H200 (139.81 GiB VRAM, ~28 GiB static alloc): FULL_SHARD fits all 52 layers at 4K,
+    # while SHARD_GRAD_OP (~68 GiB overhead) safely caps direct layers below 52 to prevent OOM.
+    total_vram = int(139.81 * (1024**3))
+    static_alloc = int(28.0 * (1024**3))
+    k_full = compute_dense_direct_layer_count(
+        52, 4096, 6656, 19968, 4096, total_vram, static_alloc, extra_overhead_bytes=int(18.0 * (1024**3))
+    )
+    k_grad_op = compute_dense_direct_layer_count(
+        52, 4096, 6656, 19968, 4096, total_vram, static_alloc, extra_overhead_bytes=int(68.0 * (1024**3))
+    )
+    assert k_full == 52
+    assert 15 <= k_grad_op < 35
+
+    # Env toggle HALO_DENSE_BUDGETED_GC_FSDP=0 disables wrapping FSDP2 stacks cleanly.
+    wrapper = nn.Module()
+    wrapper.layers = _make_fsdp_stack(4, 1024, reshard_after_forward=True)
+    assert dense_budgeted_gc_fsdp_enabled() is True
+    monkeypatch.setenv("HALO_DENSE_BUDGETED_GC_FSDP", "0")
+    assert dense_budgeted_gc_fsdp_enabled() is False
+    assert install_dense_budgeted_gc(wrapper, hook_reenable=False) == 0
+    monkeypatch.setenv("HALO_DENSE_BUDGETED_GC_FSDP", "1")
+    assert install_dense_budgeted_gc(wrapper, hook_reenable=False) == 4
+
+
+def test_wave3b_folded_philox_signatures_save_xdrop_and_swiglu_down_guards(monkeypatch):
+    # 1. Folded-scaling Philox helper signatures default to 1.0 and short-circuit cleanly on empty tensors.
+    for fn, scale_params in (
+        (_philox_dropout, ("scale",)),
+        (_philox_dropout_2x, ("scale1", "scale2")),
+        (_philox_dropout_3x, ("scale1", "scale2", "scale3")),
+        (_philox_dropout_bwd_add_inplace, ("scale",)),
+        (_philox_dual_dropout_bwd_add_inplace, ("scale1", "scale2")),
+        (_philox_triple_dropout_bwd_add_inplace, ("scale1", "scale2", "scale3")),
+    ):
+        sig = inspect.signature(fn)
+        for name in scale_params:
+            assert name in sig.parameters
+            assert sig.parameters[name].default == 1.0
+
+    empty = torch.empty((0, 16), dtype=torch.bfloat16)
+    assert _philox_dropout(empty, 0.05, 7, scale=2.0).shape == (0, 16)
+    o1, o2 = _philox_dropout_2x(empty, 0.05, 7, 0.05, 8, scale1=2.0, scale2=3.0)
+    assert o1.shape == (0, 16) and o2.shape == (0, 16)
+    t1, t2, t3 = _philox_dropout_3x(empty, 0.05, 7, 0.05, 8, 0.05, 9, scale1=2.0, scale2=3.0, scale3=4.0)
+    assert t1.shape == (0, 16) and t2.shape == (0, 16) and t3.shape == (0, 16)
+    _philox_dropout_bwd_add_inplace(empty, empty, 0.05, 7, scale=2.0)
+    _philox_dual_dropout_bwd_add_inplace(empty, empty, 0.05, 7, empty, 0.05, 8, scale1=2.0, scale2=3.0)
+    _philox_triple_dropout_bwd_add_inplace(
+        empty, empty, 0.05, 7, empty, 0.05, 8, empty, 0.05, 9, scale1=2.0, scale2=3.0, scale3=4.0
+    )
+
+    # 2. set_lora_save_xdrop_active / lora_save_xdrop_active honor both runtime arming and env kill-switch.
+    monkeypatch.delenv("HALO_FUSED_LORA_SAVE_XDROP", raising=False)
+    set_lora_save_xdrop_active(False)
+    try:
+        assert lora_save_xdrop_active() is False
+        set_lora_save_xdrop_active(True)
+        assert lora_save_xdrop_active() is True
+        monkeypatch.setenv("HALO_FUSED_LORA_SAVE_XDROP", "0")
+        assert lora_save_xdrop_active() is False
+        monkeypatch.setenv("HALO_FUSED_LORA_SAVE_XDROP", "1")
+        assert lora_save_xdrop_active() is True
+    finally:
+        set_lora_save_xdrop_active(False)
+
+    # 3. fused_swiglu_down_lora guards: CPU tensors, inter % 4 != 0, odd last dim, no_grad, and env kill-switch.
+    down = nn.Linear(16, 8, bias=False)
+    assert fused_swiglu_down_lora(down, torch.randn(2, 4, 32, dtype=torch.bfloat16)) is None
+    assert fused_swiglu_down_lora(down, _FakeCudaTensor(torch.randn(2, 4, 12, dtype=torch.bfloat16))) is None
+    assert fused_swiglu_down_lora(down, _FakeCudaTensor(torch.randn(2, 4, 31, dtype=torch.bfloat16))) is None
+    with torch.no_grad():
+        assert fused_swiglu_down_lora(down, _FakeCudaTensor(torch.randn(2, 4, 32, dtype=torch.bfloat16))) is None
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU", "0")
+    assert fused_swiglu_down_lora(down, _FakeCudaTensor(torch.randn(2, 4, 32, dtype=torch.bfloat16))) is None
+
+
+def test_wave3b_dense_layer_budget_selective_attn_ckpt_and_save_xdrop(monkeypatch):
+    monkeypatch.delenv("HALO_FUSED_LORA_SAVE_XDROP", raising=False)
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_SELECTIVE_ATTN_CKPT", raising=False)
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU", raising=False)
+
+    total_vram = int(139.81 * (1024**3))
+    static_alloc = int(57.7 * (1024**3))
+    num_layers, hidden, inter, q_dim = 52, 6656, 19968, 4096
+
+    assert estimate_dense_mlp_only_activation_bytes(4096, hidden, inter, memopt_swiglu=True) < (
+        estimate_dense_mlp_only_activation_bytes(4096, hidden, inter, memopt_swiglu=False)
+    )
+
+    # 4k: all 52 layers full-direct AND x_drop saving fits with >= 10 GiB headroom.
+    k_full_4k, k_mlp_4k, save_4k = compute_dense_layer_budget(
+        num_layers,
+        4096,
+        hidden,
+        inter,
+        q_dim,
+        total_vram,
+        static_alloc,
+        reserve_gib=10.0,
+        fused_lora=True,
+        supports_selective_attn_ckpt=True,
+    )
+    assert (k_full_4k, k_mlp_4k, save_4k) == (52, 0, True)
+
+    # 8k: 0 full-checkpoint layers (split across full-direct + MLP-direct), save_xdrop=False.
+    k_full_8k, k_mlp_8k, save_8k = compute_dense_layer_budget(
+        num_layers,
+        8192,
+        hidden,
+        inter,
+        q_dim,
+        total_vram,
+        static_alloc,
+        reserve_gib=10.0,
+        fused_lora=True,
+        supports_selective_attn_ckpt=True,
+    )
+    assert k_full_8k > 0 and k_mlp_8k > 0
+    assert k_full_8k + k_mlp_8k == 52
+    assert save_8k is False
+
+    # 16k: ~32 layers skip MLP recompute (vs ~18 full-only).
+    k_full_16k, k_mlp_16k, save_16k = compute_dense_layer_budget(
+        num_layers,
+        16384,
+        hidden,
+        inter,
+        q_dim,
+        total_vram,
+        static_alloc,
+        reserve_gib=10.0,
+        fused_lora=True,
+        supports_selective_attn_ckpt=True,
+    )
+    assert k_mlp_16k >= 30 and k_full_16k + k_mlp_16k >= 31
+    assert save_16k is False
+
+    # 32k: ~12 MLP-direct layers (vs ~7 full-only).
+    k_full_32k, k_mlp_32k, save_32k = compute_dense_layer_budget(
+        num_layers,
+        32768,
+        hidden,
+        inter,
+        q_dim,
+        total_vram,
+        static_alloc,
+        reserve_gib=10.0,
+        fused_lora=True,
+        supports_selective_attn_ckpt=True,
+    )
+    assert k_mlp_32k >= 12 and save_32k is False
+
+    # FSDP2 disables both selective attn ckpt and x_drop saving.
+    _, k_mlp_fsdp, save_fsdp = compute_dense_layer_budget(
+        num_layers,
+        4096,
+        hidden,
+        inter,
+        q_dim,
+        total_vram,
+        static_alloc,
+        reserve_gib=12.0,
+        fused_lora=True,
+        is_fsdp=True,
+        supports_selective_attn_ckpt=True,
+    )
+    assert k_mlp_fsdp == 0 and save_fsdp is False
+
+    # Env kill-switches cleanly disable selective attn ckpt and x_drop saving.
+    monkeypatch.setenv("HALO_FUSED_LORA_SAVE_XDROP", "0")
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_SELECTIVE_ATTN_CKPT", "0")
+    assert compute_dense_layer_budget(
+        num_layers,
+        4096,
+        hidden,
+        inter,
+        q_dim,
+        total_vram,
+        static_alloc,
+        reserve_gib=10.0,
+        fused_lora=True,
+        supports_selective_attn_ckpt=True,
+    ) == (52, 0, False)
+    k_full_16k_off, k_mlp_16k_off, _ = compute_dense_layer_budget(
+        num_layers,
+        16384,
+        hidden,
+        inter,
+        q_dim,
+        total_vram,
+        static_alloc,
+        reserve_gib=10.0,
+        fused_lora=True,
+        supports_selective_attn_ckpt=True,
+    )
+    assert k_mlp_16k_off == 0 and k_full_16k_off > 0
+
+
+def test_selective_attn_only_checkpointing_recomputes_only_attn_cpu():
+    torch.manual_seed(41)
+
+    class _ToyAttn(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.proj = nn.Linear(dim, dim, bias=False)
+            self.calls = 0
+
+        def forward(self, hidden_states, position_embeddings=None, attention_mask=None, position_ids=None, cache=None, **kw):
+            self.calls += 1
+            return torch.tanh(self.proj(hidden_states)), None
+
+    class _ToyMLP(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.proj = nn.Linear(dim, dim, bias=False)
+            self.calls = 0
+
+        def forward(self, x):
+            self.calls += 1
+            return F.silu(self.proj(x))
+
+    class _ToyLayer(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.self_attn = _ToyAttn(dim)
+            self.mlp = _ToyMLP(dim)
+            self._halo_ckpt_attn_only = False
+
+        def forward(self, x):
+            a = _run_decoder_self_attn(self, x, None, None, None, None, {})
+            return self.mlp(x + a)
+
+    layer_ref = _ToyLayer(16).train()
+    layer_opt = _ToyLayer(16).train()
+    layer_opt.load_state_dict(layer_ref.state_dict())
+    layer_opt._halo_ckpt_attn_only = True
+
+    x0 = torch.randn(2, 6, 16)
+    x_ref = x0.clone().requires_grad_(True)
+    y_ref = layer_ref(x_ref)
+    y_ref.square().mean().backward()
+
+    x_opt = x0.clone().requires_grad_(True)
+    y_opt = layer_opt(x_opt)
+    y_opt.square().mean().backward()
+
+    assert layer_ref.self_attn.calls == 1 and layer_ref.mlp.calls == 1
+    assert layer_opt.self_attn.calls == 2 and layer_opt.mlp.calls == 1
+    assert torch.allclose(y_opt, y_ref, atol=1e-6)
+    assert torch.allclose(x_opt.grad, x_ref.grad, atol=1e-6)
+    assert torch.allclose(layer_opt.self_attn.proj.weight.grad, layer_ref.self_attn.proj.weight.grad, atol=1e-6)
+    assert torch.allclose(layer_opt.mlp.proj.weight.grad, layer_ref.mlp.proj.weight.grad, atol=1e-6)
+
+    # In eval mode, _halo_ckpt_attn_only must not checkpoint self_attn.
+    layer_opt.eval()
+    layer_opt.self_attn.calls = 0
+    layer_opt(x0)
+    assert layer_opt.self_attn.calls == 1
+
+
+def test_muse_glimmer_fast_all_ones_attention_mask_cpu(monkeypatch):
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_FAST_MASK", raising=False)
+
+    # Stamped unmodified 2D mask with text-only inputs strips to None.
+    mask = torch.ones((2, 8), dtype=torch.long)
+    setattr(mask, ALL_ONES_MASK_VERSION_ATTR, mask._version)
+    assert _maybe_fast_attention_mask(mask, None, None) is None
+
+    # Multimodal inputs preserve attention_mask.
+    dummy_px = torch.zeros(1, 3, 4, 4)
+    assert _maybe_fast_attention_mask(mask, dummy_px, None) is mask
+    assert _maybe_fast_attention_mask(mask, None, dummy_px) is mask
+
+    # Kill-switch preserves attention_mask.
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_FAST_MASK", "0")
+    assert _maybe_fast_attention_mask(mask, None, None) is mask
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_FAST_MASK")
+
+    # Unstamped mask is preserved.
+    unstamped = torch.ones((2, 8), dtype=torch.long)
+    assert _maybe_fast_attention_mask(unstamped, None, None) is unstamped
+
+    # Mutating a stamped mask invalidates its version stamp and preserves it.
+    mask[0, -1] = 0
+    assert _maybe_fast_attention_mask(mask, None, None) is mask

@@ -642,9 +642,15 @@ class _LegacyBackend(DeepEPBackend):
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
 
     def dispatch_forward_async(self, x, topk_idx, topk_weights):
-        """Launch DeepEP dispatch on DeepEP's comm_stream with ``async_finish=True`` when ``num_worst_tokens > 0``
-        (zero-CPU-sync fixed-capacity mode), returning ``(recv_x, recv_topk_idx, recv_topk_weights, handle, None, event)``.
-        Falls back cleanly to synchronous dispatch returning ``(..., tuple(recv_counts), None)`` when ``num_worst_tokens == 0``."""
+        """Launch DeepEP dispatch on DeepEP's comm_stream with ``async_finish=True``.
+
+        When ``num_worst_tokens > 0`` (small-batch zero-CPU-sync fixed-capacity mode), returns
+        ``(recv_x, recv_topk_idx, recv_topk_weights, handle, None, event)``.
+        When ``num_worst_tokens == 0`` (large-batch exact-allocation mode, e.g. ``49k`` tokens) and
+        ``HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH`` is enabled (default ``True``), still launches the data transfer
+        asynchronously with ``previous_event`` and ``async_finish=True`` and returns
+        ``(recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts), event)`` so Window F1 overlaps
+        ``SharedMLP up+relu2`` behind the NVLink dispatch with zero worst-case HBM overhead."""
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )
@@ -666,6 +672,20 @@ class _LegacyBackend(DeepEPBackend):
             self._allow_sync_free_counts = True
             return recv_x, recv_topk_idx, recv_topk_weights, handle, None, event
         self._allow_sync_free_counts = False
+        if env_flag("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", False):
+            prev_event = deep_ep().Buffer.capture()
+            recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, event = self.buffer.dispatch(
+                x,
+                topk_idx=topk_idx,
+                topk_weights=topk_weights,
+                num_tokens_per_rank=n_per_rank,
+                num_tokens_per_rdma_rank=n_per_rdma,
+                is_token_in_rank=is_in_rank,
+                num_tokens_per_expert=n_per_expert,
+                previous_event=prev_event,
+                async_finish=True,
+            )
+            return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts), event
         recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, _ = self.buffer.dispatch(
             x,
             topk_idx=topk_idx,

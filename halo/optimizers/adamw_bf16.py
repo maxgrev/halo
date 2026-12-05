@@ -2,6 +2,7 @@
 and the non-negative second moment stay unbiased. The fused step bumps ``_version`` itself, as its Triton stores are
 invisible to ATen and the low-precision weight cache keys on the counter."""
 
+import array
 import functools
 import logging
 import math
@@ -366,6 +367,42 @@ def _fused_update(
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
+_CHUNK_TABLE_CACHE_CAP = 64
+
+
+class _ChunkTableCacheEntry:
+    __slots__ = ("numels", "num_programs", "grad_elem_size", "index_buf", "hparam_buf", "hparam_rows")
+
+    def __init__(
+        self,
+        numels: tuple[int, ...],
+        num_programs: int,
+        grad_elem_size: int,
+        index_buf: Tensor,
+        hparam_buf: Tensor,
+    ) -> None:
+        self.numels = numels
+        self.num_programs = num_programs
+        self.grad_elem_size = grad_elem_size
+        self.index_buf = index_buf
+        self.hparam_buf = hparam_buf
+        self.hparam_rows = hparam_buf.shape[0]
+
+
+def _fill_hparams_buf(updates: Sequence[_FusedUpdate], hparam_buf: Tensor) -> None:
+    h0 = updates[0].hparams
+    hparam_rows = len(h0)
+    n_u = len(updates)
+    if all(update.hparams == h0 for update in updates):
+        col = torch.frombuffer(array.array("f", h0), dtype=torch.float32).unsqueeze(1)
+        hparam_buf.copy_(col)
+    else:
+        flat = array.array("f")
+        for row_idx in range(hparam_rows):
+            flat.extend(update.hparams[row_idx] for update in updates)
+        hparam_buf.copy_(torch.frombuffer(flat, dtype=torch.float32).view(hparam_rows, n_u))
+
+
 def _launch_tables(
     updates: Sequence[_FusedUpdate], *, blocks_per_program: int | None = None
 ) -> tuple[Tensor, Tensor, int]:
@@ -376,16 +413,18 @@ def _launch_tables(
     sizes = [tensor.element_size() for tensor in updates[0].tensors]
     bpp = _blocks_per_program() if blocks_per_program is None else blocks_per_program
     per_program = SR_BLOCK_SIZE * bpp
-    rows: list[list[int]] = [[] for _ in range(_INDEX_ROWS)]
-    first_programs, numels, seeds = rows[_ROW_FIRST_PROGRAM], rows[_ROW_NUMEL], rows[_ROW_SEED]
-    offsets = [rows[row] for row in _ROLE_ROWS]
+    n_u = len(updates)
+    first_programs = array.array("q")
+    numels = array.array("q")
+    seeds = array.array("q")
+    role_offs = [array.array("q") for _ in range(4)]
     num_programs = 0
     for update in updates:
         n = update.tensors[0].numel()
         first_programs.append(num_programs)
         numels.append(n)
         seeds.append(update.seed)
-        for column, tensor, base, size in zip(offsets, update.tensors, bases, sizes, strict=True):
+        for column, tensor, base, size in zip(role_offs, update.tensors, bases, sizes, strict=True):
             byte_offset = tensor.data_ptr() - base
             if tensor.numel() != n or not tensor.is_contiguous() or byte_offset % size:
                 raise ValueError(
@@ -395,14 +434,72 @@ def _launch_tables(
                 )
             column.append(byte_offset // size)
         num_programs += (n + per_program - 1) // per_program
-    index = torch.tensor(rows, dtype=torch.int64)
-    h0 = updates[0].hparams
-    if all(update.hparams == h0 for update in updates):
-        n_u = len(updates)
-        hparams = torch.tensor([[v] * n_u for v in h0], dtype=torch.float32)
-    else:
-        hparams = torch.tensor(list(zip(*(update.hparams for update in updates), strict=True)), dtype=torch.float32)
+    index = torch.empty((_INDEX_ROWS, n_u), dtype=torch.int64)
+    index[_ROW_FIRST_PROGRAM.value].copy_(torch.frombuffer(first_programs, dtype=torch.int64))
+    index[_ROW_NUMEL.value].copy_(torch.frombuffer(numels, dtype=torch.int64))
+    index[_ROW_SEED.value].copy_(torch.frombuffer(seeds, dtype=torch.int64))
+    for row_idx, col_arr in zip(_ROLE_ROWS, role_offs, strict=True):
+        index[row_idx].copy_(torch.frombuffer(col_arr, dtype=torch.int64))
+    hparam_rows = len(updates[0].hparams)
+    hparams = torch.empty((hparam_rows, n_u), dtype=torch.float32)
+    _fill_hparams_buf(updates, hparams)
     return index, hparams, num_programs
+
+
+def _launch_tables_cached(
+    updates: Sequence[_FusedUpdate],
+    cache: dict[tuple, _ChunkTableCacheEntry],
+    *,
+    blocks_per_program: int | None = None,
+) -> tuple[Tensor, Tensor, int]:
+    """Build launch tables reusing cached static ``(first_program, numel, p, ea, easq)`` rows on pointer hits."""
+    bpp = _blocks_per_program() if blocks_per_program is None else blocks_per_program
+    t0 = updates[0].tensors
+    grad_size = t0[1].element_size()
+    numels_tuple = tuple(u.tensors[0].numel() for u in updates)
+    cache_key = (
+        tuple(u.tensors[0].data_ptr() for u in updates),
+        tuple(u.tensors[2].data_ptr() for u in updates),
+        tuple(u.tensors[3].data_ptr() for u in updates),
+        numels_tuple,
+        t0[0].element_size(),
+        grad_size,
+        t0[2].element_size(),
+        t0[3].element_size(),
+        bpp,
+    )
+    entry = cache.get(cache_key)
+    if entry is None:
+        index, hparams, num_programs = _launch_tables(updates, blocks_per_program=bpp)
+        if len(cache) >= _CHUNK_TABLE_CACHE_CAP:
+            cache.clear()
+        entry = _ChunkTableCacheEntry(numels_tuple, num_programs, grad_size, index, hparams)
+        cache[cache_key] = entry
+        return entry.index_buf, entry.hparam_buf, entry.num_programs
+
+    grad_base = t0[1].data_ptr()
+    seeds = array.array("q")
+    grad_offs = array.array("q")
+    for update, n in zip(updates, entry.numels, strict=True):
+        grad = update.tensors[1]
+        byte_offset = grad.data_ptr() - grad_base
+        if grad.numel() != n or not grad.is_contiguous() or byte_offset % grad_size:
+            raise ValueError(
+                f"AdamWBF16 steps contiguous, element-aligned local shards: got a {tuple(grad.shape)} "
+                f"tensor with strides {grad.stride()} at byte offset {byte_offset} beside a "
+                f"{n}-element parameter"
+            )
+        grad_offs.append(byte_offset // grad_size)
+        seeds.append(update.seed)
+    entry.index_buf[_ROW_SEED.value].copy_(torch.frombuffer(seeds, dtype=torch.int64))
+    entry.index_buf[_ROW_GRAD.value].copy_(torch.frombuffer(grad_offs, dtype=torch.int64))
+
+    hparam_rows = len(updates[0].hparams)
+    if hparam_rows != entry.hparam_rows:
+        entry.hparam_buf = torch.empty((hparam_rows, len(updates)), dtype=torch.float32)
+        entry.hparam_rows = hparam_rows
+    _fill_hparams_buf(updates, entry.hparam_buf)
+    return entry.index_buf, entry.hparam_buf, entry.num_programs
 
 
 def _launch_fused(
@@ -460,7 +557,7 @@ class _PinnedSlot:
         self.used = False
 
 
-_PINNED_POOL_CAP = 16
+_PINNED_POOL_CAP = 64
 _PINNED_POOL_LOCK = threading.Lock()
 _PINNED_POOL: dict[tuple[int | None, torch.dtype], list[_PinnedSlot]] = defaultdict(list)
 
@@ -468,7 +565,7 @@ _PINNED_POOL: dict[tuple[int | None, torch.dtype], list[_PinnedSlot]] = defaultd
 def _stage_to_device(cpu_tensor: Tensor, device: torch.device) -> Tensor:
     """Copy a small host table tensor to ``device`` asynchronously using a stream-safe pinned staging ring."""
     if device.type != "cuda":
-        return cpu_tensor.pin_memory().to(device, non_blocking=True)
+        return cpu_tensor.pin_memory().to(device, non_blocking=True).clone()
     numel = cpu_tensor.numel()
     min_cap = (_ROW_PRE_SCALE.value + 1) * _MAX_TENSORS_PER_LAUNCH
     if numel > min_cap:
@@ -592,6 +689,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._grad_scale: Tensor | None = None
         self._param_grad_scales: tuple[set[int], float] | None = None
         self._sr_idx_cache: dict[str, int] = {}
+        self._chunk_table_cache: dict[tuple, _ChunkTableCacheEntry] = {}
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -626,8 +724,10 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         param_grad_scales, self._param_grad_scales = self._param_grad_scales, None
         pre_scale_ids, pre_scale_val = param_grad_scales if param_grad_scales is not None else (None, 1.0)
         skip = self._take_step_skip(self.param_groups)
-        # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
+        # Collect all chunks first so every chunk's index/hparam table is built and staged before launching
+        # kernels back-to-back with zero inter-chunk GPU bubbles.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        ready_chunks: list[list[_FusedUpdate]] = []
         fused_params = []
         sr_idx_cache = self._sr_idx_cache
         for group in self.param_groups:
@@ -671,7 +771,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     launch = pending[update.group_key]
                     launch.append(update)
                     if len(launch) == _tensors_per_launch(update.tensors[0].device):
-                        _fused_adam_bf16_step(launch, grad_scale, skip)
+                        ready_chunks.append(list(launch))
                         launch.clear()
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
@@ -718,7 +818,20 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         for launch in pending.values():
             if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip)
+                ready_chunks.append(launch)
+        if ready_chunks:
+            bpp = _blocks_per_program()
+            staged: list[tuple[list[_FusedUpdate], Tensor, Tensor, int, int]] = []
+            for chunk in ready_chunks:
+                index_cpu, hparams_cpu, num_programs = _launch_tables_cached(
+                    chunk, self._chunk_table_cache, blocks_per_program=bpp
+                )
+                device = chunk[0].tensors[0].device
+                index_dev = _stage_to_device(index_cpu, device)
+                hparams_dev = _stage_to_device(hparams_cpu, device)
+                staged.append((chunk, index_dev, hparams_dev, num_programs, _tensors_per_launch(device)))
+            for chunk, index_dev, hparams_dev, num_programs, table_size in staged:
+                _launch_fused(chunk, index_dev, hparams_dev, num_programs, grad_scale, skip, table_size)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss

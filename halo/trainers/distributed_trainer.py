@@ -7,6 +7,8 @@ from typing import Any, ClassVar, Literal
 
 import torch
 import torch.nn as nn
+from accelerate.data_loader import DataLoaderDispatcher, DataLoaderShard
+from accelerate.utils import send_to_device
 
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
@@ -40,7 +42,7 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
-from halo.models.gradient_checkpointing import install_dense_budgeted_gc
+from halo.models.gradient_checkpointing import _dense_gc_reserve_gib, install_dense_budgeted_gc
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -113,6 +115,87 @@ logger = logging.getLogger(__name__)
 MEMORY_MARGIN_WARN_RATIO = 0.92
 # Must match halo.models.families.nemotron_h.ALL_ONES_MASK_VERSION_ATTR without eagerly importing model-family patches.
 ALL_ONES_MASK_VERSION_ATTR = "_halo_all_ones_version"
+_STAMPING_LOADER_CLASSES: dict[type, type] = {}
+
+
+def _is_cpu_all_ones_2d_mask(mask: Any) -> bool:
+    return (
+        isinstance(mask, torch.Tensor)
+        and mask.device.type == "cpu"
+        and mask.ndim == 2
+        and mask.numel() > 0
+        and (bool(mask.all()) if mask.dtype == torch.bool else bool((mask == 1).all()))
+    )
+
+
+def _stamp_all_ones_mask(batch: Any, mask_shape: tuple[int, ...] | None, mask_dtype: torch.dtype | None) -> None:
+    if not isinstance(batch, Mapping):
+        return
+    gpu_mask = batch.get("attention_mask")
+    if (
+        isinstance(gpu_mask, torch.Tensor)
+        and not gpu_mask.is_inference()
+        and tuple(gpu_mask.shape) == mask_shape
+        and gpu_mask.dtype == mask_dtype
+    ):
+        setattr(gpu_mask, ALL_ONES_MASK_VERSION_ATTR, gpu_mask._version)
+
+
+def _wrap_dataloader_stamp_all_ones_mask(loader: Any) -> Any:
+    """Wrap an accelerate ``DataLoaderShard`` so 2D CPU ``attention_mask`` tensors are checked for all-ones on CPU
+    right before ``send_to_device`` and stamped with ``ALL_ONES_MASK_VERSION_ATTR`` on the transferred GPU tensor.
+
+    Accelerate's ``DataLoaderShard`` moves batches to CUDA inside ``__iter__`` before ``Trainer._prepare_inputs``
+    runs, so without this wrapper ``_prepare_inputs`` only sees already-on-CUDA masks and cannot avoid the per-step
+    GPU-to-CPU sync in ``_maybe_fast_mask``."""
+    if not env_flag("HALO_CPU_PRECHECK_ATTENTION_MASK", True):
+        return loader
+    if getattr(loader, "_halo_stamps_all_ones_mask", False):
+        return loader
+    if not isinstance(loader, DataLoaderShard) or isinstance(loader, DataLoaderDispatcher):
+        return loader
+    if getattr(loader, "device", None) is None:
+        return loader
+
+    base_cls = type(loader)
+    subcls = _STAMPING_LOADER_CLASSES.get(base_cls)
+    if subcls is None:
+
+        class _AllOnesMaskStampingLoader(base_cls):
+            _halo_stamps_all_ones_mask = True
+
+            def __iter__(self):
+                target_device = self.device
+                if target_device is None or not env_flag("HALO_CPU_PRECHECK_ATTENTION_MASK", True):
+                    yield from super().__iter__()
+                    return
+                non_blocking = getattr(self, "non_blocking", False)
+                self.device = None
+                try:
+                    for batch in super().__iter__():
+                        all_ones = False
+                        mask_shape: tuple[int, ...] | None = None
+                        mask_dtype: torch.dtype | None = None
+                        if isinstance(batch, Mapping):
+                            mask = batch.get("attention_mask")
+                            if _is_cpu_all_ones_2d_mask(mask):
+                                all_ones = True
+                                mask_shape = tuple(mask.shape)
+                                mask_dtype = mask.dtype
+                        batch = send_to_device(batch, target_device, non_blocking=non_blocking)
+                        if all_ones:
+                            _stamp_all_ones_mask(batch, mask_shape, mask_dtype)
+                        yield batch
+                finally:
+                    self.device = target_device
+
+        _AllOnesMaskStampingLoader.__name__ = f"_AllOnesMaskStamping{base_cls.__name__}"
+        _STAMPING_LOADER_CLASSES[base_cls] = _AllOnesMaskStampingLoader
+        subcls = _AllOnesMaskStampingLoader
+
+    wrapped = object.__new__(subcls)
+    wrapped.__dict__.update(loader.__dict__)
+    return wrapped
 
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:
@@ -594,11 +677,12 @@ class DistributedTrainerMixin(
         total_gib = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024**3)
         if total_gib < 75.0:
             return
-        wrapped = install_dense_budgeted_gc(self.model, reserve_gib=14.0)
+        reserve_gib = _dense_gc_reserve_gib()
+        wrapped = install_dense_budgeted_gc(self.model, reserve_gib=reserve_gib)
         if wrapped > 0 and is_global_main_process():
             logger.info(
                 f"Dense HBM-budgeted gradient checkpointing armed on {wrapped} modules "
-                f"(VRAM={total_gib:.1f} GiB, reserve=14.0 GiB)"
+                f"(VRAM={total_gib:.1f} GiB, reserve={reserve_gib:.1f} GiB)"
             )
 
     def _move_model_to_device(self, model, device):
@@ -653,29 +737,36 @@ class DistributedTrainerMixin(
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
 
+    def get_train_dataloader(self):
+        return _wrap_dataloader_stamp_all_ones_mask(super().get_train_dataloader())
+
+    def get_eval_dataloader(self, eval_dataset=None):
+        return _wrap_dataloader_stamp_all_ones_mask(super().get_eval_dataloader(eval_dataset=eval_dataset))
+
     def _prepare_inputs(self, inputs):
-        """Pre-check 2D CPU ``attention_mask`` before device transfer and stamp the prepared tensor when all ones,
-        avoiding a per-forward GPU-to-CPU sync in models that check ``ALL_ONES_MASK_VERSION_ATTR``."""
+        """Pre-check 2D CPU ``attention_mask`` before device transfer (or preserve an existing stamp from
+        ``_wrap_dataloader_stamp_all_ones_mask``) and stamp the prepared tensor when all ones, avoiding a per-forward
+        GPU-to-CPU sync in models that check ``ALL_ONES_MASK_VERSION_ATTR``."""
         all_ones_mask = False
         mask_shape: tuple[int, ...] | None = None
         mask_dtype: torch.dtype | None = None
         if env_flag("HALO_CPU_PRECHECK_ATTENTION_MASK", True) and isinstance(inputs, Mapping):
             mask = inputs.get("attention_mask")
-            if isinstance(mask, torch.Tensor) and mask.device.type == "cpu" and mask.ndim == 2 and mask.numel() > 0:
-                all_ones_mask = bool(mask.all()) if mask.dtype == torch.bool else bool((mask == 1).all())
-                if all_ones_mask:
-                    mask_shape = tuple(mask.shape)
-                    mask_dtype = mask.dtype
-        prepared = super()._prepare_inputs(inputs)
-        if all_ones_mask and isinstance(prepared, Mapping):
-            gpu_mask = prepared.get("attention_mask")
             if (
-                isinstance(gpu_mask, torch.Tensor)
-                and not gpu_mask.is_inference()
-                and tuple(gpu_mask.shape) == mask_shape
-                and gpu_mask.dtype == mask_dtype
+                isinstance(mask, torch.Tensor)
+                and mask.ndim == 2
+                and mask.numel() > 0
+                and (
+                    (not mask.is_inference() and getattr(mask, ALL_ONES_MASK_VERSION_ATTR, None) == mask._version)
+                    or _is_cpu_all_ones_2d_mask(mask)
+                )
             ):
-                setattr(gpu_mask, ALL_ONES_MASK_VERSION_ATTR, gpu_mask._version)
+                all_ones_mask = True
+                mask_shape = tuple(mask.shape)
+                mask_dtype = mask.dtype
+        prepared = super()._prepare_inputs(inputs)
+        if all_ones_mask:
+            _stamp_all_ones_mask(prepared, mask_shape, mask_dtype)
         return prepared
 
     def training_step(self, model, inputs, num_items_in_batch=None):

@@ -144,6 +144,7 @@ def _place_kernel(
     E_PAD: tl.constexpr,
     LANE_BITS: tl.constexpr,
     HAS_ACTIVE_ROWS: tl.constexpr = False,
+    SORTED_INV_MAP: tl.constexpr = True,
 ):
     pid = tl.program_id(0).to(tl.int64)
     if HAS_ACTIVE_ROWS:
@@ -161,16 +162,24 @@ def _place_kernel(
     shift = tl.load(shift_ptr + pid * E_PAD + s_key, mask=s_local, other=0).to(tl.int64)
     s_dest = tl.where(s_local, shift + lane, n_valid)
     s_row = pid * ROWS + s_lane // K_PAD
-    s_slot = s_row * TOP_K + s_lane % K_PAD
+    s_slot_in_row = s_lane % K_PAD
+    s_slot = s_row * TOP_K + s_slot_in_row
     tl.store(sorted_token_ptr + s_dest, s_row, mask=s_local)
     tl.store(sorted_weight_ptr + s_dest, tl.load(weights_ptr + s_slot, mask=s_local), mask=s_local)
     tl.store(sorted_expert_ptr + s_dest, s_key, mask=s_local)
-    # Back in slot order by a sort on the lane (every lane distinct), then each row's sorted positions ascending, its
-    # non-local slots last as the sentinel n_valid.
-    dest = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
-    tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
-    row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
-    tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
+    if SORTED_INV_MAP:
+        # Back in slot order by a sort on the lane (every lane distinct), then each row's sorted positions ascending, its
+        # non-local slots last as the sentinel n_valid.
+        dest = tl.sort((s_lane << 32) | s_dest) - (lane.to(tl.int64) << 32)
+        tl.store(dest_ptr + slot, dest.to(tl.int32), mask=exists)
+        row_dest = tl.sort(tl.reshape(dest, ROWS, K_PAD), dim=1)
+        tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
+    else:
+        # Fast direct scatter: skips both the 1024-elem inverse sort and per-row inv_map sort.
+        # ``dest`` is bit-identical; ``inv_map`` holds the same per-row destinations + sentinels in original top_k order.
+        s_exists = (s_row < n_rows) & (s_slot_in_row < TOP_K)
+        tl.store(dest_ptr + s_slot, s_dest.to(tl.int32), mask=s_exists)
+        tl.store(inv_map_ptr + s_slot, s_dest, mask=s_exists)
 
 
 @triton.jit(do_not_specialize=["n_slots", "n_valid"])
@@ -209,6 +218,7 @@ def counting_sort_forward_cuda(
     zero_init_token_idx: bool = True,
     out_weight_dtype: torch.dtype | None = None,
     return_active_rows: bool = False,
+    sorted_inv_map: bool = True,
 ):
     """Run the 3-launch CUDA counting sort without creating an autograd node.
 
@@ -217,7 +227,7 @@ def counting_sort_forward_cuda(
     """
     n_rows, top_k = experts.shape
     device = experts.device
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    dev_idx = device.index if device.index is not None else (torch.cuda.current_device() if device.type == "cuda" else 0)
     k_pad = triton.next_power_of_2(top_k)
     rows = _BLOCK_SLOTS // k_pad
     e_pad = triton.next_power_of_2(num_local_experts)
@@ -291,6 +301,7 @@ def counting_sort_forward_cuda(
     if not fixed_cap:
         torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
     if n_blocks > 0:
+        sorted_inv = bool(sorted_inv_map)
         fast_launch(
             _place_kernel,
             (
@@ -303,6 +314,7 @@ def counting_sort_forward_cuda(
                 e_pad,
                 _LANE_BITS,
                 track_active,
+                sorted_inv,
                 n_local_spec,
                 tensor_spec_mask(
                     (
@@ -336,6 +348,7 @@ def counting_sort_forward_cuda(
             {
                 "LANE_BITS": _LANE_BITS,
                 "HAS_ACTIVE_ROWS": track_active,
+                "SORTED_INV_MAP": sorted_inv,
                 **block,
             },
             dev_idx=dev_idx,
@@ -363,7 +376,11 @@ def counting_sort_backward_cuda(
             n_valid = sorted_grad.shape[0]
             has_active = active_rows_ptr is not None
             act_arg = active_rows_ptr if has_active else dest_c
-            dev_idx = sorted_grad.device.index if sorted_grad.device.index is not None else torch.cuda.current_device()
+            dev_idx = (
+                sorted_grad.device.index
+                if sorted_grad.device.index is not None
+                else (torch.cuda.current_device() if sorted_grad.device.type == "cuda" else 0)
+            )
             fast_launch(
                 _unsort_weights_bwd_kernel,
                 (
@@ -498,8 +515,12 @@ def sort_routing_by_expert(
     if counts is not None and len(counts) != num_local_experts:
         raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
     if experts.is_cuda:
-        return _counting_sort(experts, weights, num_local_experts, counts, allow_nonlocal=allow_nonlocal)
-    return _argsort_routing(experts, weights, num_local_experts, counts, allow_nonlocal=allow_nonlocal)
+        if allow_nonlocal:
+            return _counting_sort(experts, weights, num_local_experts, counts, allow_nonlocal=True)
+        return _counting_sort(experts, weights, num_local_experts, counts)
+    if allow_nonlocal:
+        return _argsort_routing(experts, weights, num_local_experts, counts, allow_nonlocal=True)
+    return _argsort_routing(experts, weights, num_local_experts, counts)
 
 
 def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.device) -> None:

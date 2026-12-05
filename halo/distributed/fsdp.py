@@ -224,15 +224,18 @@ def _layer_units(
     layers_per_unit: int,
     calls: Sequence[int] | None = None,
     first_unit_layers: int | None = None,
+    max_unit_bytes: int = 0,
 ) -> list[list[int]]:
     """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit (or ``first_unit_layers`` for unit 0
-    when set, trimming the cold-start all-gather and end-of-backward reduce-scatter stalls). A layer whose trainable
-    dtype (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per
-    group, and so does a layer called a different number of times per forward (``calls``, a looped model's loop bound):
+    when set, trimming the cold-start all-gather and end-of-backward reduce-scatter stalls) and optionally capped by
+    ``max_unit_bytes`` of trainable parameters (keeping at least 1 layer per unit). A layer whose trainable dtype
+    (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group,
+    and so does a layer called a different number of times per forward (``calls``, a looped model's loop bound):
     the unit's hooks gather at its first layer and reduce after its last, which a layer called alone between them would
     skip."""
     units: list[list[int]] = []
     unit_dtypes: set[torch.dtype] = set()
+    unit_bytes = 0
     first_cap = (
         first_unit_layers
         if (first_unit_layers is not None and 0 < first_unit_layers < layers_per_unit)
@@ -240,17 +243,22 @@ def _layer_units(
     )
     for index, layer in enumerate(layers):
         in_split = IdentityParamSet(p for module in splits[index] for p in module.parameters())
-        dtypes = {
-            p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
-        }
+        layer_params = [
+            p for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
+        ]
+        dtypes = {p.dtype for p in layer_params}
+        layer_bytes = sum(p.numel() * p.element_size() for p in layer_params) if max_unit_bytes > 0 else 0
         same_calls = calls is None or not units or calls[units[-1][0]] == calls[index]
         unit_cap = first_cap if len(units) == 1 else layers_per_unit
-        if units and len(units[-1]) < unit_cap and len(unit_dtypes | dtypes) <= 1 and same_calls:
+        fits_bytes = max_unit_bytes <= 0 or (unit_bytes + layer_bytes <= max_unit_bytes)
+        if units and len(units[-1]) < unit_cap and len(unit_dtypes | dtypes) <= 1 and same_calls and fits_bytes:
             units[-1].append(index)
             unit_dtypes |= dtypes
+            unit_bytes += layer_bytes
         else:
             units.append([index])
             unit_dtypes = dtypes
+            unit_bytes = layer_bytes
     return units
 
 
@@ -812,10 +820,14 @@ def _attach_post_backward_hook_to_output(group: FSDPParamGroup, output: Any) -> 
     return output
 
 
-def _install_lm_head_backbone_hook(embed_backbone: nn.Module, lm_head: nn.Module) -> None:
-    """Unshard ``lm_head`` and register its post-backward hook on ``embed_backbone``'s output so Liger FLCE
-    (``skip_logits=True``, which reads ``lm_head.weight`` without calling ``lm_head(...)``) sees unsharded weights
-    and triggers ``lm_head.post_backward()`` right after FLCE backward instead of at the root callback."""
+def _install_lm_head_backbone_hook(
+    embed_backbone: nn.Module, lm_head: nn.Module, *, defer_post_backward: bool = False
+) -> None:
+    """Unshard ``lm_head`` and optionally register its post-backward hook on ``embed_backbone``'s output so Liger FLCE
+    (``skip_logits=True``, which reads ``lm_head.weight`` without calling ``lm_head(...)``) sees unsharded weights.
+    When ``defer_post_backward=True`` (ZeRO-2 default), the post-backward ``ReduceScatter`` is deferred to FSDP2's
+    end-of-backward final callback (and ``complete_fsdp2_post_backward``) instead of firing right after FLCE backward,
+    preventing ``lm_head``'s large ``ReduceScatter`` from colliding with top-layer DeepEP collectives."""
 
     @disable_if_config_true
     def _after_backbone_forward(_module: nn.Module, _args: tuple, output: Any) -> Any:
@@ -832,7 +844,8 @@ def _install_lm_head_backbone_hook(embed_backbone: nn.Module, lm_head: nn.Module
             with lm_group.use_training_state(TrainingState.FORWARD):
                 lm_group.wait_for_unshard()
         if (
-            torch.is_grad_enabled()
+            not defer_post_backward
+            and torch.is_grad_enabled()
             and not is_bw()
             and lm_group.reduce_grads
             and lm_group._training_state != TrainingState.POST_BACKWARD
@@ -841,6 +854,52 @@ def _install_lm_head_backbone_hook(embed_backbone: nn.Module, lm_head: nn.Module
         return output
 
     embed_backbone.register_forward_hook(_after_backbone_forward)
+
+
+def _defer_lm_head_post_backward(lm_head: nn.Module) -> None:
+    """Suppress mid-backward post-backward hook registration on ``lm_head``'s ``FSDPParamGroup`` so its
+    ``ReduceScatter`` runs in FSDP2's end-of-backward final callback (and ``complete_fsdp2_post_backward``) after all
+    decoder/MoE layers finish backward. Only safe under ZeRO-2 (``reshard_after_forward=False``), where ``lm_head``
+    stays unsharded from forward through backward."""
+    if not isinstance(lm_head, FSDPModule):
+        return
+    lm_group = lm_head._get_fsdp_state()._fsdp_param_group
+    if lm_group is None or getattr(lm_group, "_halo_defer_post_backward", False):
+        return
+    lm_group._halo_defer_post_backward = True
+
+    def _skip_mid_backward_hook(args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+        return args, kwargs
+
+    lm_group._register_post_backward_hook = _skip_mid_backward_hook
+
+
+def _install_root_prefetch_hook_if_paramless(root: nn.Module) -> None:
+    """Trigger forward prefetch on a param-less FSDP2 root module (e.g. untied ``lm_head`` and ``embed_backbone``
+    sharded separately, leaving ``root._get_fsdp_state()._fsdp_param_group is None``) right after FSDP2's
+    ``_root_pre_forward`` completes lazy init, in case PyTorch's ``FSDPState._pre_forward`` skips
+    ``_states_to_forward_prefetch`` when the root owns no parameters."""
+    if not isinstance(root, FSDPModule):
+        return
+    state = root._get_fsdp_state()
+    if state._fsdp_param_group is not None or getattr(state, "_halo_root_prefetch_hook", False):
+        return
+    state._halo_root_prefetch_hook = True
+
+    @disable_if_config_true
+    def _root_prefetch(_module: nn.Module, _args: tuple, _kwargs: dict) -> None:
+        if is_bw():
+            return
+        for target_state in state._states_to_forward_prefetch:
+            target_group = getattr(target_state, "_fsdp_param_group", None)
+            if (
+                target_group is not None
+                and not target_group.is_unsharded
+                and target_group._all_gather_result is None
+            ):
+                FSDPParamGroup._prefetch_unshard(target_group, "forward")
+
+    root.register_forward_pre_hook(_root_prefetch, prepend=False, with_kwargs=True)
 
 
 def apply_fsdp2_per_layer(
@@ -908,6 +967,11 @@ def apply_fsdp2_per_layer(
             if (device_type == "cuda" and not reshard_after_forward and per_unit >= 12 and len(trunk) > 12)
             else None
         )
+        max_unit_bytes = (
+            env_non_negative_int("HALO_FSDP_MAX_UNIT_BYTES", 4 * (1024**3))
+            if (device_type == "cuda" and not reshard_after_forward and layers_per_unit is None)
+            else 0
+        )
         units = _layer_units(
             trunk,
             splits,
@@ -915,6 +979,7 @@ def apply_fsdp2_per_layer(
             per_unit,
             [layer_calls.get(id(layer), 1) for layer in trunk],
             first_unit_layers=first_unit_layers,
+            max_unit_bytes=max_unit_bytes,
         )
         if head is not None:
             units.append([len(trunk)])
@@ -950,7 +1015,10 @@ def apply_fsdp2_per_layer(
                 sharded += 1
                 if explicit_prefetch and unit_roots:
                     _set_forward_prefetch(unit_roots[-1], [lm_head], async_prefetch=async_prefetch)
-                _install_lm_head_backbone_hook(embed_backbone, lm_head)
+                defer_lm_head_rs = not reshard_after_forward and env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", False)
+                _install_lm_head_backbone_hook(embed_backbone, lm_head, defer_post_backward=defer_lm_head_rs)
+                if defer_lm_head_rs:
+                    _defer_lm_head_post_backward(lm_head)
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "
@@ -961,6 +1029,22 @@ def apply_fsdp2_per_layer(
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
+        if (
+            layers is not None
+            and explicit_prefetch
+            and unit_roots
+            and model is not embed_backbone
+            and env_flag("HALO_FSDP_PREFETCH_FIRST_UNIT", True)
+        ):
+            root_targets: list[nn.Module] = []
+            if (
+                isinstance(embed_backbone, FSDPModule)
+                and embed_backbone._get_fsdp_state()._fsdp_param_group is not None
+            ):
+                root_targets.append(embed_backbone)
+            root_targets.append(unit_roots[0])
+            _set_forward_prefetch(model, root_targets, async_prefetch=async_prefetch)
+            _install_root_prefetch_hook_if_paramless(model)
 
     if device_type == "cuda" and env_flag("HALO_FSDP_ASYNC_REDUCE_SCATTER", True):
         for group in fsdp2_param_groups(model):
