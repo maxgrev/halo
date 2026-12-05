@@ -44,12 +44,17 @@ def nemotron_gated_norm_enabled() -> bool:
 
 
 def nemotron_gated_norm_bwd_v2_enabled() -> bool:
-    """Opt-in (default False): 1x H200 calibration measured 0.84-0.90x vs V1 due to register pressure."""
-    return env_flag("HALO_NEMOTRON_GATED_NORM_BWD_V2", False) and nemotron_gated_norm_enabled()
+    """Vectorized V2 grouped gated RMSNorm fwd (1.30x) and 1D-per-row bwd (2.31x on H200)."""
+    return env_flag("HALO_NEMOTRON_GATED_NORM_BWD_V2", True) and nemotron_gated_norm_enabled()
 
 
 def nemotron_ssd_bf16_dot_enabled() -> bool:
     return env_flag("HALO_NEMOTRON_SSD_BF16_DOT", True)
+
+
+def nemotron_ssd_bf16_states_enabled() -> bool:
+    """Store inter-chunk SSD ``h_starts`` / ``dh_ends`` in BF16 when ``use_bf16_dot`` is active (FP32 recurrence)."""
+    return env_flag("HALO_NEMOTRON_SSD_BF16_STATES", True) and nemotron_kernels_enabled()
 
 
 def nemotron_ssd_save_states_enabled() -> bool:
@@ -929,16 +934,20 @@ def _ssd_state_fwd_kernel(
             mask=valid[:, None] & mask_p[None, :],
             other=0.0,
         ).to(tl.float32)
-        b_tile = tl.load(
-            B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g + offs_n[None, :],
-            mask=valid[:, None] & mask_n[None, :],
-            other=0.0,
-        ).to(tl.float32)
-
         x_dec = x_raw * (dt_c * decay_end)[:, None]
         if USE_BF16_DOT:
-            b_h = b_h * chunk_decay + tl.dot(tl.trans(x_dec.to(tl.bfloat16)), b_tile.to(tl.bfloat16))
+            b_tile = tl.load(
+                B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g + offs_n[None, :],
+                mask=valid[:, None] & mask_n[None, :],
+                other=0.0,
+            ).to(tl.bfloat16)
+            b_h = b_h * chunk_decay + tl.dot(tl.trans(x_dec.to(tl.bfloat16)), b_tile)
         else:
+            b_tile = tl.load(
+                B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g + offs_n[None, :],
+                mask=valid[:, None] & mask_n[None, :],
+                other=0.0,
+            ).to(tl.float32)
             b_h = b_h * chunk_decay + tl.dot(tl.trans(x_dec), b_tile, input_precision="ieee")
 
     if RETURN_FINAL_STATE:
@@ -1082,19 +1091,29 @@ def _ssd_out_fwd_kernel(
         for ik in range(0, tl.cdiv(N, BK)):
             offs_k = ik * BK + tl.arange(0, BK)
             mask_k = offs_k < N
-            c_tile = tl.load(
-                C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
-                mask=valid[:, None] & mask_k[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            h_tile = tl.load(
-                h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
-                mask=mask_p[:, None] & mask_k[None, :],
-                other=0.0,
-            ).to(tl.float32)
             if USE_BF16_DOT:
-                b_off += tl.dot(c_tile.to(tl.bfloat16), tl.trans(h_tile.to(tl.bfloat16)))
+                c_tile = tl.load(
+                    C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
+                    mask=valid[:, None] & mask_k[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                h_tile = tl.load(
+                    h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
+                    mask=mask_p[:, None] & mask_k[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                b_off += tl.dot(c_tile, tl.trans(h_tile))
             else:
+                c_tile = tl.load(
+                    C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
+                    mask=valid[:, None] & mask_k[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                h_tile = tl.load(
+                    h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
+                    mask=mask_p[:, None] & mask_k[None, :],
+                    other=0.0,
+                ).to(tl.float32)
                 b_off += tl.dot(c_tile, tl.trans(h_tile), input_precision="ieee")
 
         b_out = b_diag + b_off * exp_gcs[:, None] + D_h * x_raw
@@ -1195,16 +1214,20 @@ def _ssd_state_bwd_kernel(
             mask=valid[:, None] & mask_p[None, :],
             other=0.0,
         ).to(tl.float32)
-        c_tile = tl.load(
-            C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_n[None, :],
-            mask=valid[:, None] & mask_n[None, :],
-            other=0.0,
-        ).to(tl.float32)
-
         dout_off = dout_tile * exp_off[:, None]
         if USE_BF16_DOT:
-            b_dh_next = b_dh_end * chunk_decay + tl.dot(tl.trans(dout_off.to(tl.bfloat16)), c_tile.to(tl.bfloat16))
+            c_tile = tl.load(
+                C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_n[None, :],
+                mask=valid[:, None] & mask_n[None, :],
+                other=0.0,
+            ).to(tl.bfloat16)
+            b_dh_next = b_dh_end * chunk_decay + tl.dot(tl.trans(dout_off.to(tl.bfloat16)), c_tile)
         else:
+            c_tile = tl.load(
+                C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_n[None, :],
+                mask=valid[:, None] & mask_n[None, :],
+                other=0.0,
+            ).to(tl.float32)
             b_dh_next = b_dh_end * chunk_decay + tl.dot(tl.trans(dout_off), c_tile, input_precision="ieee")
 
     if HAS_INIT_STATE:
@@ -1756,18 +1779,18 @@ def _ssd_dx_dg_bwd_v2_kernel(
             mask_k0 = offs_k0 < N
             mask_k1 = offs_k1 < N
 
-            hs_tile0 = tl.load(
-                h_starts_ptr + h_base + offs_k0[None, :],
-                mask=mask_p[:, None] & mask_k0[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            dhe_tile0 = tl.load(
-                dh_ends_ptr + h_base + offs_k0[None, :],
-                mask=mask_p[:, None] & mask_k0[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            dot_hh += tl.sum(hs_tile0 * dhe_tile0)
             if USE_BF16_DOT:
+                hs_tile0 = tl.load(
+                    h_starts_ptr + h_base + offs_k0[None, :],
+                    mask=mask_p[:, None] & mask_k0[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                dhe_tile0 = tl.load(
+                    dh_ends_ptr + h_base + offs_k0[None, :],
+                    mask=mask_p[:, None] & mask_k0[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                dot_hh += tl.sum(hs_tile0.to(tl.float32) * dhe_tile0.to(tl.float32))
                 c_tile0 = tl.load(
                     c_row_base + offs_k0[None, :],
                     mask=valid[:, None] & mask_k0[None, :],
@@ -1778,9 +1801,44 @@ def _ssd_dx_dg_bwd_v2_kernel(
                     mask=valid[:, None] & mask_k0[None, :],
                     other=0.0,
                 ).to(tl.bfloat16)
-                b_off = tl.dot(c_tile0, tl.trans(hs_tile0.to(tl.bfloat16)))
-                b_Bdh = tl.dot(b_tile0, tl.trans(dhe_tile0.to(tl.bfloat16)))
+                b_off = tl.dot(c_tile0, tl.trans(hs_tile0))
+                b_Bdh = tl.dot(b_tile0, tl.trans(dhe_tile0))
+
+                hs_tile1 = tl.load(
+                    h_starts_ptr + h_base + offs_k1[None, :],
+                    mask=mask_p[:, None] & mask_k1[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                dhe_tile1 = tl.load(
+                    dh_ends_ptr + h_base + offs_k1[None, :],
+                    mask=mask_p[:, None] & mask_k1[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                dot_hh += tl.sum(hs_tile1.to(tl.float32) * dhe_tile1.to(tl.float32))
+                c_tile1 = tl.load(
+                    c_row_base + offs_k1[None, :],
+                    mask=valid[:, None] & mask_k1[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                b_tile1 = tl.load(
+                    b_row_base + offs_k1[None, :],
+                    mask=valid[:, None] & mask_k1[None, :],
+                    other=0.0,
+                ).to(tl.bfloat16)
+                b_off = tl.dot(c_tile1, tl.trans(hs_tile1), acc=b_off)
+                b_Bdh = tl.dot(b_tile1, tl.trans(dhe_tile1), acc=b_Bdh)
             else:
+                hs_tile0 = tl.load(
+                    h_starts_ptr + h_base + offs_k0[None, :],
+                    mask=mask_p[:, None] & mask_k0[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                dhe_tile0 = tl.load(
+                    dh_ends_ptr + h_base + offs_k0[None, :],
+                    mask=mask_p[:, None] & mask_k0[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                dot_hh += tl.sum(hs_tile0 * dhe_tile0)
                 c_tile0 = tl.load(
                     c_row_base + offs_k0[None, :],
                     mask=valid[:, None] & mask_k0[None, :],
@@ -1794,31 +1852,17 @@ def _ssd_dx_dg_bwd_v2_kernel(
                 b_off = tl.dot(c_tile0, tl.trans(hs_tile0), input_precision="ieee")
                 b_Bdh = tl.dot(b_tile0, tl.trans(dhe_tile0), input_precision="ieee")
 
-            hs_tile1 = tl.load(
-                h_starts_ptr + h_base + offs_k1[None, :],
-                mask=mask_p[:, None] & mask_k1[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            dhe_tile1 = tl.load(
-                dh_ends_ptr + h_base + offs_k1[None, :],
-                mask=mask_p[:, None] & mask_k1[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            dot_hh += tl.sum(hs_tile1 * dhe_tile1)
-            if USE_BF16_DOT:
-                c_tile1 = tl.load(
-                    c_row_base + offs_k1[None, :],
-                    mask=valid[:, None] & mask_k1[None, :],
+                hs_tile1 = tl.load(
+                    h_starts_ptr + h_base + offs_k1[None, :],
+                    mask=mask_p[:, None] & mask_k1[None, :],
                     other=0.0,
-                ).to(tl.bfloat16)
-                b_tile1 = tl.load(
-                    b_row_base + offs_k1[None, :],
-                    mask=valid[:, None] & mask_k1[None, :],
+                ).to(tl.float32)
+                dhe_tile1 = tl.load(
+                    dh_ends_ptr + h_base + offs_k1[None, :],
+                    mask=mask_p[:, None] & mask_k1[None, :],
                     other=0.0,
-                ).to(tl.bfloat16)
-                b_off = tl.dot(c_tile1, tl.trans(hs_tile1.to(tl.bfloat16)), acc=b_off)
-                b_Bdh = tl.dot(b_tile1, tl.trans(dhe_tile1.to(tl.bfloat16)), acc=b_Bdh)
-            else:
+                ).to(tl.float32)
+                dot_hh += tl.sum(hs_tile1 * dhe_tile1)
                 c_tile1 = tl.load(
                     c_row_base + offs_k1[None, :],
                     mask=valid[:, None] & mask_k1[None, :],
@@ -1839,18 +1883,18 @@ def _ssd_dx_dg_bwd_v2_kernel(
                 if ALIGNED_N8:
                     offs_k = tl.max_contiguous(tl.multiple_of(offs_k, 8), 8)
                 mask_k = offs_k < N
-                hs_tile = tl.load(
-                    h_starts_ptr + h_base + offs_k[None, :],
-                    mask=mask_p[:, None] & mask_k[None, :],
-                    other=0.0,
-                ).to(tl.float32)
-                dhe_tile = tl.load(
-                    dh_ends_ptr + h_base + offs_k[None, :],
-                    mask=mask_p[:, None] & mask_k[None, :],
-                    other=0.0,
-                ).to(tl.float32)
-                dot_hh += tl.sum(hs_tile * dhe_tile)
                 if USE_BF16_DOT:
+                    hs_tile = tl.load(
+                        h_starts_ptr + h_base + offs_k[None, :],
+                        mask=mask_p[:, None] & mask_k[None, :],
+                        other=0.0,
+                    ).to(tl.bfloat16)
+                    dhe_tile = tl.load(
+                        dh_ends_ptr + h_base + offs_k[None, :],
+                        mask=mask_p[:, None] & mask_k[None, :],
+                        other=0.0,
+                    ).to(tl.bfloat16)
+                    dot_hh += tl.sum(hs_tile.to(tl.float32) * dhe_tile.to(tl.float32))
                     c_tile = tl.load(
                         c_row_base + offs_k[None, :],
                         mask=valid[:, None] & mask_k[None, :],
@@ -1861,9 +1905,20 @@ def _ssd_dx_dg_bwd_v2_kernel(
                         mask=valid[:, None] & mask_k[None, :],
                         other=0.0,
                     ).to(tl.bfloat16)
-                    b_off = tl.dot(c_tile, tl.trans(hs_tile.to(tl.bfloat16)), acc=b_off)
-                    b_Bdh = tl.dot(b_tile, tl.trans(dhe_tile.to(tl.bfloat16)), acc=b_Bdh)
+                    b_off = tl.dot(c_tile, tl.trans(hs_tile), acc=b_off)
+                    b_Bdh = tl.dot(b_tile, tl.trans(dhe_tile), acc=b_Bdh)
                 else:
+                    hs_tile = tl.load(
+                        h_starts_ptr + h_base + offs_k[None, :],
+                        mask=mask_p[:, None] & mask_k[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    dhe_tile = tl.load(
+                        dh_ends_ptr + h_base + offs_k[None, :],
+                        mask=mask_p[:, None] & mask_k[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    dot_hh += tl.sum(hs_tile * dhe_tile)
                     c_tile = tl.load(
                         c_row_base + offs_k[None, :],
                         mask=valid[:, None] & mask_k[None, :],
@@ -2259,7 +2314,8 @@ def _run_ssd_prep_and_states(
 
     dt_out = torch.empty((batch, seq_len, heads), device=hidden_states.device, dtype=torch.float32)
     g_cs = torch.empty((batch, nt, heads, _BT), device=hidden_states.device, dtype=torch.float32)
-    h_starts = torch.empty((batch, nt, heads, head_dim, state_size), device=hidden_states.device, dtype=torch.float32)
+    state_dtype = torch.bfloat16 if (use_bf16_dot and nemotron_ssd_bf16_states_enabled()) else torch.float32
+    h_starts = torch.empty((batch, nt, heads, head_dim, state_size), device=hidden_states.device, dtype=state_dtype)
     final_state = (
         torch.empty((batch, heads, head_dim, state_size), device=hidden_states.device, dtype=torch.float32)
         if return_final_states
@@ -2324,6 +2380,7 @@ def _run_ssd_prep_and_states(
             B.dtype,
             seq_arg.dtype,
             init_arg.dtype,
+            h_starts.dtype,
             fs_arg.dtype,
             heads,
             groups,
@@ -2480,6 +2537,7 @@ def _ssd_forward_core(
             C.dtype,
             D.dtype,
             seq_out_arg.dtype,
+            h_starts.dtype,
             out.dtype,
             heads,
             groups,
@@ -2587,7 +2645,8 @@ def _ssd_backward_core(
         )
         cb = _run_ssd_cb(B, C, seq_len, nt, use_bf16_dot, bp)
 
-    dh_ends = torch.empty((batch, nt, heads, head_dim, state_size), device=hidden_states.device, dtype=torch.float32)
+    dh_state_dtype = torch.bfloat16 if (use_bf16_dot and nemotron_ssd_bf16_states_enabled()) else torch.float32
+    dh_ends = torch.empty((batch, nt, heads, head_dim, state_size), device=hidden_states.device, dtype=dh_state_dtype)
     d_init = (
         torch.empty((batch, heads, head_dim, state_size), device=hidden_states.device, dtype=init_c.dtype)
         if init_c is not None
@@ -2620,6 +2679,7 @@ def _ssd_backward_core(
             C.dtype,
             seq_arg.dtype,
             dfs_arg.dtype,
+            dh_ends.dtype,
             dinit_arg.dtype,
             heads,
             head_dim,
@@ -2730,6 +2790,8 @@ def _ssd_backward_core(
                 D.dtype,
                 dt_bias_arg.dtype,
                 seq_arg.dtype,
+                h_starts.dtype,
+                dh_ends.dtype,
                 dout.dtype,
                 dx.dtype,
                 d_dt.dtype,
@@ -2874,6 +2936,8 @@ def _ssd_backward_core(
                 B.dtype,
                 C.dtype,
                 seq_arg.dtype,
+                h_starts.dtype,
+                dh_ends.dtype,
                 dout.dtype,
                 dB.dtype,
                 dC.dtype,

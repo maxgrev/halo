@@ -451,10 +451,15 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         su_w = shared_up_w.to(output_dtype)
         sd_w = shared_down_w.to(output_dtype)
 
-        # Window B1: launch 48-SM DeepEP combine_backward FIRST, overlap SharedMLP BWD Part 1 on current_stream.
+        # Window B1: launch 48-SM DeepEP combine_backward FIRST, overlap SharedMLP BWD on current_stream.
+        # When defer_dw_up is enabled (default), run ALL of SharedMLP BWD in Window B1 (freeing h_2d before routed
+        # expert backward) and run routed expert dW_up in Window B2 concurrent with dispatch_backward_async.
+        defer_dw_up = env_flag("HALO_NEMOTRON_ASYNC_MOE_DEFER_DW_UP", True)
         grad_unperm, combine_bwd_evt = ctx.backend.combine_backward_async(grad_out_wire, ctx.handle)
 
         grad_shared_down_w = None
+        grad_shared_up_w = None
+        grad_flat_shared = None
         grad_a = None
         h_2d = None
         with combine_bwd_evt(release_handle=True):
@@ -467,10 +472,27 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
                     a_2d = _relu2_fwd(h_2d)
                     grad_shared_down_w = torch.mm(grad_out_c.t(), a_2d)
                     del a_2d
-                if (not ctx.recompute_shared_h) and (needs_flat or needs_shared_up):
+                if defer_dw_up:
+                    if needs_flat or needs_shared_up:
+                        grad_a = torch.mm(grad_out_c, sd_w)
+                        grad_h = _relu2_bwd(h_2d, grad_a)
+                        del grad_a, h_2d
+                        grad_a = None
+                        h_2d = None
+                        if needs_shared_up:
+                            grad_shared_up_w = torch.mm(grad_h.t(), flat_c)
+                        if needs_flat:
+                            grad_flat_shared = torch.mm(grad_h, su_w)
+                        del grad_h
+                    elif h_2d is not None:
+                        del h_2d
+                        h_2d = None
+                elif (not ctx.recompute_shared_h) and (needs_flat or needs_shared_up):
                     grad_a = torch.mm(grad_out_c, sd_w)
 
         del grad_out_wire
+        if defer_dw_up:
+            del grad_out_c, flat_c
 
         # Local routed expert backward
         n_sorted = sorted_token_idx.shape[0]
@@ -478,6 +500,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         grad_up = None
         grad_down = None
         grad_recv_w = None
+        defer_up_args = None
 
         if needs_routed_any:
             dev_idx = grad_out.device.index if grad_out.device.index is not None else torch.cuda.current_device()
@@ -626,14 +649,21 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
                     )
                 del gw_f32
                 if needs_routed_up_stage:
-                    grad_sorted, grad_up = grouped_mm_grads(
-                        st_c,
-                        up_w_c,
-                        grad_up_out if grad_up_out.dtype == output_dtype else grad_up_out.to(output_dtype),
-                        offs,
-                        needs_flat,
-                        needs_up,
-                    )
+                    grad_up_out_c = grad_up_out if grad_up_out.dtype == output_dtype else grad_up_out.to(output_dtype)
+                    if defer_dw_up and needs_up:
+                        if needs_flat:
+                            grad_sorted, _ = grouped_mm_grads(st_c, up_w_c, grad_up_out_c, offs, True, False)
+                        defer_up_args = (st_c, up_w_c, grad_up_out_c)
+                    else:
+                        grad_sorted, grad_up = grouped_mm_grads(
+                            st_c,
+                            up_w_c,
+                            grad_up_out_c,
+                            offs,
+                            needs_flat,
+                            needs_up,
+                        )
+                        del grad_up_out_c
                 del grad_up_out
 
             if needs_flat and grad_sorted is not None:
@@ -650,27 +680,29 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             del grad_unperm
             grad_recv_x = torch.zeros((inv_map.shape[0], hidden), device=flat.device, dtype=ctx.input_dtype)
 
-        # Window B2: launch 48-SM DeepEP dispatch_backward FIRST, overlap SharedMLP BWD Part 2 on current_stream.
+        # Window B2: launch 48-SM DeepEP dispatch_backward FIRST, overlap routed dW_up (or SharedMLP Part 2) on current_stream.
         grad_recv_x_wire = _prepare_wire_input(grad_recv_x.to(ctx.input_dtype), ctx.backend)
         grad_flat_routed, grad_weights, dispatch_bwd_evt = ctx.backend.dispatch_backward_async(
             grad_recv_x_wire, grad_recv_w, ctx.handle
         )
 
-        grad_shared_up_w = None
-        grad_flat_shared = None
         with dispatch_bwd_evt(release_handle=True):
-            if needs_flat or needs_shared_up:
-                if grad_a is None:
-                    grad_a = torch.mm(grad_out_c, sd_w)
-                grad_h = _relu2_bwd(h_2d, grad_a)
-                del grad_a, h_2d
-                if needs_shared_up:
-                    grad_shared_up_w = torch.mm(grad_h.t(), flat_c)
-                if needs_flat:
-                    grad_flat_shared = torch.mm(grad_h, su_w)
-                del grad_h
-            elif h_2d is not None:
-                del h_2d
+            if defer_up_args is not None:
+                _, grad_up = grouped_mm_grads(defer_up_args[0], defer_up_args[1], defer_up_args[2], offs, False, True)
+                defer_up_args = None
+            if not defer_dw_up:
+                if needs_flat or needs_shared_up:
+                    if grad_a is None:
+                        grad_a = torch.mm(grad_out_c, sd_w)
+                    grad_h = _relu2_bwd(h_2d, grad_a)
+                    del grad_a, h_2d
+                    if needs_shared_up:
+                        grad_shared_up_w = torch.mm(grad_h.t(), flat_c)
+                    if needs_flat:
+                        grad_flat_shared = torch.mm(grad_h, su_w)
+                    del grad_h
+                elif h_2d is not None:
+                    del h_2d
 
         del grad_recv_x_wire, grad_recv_x, grad_recv_w
 

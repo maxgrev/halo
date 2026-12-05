@@ -1083,5 +1083,27 @@ def test_wave5f11_real_nemotron_model_fused_mamba_memopt_and_direct_gc(monkeypat
     assert "fused_flag" in miss_logs[0]
 
 
+def test_wave5f2_ssd_bf16_states_and_gated_norm_v2_flags():
+    """Wave 5F.2: verify BF16 SSD states and V2 gated norm default True with clean kill switches."""
+    from halo.kernels.nemotron_ssd import nemotron_gated_norm_bwd_v2_enabled, nemotron_ssd_bf16_states_enabled
+
+    with (
+        env_pinned("HALO_NEMOTRON_KERNELS", ""),
+        env_pinned("HALO_NEMOTRON_SSD_BF16_STATES", ""),
+        env_pinned("HALO_NEMOTRON_GATED_NORM_BWD_V2", ""),
+        env_pinned("HALO_NEMOTRON_GATED_NORM", ""),
+    ):
+        assert nemotron_ssd_bf16_states_enabled() is True
+        assert nemotron_gated_norm_bwd_v2_enabled() is True
+
+    with env_pinned("HALO_NEMOTRON_SSD_BF16_STATES", "0"):
+        assert nemotron_ssd_bf16_states_enabled() is False
+    with env_pinned("HALO_NEMOTRON_GATED_NORM_BWD_V2", "0"):
+        assert nemotron_gated_norm_bwd_v2_enabled() is False
+    with env_pinned("HALO_NEMOTRON_KERNELS", "0"):
+        assert nemotron_ssd_bf16_states_enabled() is False
+        assert nemotron_gated_norm_bwd_v2_enabled() is False
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
