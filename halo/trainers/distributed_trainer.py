@@ -931,7 +931,36 @@ class DistributedTrainerMixin(
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()
         self._register_fsdp2_post_step_prefetch_hook()
+        self._install_fast_zero_grad()
         return self.optimizer
+
+    def _install_fast_zero_grad(self) -> None:
+        """Cache the flat parameter tuple on frozen-base / PEFT models so per-step ``model.zero_grad()`` avoids
+        recursively walking thousands of ``nn.Module`` dicts in Python."""
+        if not env_flag("HALO_FAST_ZERO_GRAD", True):
+            return
+        model = self.model
+        if model is None or getattr(model, "_halo_fast_zero_grad_installed", False):
+            return
+        all_params = tuple(model.parameters())
+        if not all_params or all(p.requires_grad for p in all_params):
+            return
+
+        def _fast_zero_grad(set_to_none: bool = True) -> None:
+            for p in all_params:
+                grad = p.grad
+                if grad is not None:
+                    if set_to_none:
+                        p.grad = None
+                    else:
+                        if grad.grad_fn is not None:
+                            grad.detach_()
+                        else:
+                            grad.requires_grad_(False)
+                        grad.zero_()
+
+        model.zero_grad = _fast_zero_grad  # type: ignore[method-assign]
+        model._halo_fast_zero_grad_installed = True
 
     def cleanup_ep(self):
         """COLLECTIVE. Destroy the DeepEP buffers; call when done with the trainer, before GC tears down the CUDA

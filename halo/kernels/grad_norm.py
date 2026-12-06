@@ -8,6 +8,10 @@ single device-resident 0-dim scalar with zero host synchronizations.
 
 from __future__ import annotations
 
+import array
+import threading
+from collections import defaultdict
+
 import torch
 
 from halo.env import env_flag
@@ -103,15 +107,64 @@ if _HAS_TRITON:
         tl.atomic_add(out_sq_ptr, prog_sq, sem="relaxed")
 
 
+class _PinnedSlot:
+    __slots__ = ("buf", "event", "used")
+
+    def __init__(self, buf: torch.Tensor) -> None:
+        self.buf = buf
+        self.event = torch.cuda.Event()
+        self.used = False
+
+
+_PINNED_POOL_CAP = 32
+_PINNED_POOL_LOCK = threading.Lock()
+_PINNED_POOL: dict[int | None, list[_PinnedSlot]] = defaultdict(list)
+_INDEX_TABLE_CACHE_CAP = 64
+_INDEX_TABLE_CACHE: dict[tuple, tuple[torch.Tensor, int]] = {}
+
+
+def _stage_index_to_device(cpu_tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Copy a small int64 index table to ``device`` asynchronously using a stream-safe pinned staging ring."""
+    if device.type != "cuda":
+        return cpu_tensor.to(device)
+    numel = cpu_tensor.numel()
+    min_cap = 3 * _MAX_TENSORS_PER_LAUNCH
+    if numel > min_cap:
+        return cpu_tensor.pin_memory().to(device, non_blocking=True)
+    key = device.index
+    slot: _PinnedSlot | None = None
+    with _PINNED_POOL_LOCK:
+        pool = _PINNED_POOL[key]
+        for i, candidate in enumerate(pool):
+            if not candidate.used or candidate.event.query():
+                slot = pool.pop(i)
+                break
+        if slot is None:
+            if len(pool) < _PINNED_POOL_CAP:
+                slot = _PinnedSlot(torch.empty(min_cap, dtype=torch.int64, pin_memory=True))
+            else:
+                slot = pool.pop(0)
+    if slot.used and not slot.event.query():
+        slot.event.synchronize()
+    staging = slot.buf[:numel].view(cpu_tensor.shape)
+    staging.copy_(cpu_tensor)
+    gpu_tensor = staging.to(device, non_blocking=True)
+    slot.event.record(torch.cuda.current_stream(device))
+    slot.used = True
+    with _PINNED_POOL_LOCK:
+        _PINNED_POOL[key].append(slot)
+    return gpu_tensor
+
+
 def _build_index_table(chunk: list[torch.Tensor]) -> tuple[torch.Tensor, int]:
     """Build the ``[3, len(chunk)]`` int64 index table (first_program, numel, elem_offset) and total program count."""
     base_ptr = chunk[0].data_ptr()
     elem_size = chunk[0].element_size()
     per_program = _BLOCK_SIZE * _BLOCKS_PER_PROGRAM
 
-    first_programs: list[int] = []
-    numels: list[int] = []
-    offsets: list[int] = []
+    first_programs = array.array("q")
+    numels = array.array("q")
+    offsets = array.array("q")
     num_programs = 0
     for tensor in chunk:
         n = tensor.numel()
@@ -120,8 +173,29 @@ def _build_index_table(chunk: list[torch.Tensor]) -> tuple[torch.Tensor, int]:
         offsets.append((tensor.data_ptr() - base_ptr) // elem_size)
         num_programs += (n + per_program - 1) // per_program
 
-    index_table = torch.tensor([first_programs, numels, offsets], dtype=torch.int64)
+    n_u = len(chunk)
+    index_table = torch.empty((3, n_u), dtype=torch.int64)
+    index_table[0].copy_(torch.frombuffer(first_programs, dtype=torch.int64))
+    index_table[1].copy_(torch.frombuffer(numels, dtype=torch.int64))
+    index_table[2].copy_(torch.frombuffer(offsets, dtype=torch.int64))
     return index_table, num_programs
+
+
+def _build_index_table_cached(chunk: list[torch.Tensor]) -> tuple[torch.Tensor, int]:
+    elem_size = chunk[0].element_size()
+    cache_key = (
+        tuple(t.data_ptr() for t in chunk),
+        tuple(t.numel() for t in chunk),
+        elem_size,
+    )
+    cached = _INDEX_TABLE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    built = _build_index_table(chunk)
+    if len(_INDEX_TABLE_CACHE) >= _INDEX_TABLE_CACHE_CAP:
+        _INDEX_TABLE_CACHE.clear()
+    _INDEX_TABLE_CACHE[cache_key] = built
+    return built
 
 
 def _resolve_device(device: torch.device | str) -> torch.device:
@@ -163,9 +237,9 @@ def fused_local_grad_norm_sq(shards: list[torch.Tensor], *, device: torch.device
             for group in eligible_by_dtype.values():
                 for start in range(0, len(group), _MAX_TENSORS_PER_LAUNCH):
                     chunk = group[start : start + _MAX_TENSORS_PER_LAUNCH]
-                    index_table, num_programs = _build_index_table(chunk)
-                    # A pageable H2D copy synchronizes the stream; pin first for strict async launch.
-                    index_gpu = index_table.pin_memory().to(target_device, non_blocking=True)
+                    index_table, num_programs = _build_index_table_cached(chunk)
+                    # Stage through pre-allocated pinned ring (avoids per-step cudaHostRegister overhead).
+                    index_gpu = _stage_index_to_device(index_table, target_device)
                     _multi_tensor_l2_norm_sq_kernel[(num_programs,)](
                         chunk[0],
                         index_gpu,

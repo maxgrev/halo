@@ -225,8 +225,23 @@ class GradientClippingMixin:
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
+        groups = optimizer.param_groups
+        group_counts = tuple(len(g["params"]) for g in groups)
+        cached = getattr(optimizer, "_halo_group_param_ids_cache", None)
+        if cached is None or cached[0] != group_counts:
+            flat_params = tuple(p for g in groups for p in g["params"])
+            id_set = frozenset(id(p) for p in flat_params)
+            optimizer._halo_group_param_ids_cache = (group_counts, flat_params, id_set)
+        else:
+            _, flat_params, id_set = cached
+        if (
+            len(params) == len(flat_params)
+            and all(p.grad is not None for p in params)
+            and all(p.grad is not None for p in flat_params)
+        ):
+            return optimizer if {id(p) for p in params} == id_set else None
         clipped = {id(p) for p in params if p.grad is not None}
-        stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
+        stepped = {id(p) for p in flat_params if p.grad is not None}
         return optimizer if clipped == stepped else None
 
     def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:

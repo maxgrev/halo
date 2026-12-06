@@ -20,7 +20,9 @@ from halo.env import env_non_negative_int, env_positive_int
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
+    _SR_SEED_MASK,
     SR_BLOCK_SIZE,
+    _splitmix64,
     require_param_names,
     sr_param_index,
     sr_round_to_bf16,
@@ -730,6 +732,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         ready_chunks: list[list[_FusedUpdate]] = []
         fused_params = []
         sr_idx_cache = self._sr_idx_cache
+        step_mix_cache: dict[int, int] = {}
+        div_val = _DIVISIBILITY.value
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
@@ -744,7 +748,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     state["exp_avg"] = torch.zeros_like(p)
                     state["exp_avg_sq"] = torch.zeros_like(p)
                 state["step"] += 1
-                if p.grad is None:
+                grad = p.grad
+                if grad is None:
                     continue
 
                 p_pre_scale = pre_scale_val if pre_scale_ids is not None and id(p) in pre_scale_ids else None
@@ -765,12 +770,30 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     if pidx is None:
                         pidx = sr_param_index(name)
                         sr_idx_cache[name] = pidx
-                    update = _fused_update(p, name, state, group, param_idx=pidx, hparams=hp)
-                    if not update.tensors[0].numel():
+                    step_mix = step_mix_cache.get(step_n)
+                    if step_mix is None:
+                        step_mix = _splitmix64(_SR_KEY ^ step_n)
+                        step_mix_cache[step_n] = step_mix
+                    seed = _splitmix64(step_mix ^ pidx) & _SR_SEED_MASK
+                    p_local = to_local(p)
+                    g_local = to_local(grad)
+                    ea_local = to_local(state["exp_avg"])
+                    easq_local = to_local(state["exp_avg_sq"])
+                    n_el = p_local.numel()
+                    if not n_el:
                         continue
+                    tensors = (p_local, g_local, ea_local, easq_local)
+                    div = (
+                        n_el % div_val == 0,
+                        p_local.data_ptr() % div_val == 0,
+                        g_local.data_ptr() % div_val == 0,
+                        ea_local.data_ptr() % div_val == 0,
+                        easq_local.data_ptr() % div_val == 0,
+                    )
+                    update = _FusedUpdate(p, tensors, hp, seed, div)
                     launch = pending[update.group_key]
                     launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                    if len(launch) == _tensors_per_launch(p_local.device):
                         ready_chunks.append(list(launch))
                         launch.clear()
                     continue
