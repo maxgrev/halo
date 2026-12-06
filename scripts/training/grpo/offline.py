@@ -31,8 +31,10 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.env import env_flag
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
+from halo.models.attention.selection import preferred_flash_impl
 from halo.runtime.collectives import barrier
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
@@ -120,6 +122,17 @@ def main():
     requested_attn = default_padded_attn_implementation(
         model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
     )
+    # Chunked offline GRPO on Hopper packs multi-row microbatches into document-isolated varlen rows when a
+    # flash backend is active; let the loader select FlashAttention-3 instead of forcing padded SDPA.
+    if (
+        requested_attn == "sdpa"
+        and not model_config.attn_implementation
+        and offline_grpo_config.use_chunked_grpo_logprobs
+        and not parallelism_config.is_cp_mode
+        and env_flag("HALO_OFFLINE_GRPO_FLASH_ATTN", True)
+        and preferred_flash_impl() == "flash_attention_3"
+    ):
+        requested_attn = None
     model, tokenizer = load_model_and_tokenizer(
         context, offline_grpo_config, model_config, args, attn_default=requested_attn
     )

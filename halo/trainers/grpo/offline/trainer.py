@@ -44,11 +44,17 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.attention.gpt_oss_sinks import has_live_attention_sinks
+from halo.models.attention.selection import is_document_isolating_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
+from halo.models.introspection.modality import config_declares_multimodality
+from halo.models.moe.family_specs import attention_reads_row_positions
+from halo.models.segment_markers import find_unmarked_sequence_mixer
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -443,6 +449,25 @@ class OfflineGRPOTrainer(
         """TRL's ``selective_log_softmax`` keeps the logits' compute dtype; the chunked kernel (always on under CP) and
         the pipeline's last-stage loss score in fp32."""
         return not self._use_chunked_grpo_logprobs and self._pp_runner is None
+
+    def _can_pack_offline_microbatches(self, unwrapped_model) -> bool:
+        """True when multi-row offline-GRPO microbatches safely pack into one document-isolated varlen forward."""
+        if not (
+            env_flag("HALO_OFFLINE_GRPO_PACK_MICROBATCHES", True)
+            and self._use_chunked_grpo_logprobs
+            and not self.parallelism_config.is_cp_mode
+            and self._pp_runner is None
+        ):
+            return False
+        config = getattr(unwrapped_model, "config", None)
+        if config is None or config_declares_multimodality(config) or attention_reads_row_positions(config):
+            return False
+        attn_impl = getattr(config, "_attn_implementation", None)
+        if not is_document_isolating_attn_implementation(attn_impl):
+            return False
+        if find_unmarked_sequence_mixer(config) is not None:
+            return False
+        return not (has_live_attention_sinks(unwrapped_model) and attn_impl != "flash_attention_4")
 
     @property
     def _live_min_log_prob(self) -> float | None:
