@@ -104,6 +104,12 @@ def _fake_model(model_type: str, attn_impl: str):
     return SimpleNamespace(config=cfg, modules=lambda: [])
 
 
+def _fake_composite_model(model_type: str, text_model_type: str, attn_impl: str):
+    text_cfg = SimpleNamespace(model_type=text_model_type, _attn_implementation=attn_impl)
+    cfg = SimpleNamespace(model_type=model_type, text_config=text_cfg, get_text_config=lambda: text_cfg)
+    return SimpleNamespace(config=cfg, modules=lambda: [])
+
+
 def test_can_pack_offline_microbatches_gating(monkeypatch):
     monkeypatch.delenv("HALO_OFFLINE_GRPO_PACK_MICROBATCHES", raising=False)
     trainer = _fake_trainer(use_chunked=True)
@@ -116,6 +122,13 @@ def test_can_pack_offline_microbatches_gating(monkeypatch):
     # Non-document-isolating backends stay on the unpacked path (keeps CPU eager/sdpa tests untouched).
     assert trainer._can_pack_offline_microbatches(_fake_model("nemotron_h", "sdpa")) is False
     assert trainer._can_pack_offline_microbatches(_fake_model("nemotron_h", "eager")) is False
+
+    # Multimodal composites (Muse-Glimmer / Muse-Spark) store _attn_implementation on text_config and
+    # are safe for text-only Offline GRPO packed varlen when document isolation is measured + flash.
+    assert trainer._can_pack_offline_microbatches(_fake_composite_model("muse_glimmer", "muse_glimmer_text", "flash_attention_3")) is True
+    assert trainer._can_pack_offline_microbatches(_fake_composite_model("muse_glimmer", "muse_glimmer_text", "sdpa")) is False
+    assert trainer._can_pack_offline_microbatches(_fake_composite_model("muse_spark", "muse_spark_text", "flash_attention_3")) is True
+    assert trainer._can_pack_offline_microbatches(_fake_composite_model("unknown_vlm", "unknown_text", "flash_attention_3")) is False
 
     # Disabled when chunked logprobs are off, under CP/PP, or via env kill-switch.
     assert _fake_trainer(use_chunked=False)._can_pack_offline_microbatches(_fake_model("nemotron_h", "flash_attention_3")) is False

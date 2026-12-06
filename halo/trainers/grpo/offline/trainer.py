@@ -50,11 +50,10 @@ from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.attention.gpt_oss_sinks import has_live_attention_sinks
-from halo.models.attention.selection import is_document_isolating_attn_implementation
+from halo.models.attention.selection import effective_attn_implementation, is_document_isolating_attn_implementation
 from halo.models.introspection.context_window import is_bounded_length
-from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.moe.family_specs import attention_reads_row_positions
-from halo.models.segment_markers import find_unmarked_sequence_mixer
+from halo.models.segment_markers import find_unmarked_sequence_mixer, packing_isolation_is_measured
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -460,10 +459,10 @@ class OfflineGRPOTrainer(
         ):
             return False
         config = getattr(unwrapped_model, "config", None)
-        if config is None or config_declares_multimodality(config) or attention_reads_row_positions(config):
+        if config is None or attention_reads_row_positions(config):
             return False
-        attn_impl = getattr(config, "_attn_implementation", None)
-        if not is_document_isolating_attn_implementation(attn_impl):
+        attn_impl = effective_attn_implementation(config)
+        if not (packing_isolation_is_measured(config) and is_document_isolating_attn_implementation(attn_impl)):
             return False
         if find_unmarked_sequence_mixer(config) is not None:
             return False
