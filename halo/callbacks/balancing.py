@@ -5,7 +5,11 @@ import logging
 import torch
 import torch.distributed as dist
 
-from halo.callbacks.moe_metrics import MoELoadMetricsBase, compute_moe_load_metrics
+from halo.callbacks.moe_metrics import (
+    MoELoadMetricsBase,
+    compute_moe_load_metrics,
+    compute_moe_load_metrics_async,
+)
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.introspection.config_access import (
     config_model_types,
@@ -442,10 +446,6 @@ class BalancingBiasCallback(MoELoadMetricsBase):
                 "The forward path is not reaching the balancing-enabled routers' load recording."
             )
 
-        # The summary ends in a host sync only on_log consumes, so it runs on logged steps only (a rank-uniform gate).
-        if self._first_log or state.global_step % self.log_every_n_steps == 0:
-            self._pending = compute_moe_load_metrics(counters, exclude_last_slot=self.exclude_last_slot)
-
         real_counts = counters[:, :-1] if self.exclude_last_slot else counters
         mean_real = real_counts.mean(dim=-1, keepdim=True)
         update = self.update_rate * torch.sign(mean_real - real_counts)
@@ -475,6 +475,22 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         else:
             for c in raw_counters:
                 c.zero_()
+
+        # Launch summary after the bias step; on CUDA after step 1, stage via non-blocking pinned D2H so on_step_end
+        # avoids a mid-callback host sync and only synchronizes inside on_log when the metrics dict is read.
+        if self._first_log or state.global_step % self.log_every_n_steps == 0:
+            if counters.is_cuda and not self._first_log:
+                if self._pinned_metrics_buf is None:
+                    self._pinned_metrics_buf = torch.empty((6,), dtype=torch.float32, pin_memory=True)
+                self._pending = {}
+                self._pending_async = compute_moe_load_metrics_async(
+                    counters,
+                    exclude_last_slot=self.exclude_last_slot,
+                    pinned_buf=self._pinned_metrics_buf,
+                )
+            else:
+                self._pending_async = None
+                self._pending = compute_moe_load_metrics(counters, exclude_last_slot=self.exclude_last_slot)
 
         if self._first_log:
             if is_global_main_process():

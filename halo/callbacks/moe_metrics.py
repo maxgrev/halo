@@ -35,12 +35,11 @@ logger = logging.getLogger(__name__)
 RUN_COUNTS_FORMAT = 1
 
 
-def compute_moe_load_metrics(
+def _moe_load_metrics_tensor(
     counts: torch.Tensor,
     exclude_last_slot: bool = False,
-) -> dict[str, float]:
-    """Summarize ``[num_layers, num_experts]`` token totals, already all-reduced if distributed; ``exclude_last_slot``
-    drops a router's trailing discard slot (Zaya)."""
+) -> tuple[torch.Tensor, float]:
+    """Compute the 6-scalar ``moe/*`` summary vector on-device with zero host sync."""
     if exclude_last_slot and counts.shape[-1] > 1:
         counts = counts[:, :-1]
 
@@ -57,8 +56,7 @@ def compute_moe_load_metrics(
     per_layer_cv = per_layer_std / per_layer_mean.clamp(min=1e-9)
     per_layer_dead = (counts == 0).float().mean(dim=-1)
 
-    # One device-to-host sync for all six scalars.
-    load_max, load_min, load_cv, dead_frac, load_max_first, load_max_last = torch.stack(
+    vec = torch.stack(
         (
             per_layer_max.mean(),
             per_layer_min.mean(),
@@ -67,8 +65,12 @@ def compute_moe_load_metrics(
             per_layer_max[0],
             per_layer_max[-1],
         )
-    ).tolist()
+    )
+    return vec, float(counts.shape[0])
 
+
+def _unpack_moe_load_metrics(values: list[float], num_layers: float) -> dict[str, float]:
+    load_max, load_min, load_cv, dead_frac, load_max_first, load_max_last = values
     return {
         "moe/load_max": load_max,
         "moe/load_min": load_min,
@@ -76,8 +78,34 @@ def compute_moe_load_metrics(
         "moe/dead_frac": dead_frac,
         "moe/load_max_first": load_max_first,
         "moe/load_max_last": load_max_last,
-        "moe/num_layers": float(counts.shape[0]),
+        "moe/num_layers": num_layers,
     }
+
+
+def compute_moe_load_metrics(
+    counts: torch.Tensor,
+    exclude_last_slot: bool = False,
+) -> dict[str, float]:
+    """Summarize ``[num_layers, num_experts]`` token totals, already all-reduced if distributed; ``exclude_last_slot``
+    drops a router's trailing discard slot (Zaya)."""
+    vec, num_layers = _moe_load_metrics_tensor(counts, exclude_last_slot=exclude_last_slot)
+    # One device-to-host sync for all six scalars.
+    return _unpack_moe_load_metrics(vec.tolist(), num_layers)
+
+
+def compute_moe_load_metrics_async(
+    counts: torch.Tensor,
+    exclude_last_slot: bool = False,
+    *,
+    pinned_buf: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.cuda.Event, float]:
+    """Non-blocking CUDA pinned D2H copy of the 6 ``moe/*`` summary scalars; synchronize ``evt`` when read."""
+    vec, num_layers = _moe_load_metrics_tensor(counts, exclude_last_slot=exclude_last_slot)
+    host = pinned_buf if pinned_buf is not None else torch.empty((6,), dtype=torch.float32, pin_memory=True)
+    host.copy_(vec, non_blocking=True)
+    evt = torch.cuda.Event()
+    evt.record(torch.cuda.current_stream(counts.device))
+    return host, evt, num_layers
 
 
 def _extract_router_logits(output) -> tuple[torch.Tensor, ...] | None:
@@ -173,6 +201,8 @@ class MoELoadMetricsBase(TrainerCallback):
         self.reduce_group: dist.ProcessGroup | None = None
         self._first_log = True
         self._pending: dict[str, float] = {}
+        self._pending_async: tuple[torch.Tensor, torch.cuda.Event, float] | None = None
+        self._pinned_metrics_buf: torch.Tensor | None = None
         # This rank's routed slots per layer since the first counted step, and the record a resume carried.
         self._run_counts: list[torch.Tensor | None] = []
         self._first_counted_step: int | None = None
@@ -187,9 +217,18 @@ class MoELoadMetricsBase(TrainerCallback):
         passes = [calls.get(id(module), 1) for module in modules]
         self._layer_passes = passes if any(count > 1 for count in passes) else None
 
+    def _materialize_pending(self) -> dict[str, float]:
+        if self._pending_async is not None:
+            host, evt, num_layers = self._pending_async
+            self._pending_async = None
+            evt.synchronize()
+            self._pending = _unpack_moe_load_metrics(host.tolist(), num_layers)
+        return self._pending
+
     def on_log(self, args, state, control, logs=None, **kwargs):
-        if logs is not None and self._pending:
-            logs.update(self._pending)
+        pending = self._materialize_pending()
+        if logs is not None and pending:
+            logs.update(pending)
             self._pending = {}
 
     def _count_step(self, global_step: int, per_layer: Sequence[torch.Tensor | None]) -> None:

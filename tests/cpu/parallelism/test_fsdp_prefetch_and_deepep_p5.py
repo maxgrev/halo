@@ -433,6 +433,9 @@ def test_async_reduce_scatter_defers_wait_keeps_input_alive_and_matches_grads(si
             for p in g.fsdp_params:
                 p.unsharded_param.grad = torch.ones_like(p.unsharded_param)
 
+        # Phase 10B default keeps max_pending=1 (saving ~4.8 GiB FP32 rs_input at 49k) while draining completed RS
+        # non-blockingly and never flushing pending RS on a zero-grad group.
+        monkeypatch.delenv("HALO_FSDP_MAX_PENDING_ASYNC_RS", raising=False)
         g0.post_backward()
         assert len(rs_records) == 1
         _async0, work0, input_ref0 = rs_records[0]
@@ -445,9 +448,9 @@ def test_async_reduce_scatter_defers_wait_keeps_input_alive_and_matches_grads(si
         with pytest.raises(RuntimeError, match="unflushed async reduce-scatters"):
             fsdp_mod.reject_unfinished_fsdp2_backward(groups)
 
-        # Calling g1.post_backward() flushes g0 and queues g1.
+        # Calling g1.post_backward() with default max_pending=1 flushes g0 and queues g1.
         g1.post_backward()
-        assert work0.waited, "g1.post_backward() must flush g0's pending async RS"
+        assert work0.waited, "g1.post_backward() must flush g0's pending async RS under default max_pending=1"
         assert hook_fired == [id(g0.fsdp_params[0].sharded_param)]
         for prev, p in zip(prev_g0_grads, g0.fsdp_params, strict=True):
             torch.testing.assert_close(p.sharded_param.grad.full_tensor(), prev + 1.0)
@@ -459,7 +462,7 @@ def test_async_reduce_scatter_defers_wait_keeps_input_alive_and_matches_grads(si
         assert input_ref0() is None, "flushed rs_input should be releasable"
         assert input_ref1() is not None
 
-        # Even when all groups are sharded with no unsharded grads (pending == []), complete_fsdp2_post_backward flushes.
+        # Even when all groups are sharded with no unsharded grads, complete_fsdp2_post_backward flushes g1.
         assert all(g.is_sharded for g in (g0, g1))
         fsdp_mod.complete_fsdp2_post_backward(groups)
         assert work1.waited
@@ -467,6 +470,30 @@ def test_async_reduce_scatter_defers_wait_keeps_input_alive_and_matches_grads(si
         fsdp_mod.reject_unfinished_fsdp2_backward(groups)
         gc.collect()
         assert input_ref1() is None
+
+        # With HALO_FSDP_MAX_PENDING_ASYNC_RS=2, g1.post_backward() queues alongside g0 without blocking.
+        monkeypatch.setenv("HALO_FSDP_MAX_PENDING_ASYNC_RS", "2")
+        hook_fired.clear()
+        for g in (g0, g1):
+            g.unshard()
+            g.wait_for_unshard()
+            g._training_state = TrainingState.PRE_BACKWARD
+            for p in g.fsdp_params:
+                p.unsharded_param.grad = torch.ones_like(p.unsharded_param)
+        g0.post_backward()
+        _async_c0, work_c0, input_ref_c0 = rs_records[-1]
+        assert not work_c0.waited
+        g1.post_backward()
+        assert not work_c0.waited, "max_pending=2 keeps g0 in-flight while launching g1"
+        _async_c1, work_c1, input_ref_c1 = rs_records[-1]
+        assert not work_c1.waited
+        assert len(comm_ctx._halo_pending_rs) == 2
+        gc.collect()
+        assert input_ref_c0() is not None and input_ref_c1() is not None
+        fsdp_mod.complete_fsdp2_post_backward(groups)
+        assert work_c0.waited and work_c1.waited
+        assert comm_ctx._halo_pending_rs == []
+        monkeypatch.delenv("HALO_FSDP_MAX_PENDING_ASYNC_RS", raising=False)
 
         # Verify finalize_backward() also flushes pending async RS directly.
         g0.unshard()

@@ -1581,5 +1581,119 @@ def test_phase8_prefetch_fsdp2_root_for_next_step(monkeypatch):
     assert i_dp < i_wgrad < i_rs
 
 
+def test_phase10_defer_wgrad_49k_layer_order_and_allocated_hbm_guard(monkeypatch):
+    """Phase 10 Lane 1: forward-order registration, 23-layer 4k / 15-layer 49k defaults, and allocated-only HBM guard."""
+    nemotron_ep_mod.reset_nemotron_deferred_wgrad_hits()
+    for var in (
+        "HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS",
+        "HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS",
+        "HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_SMALL",
+        "HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_LARGE",
+        "HALO_NEMOTRON_DEFER_WGRAD_MAX_HBM_FRAC",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # Register 23 layers in forward order (0..22); backward iterates 22..0.
+    layer_keys = [1000 + i for i in range(23)]
+    for lk in layer_keys:
+        nemotron_ep_mod._register_defer_wgrad_layer_forward(lk)
+
+    # At 4k (<=16384): all 23 layers allowed.
+    assert [nemotron_ep_mod._should_defer_wgrad_layer(lk, 4096) for lk in reversed(layer_keys)] == [True] * 23
+
+    # Above 16384 default max tokens (e.g. 32k/49k): skipped by default to avoid allocator fragmentation retries.
+    assert nemotron_ep_mod._should_defer_wgrad_layer(layer_keys[0], 16385) is False
+    assert nemotron_ep_mod._should_defer_wgrad_layer(layer_keys[0], 49152) is False
+
+    # With explicit HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS=65536: first 15 forward layers (ranks 0..14) allowed at 49k;
+    # top 8 backward layers (ranks 22..15) skipped.
+    monkeypatch.setenv("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", "65536")
+    allowed_49k_bwd = [nemotron_ep_mod._should_defer_wgrad_layer(lk, 49152) for lk in reversed(layer_keys)]
+    assert allowed_49k_bwd == [False] * 8 + [True] * 15
+    assert nemotron_ep_mod._should_defer_wgrad_layer(layer_keys[0], 65537) is False
+
+    # _has_defer_hbm_headroom checks live memory_allocated (NOT latched memory_reserved!).
+    gib = 1024**3
+    fake_dev = SimpleNamespace(type="cuda", index=0)
+    monkeypatch.setattr(nemotron_ep_mod, "_device_total_vram_bytes", lambda _d: 140 * gib)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 90 * gib)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 136 * gib)
+    assert nemotron_ep_mod._has_defer_hbm_headroom(fake_dev, 5 * gib) is True  # 95 <= 114.8 GiB
+    assert nemotron_ep_mod._has_defer_hbm_headroom(fake_dev, 30 * gib) is False  # 120 > 114.8 GiB
+
+
+def test_phase10_fsdp_async_rs_no_premature_flush_on_zero_grad_group():
+    """Phase 10B Lane 1: async_post_backward drains completed RS non-blockingly and never flushes pending RS on a
+    zero-grad group before async_finalize_backward overlaps deferred expert wgrads."""
+    src = inspect.getsource(fsdp_mod._install_async_reduce_scatter)
+    i_drain = src.index("_drain_completed_async_rs(comm_ctx)")
+    i_no_grad = src.index("if not fsdp_params_with_grad:")
+    i_max_pend = src.index('HALO_FSDP_MAX_PENDING_ASYNC_RS", 1')
+    assert i_drain < i_no_grad < i_max_pend
+    # Ensure unconditional _flush_pending_async_rs is NOT before the fallback guard.
+    assert "_flush_pending_async_rs(comm_ctx)" not in src[:i_drain]
+
+
+def test_phase10c_windowed_defer_wgrad_rank_uniform_and_no_mid_bwd_dp(monkeypatch):
+    """Phase 10C: rank-uniform post-combine window flush (0 at <=4k, every 3 layers at 49k, hold Layer 0) never calls
+    launch_pending_dp_average_grads() mid-backward."""
+    nemotron_ep_mod.reset_nemotron_deferred_wgrad_hits()
+    for var in (
+        "HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW",
+        "HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_SMALL",
+        "HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_MID",
+        "HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_LARGE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    dp_calls: list[int] = []
+    monkeypatch.setattr(nemotron_ep_mod, "launch_pending_dp_average_grads", lambda: dp_calls.append(1))
+
+    lks = [3000 + i for i in range(15)]
+    for i, lk in enumerate(lks):
+        assert nemotron_ep_mod._register_defer_wgrad_layer_forward(lk) == i
+
+    offs1 = torch.tensor([1], dtype=torch.int32)
+
+    def _enqueue_one(param: torch.nn.Parameter) -> None:
+        nemotron_ep_mod._enqueue_deferred_wgrad(
+            param,
+            torch.ones((1, 2), dtype=torch.float32),
+            torch.ones((1, 2), dtype=torch.float32),
+            offs1,
+            torch.float32,
+            kind="down",
+        )
+
+    # At <= 4096 tokens: 0 mid-backward flushes at every rank 0..14.
+    w_small = torch.nn.Parameter(torch.randn(1, 2, 2))
+    _enqueue_one(w_small)
+    for lk in reversed(lks):
+        assert nemotron_ep_mod._maybe_flush_deferred_wgrad_window(layer_key=lk, n_tokens=4096) == 0
+    assert nemotron_ep_mod.get_nemotron_deferred_wgrad_hits()["window_flushes"] == 0
+    assert dp_calls == []
+    # End-of-backward flush DOES call launch_pending_dp_average_grads().
+    assert nemotron_ep_mod.flush_deferred_expert_wgrads() == 1
+    assert dp_calls == [1]
+    assert nemotron_ep_mod._DEFERRED_WGRAD_QUEUED_BYTES == 0
+
+    # At 49152 tokens: rank-uniform flush ONLY at rank in {12, 9, 6, 3}, NEVER at rank 0, and ZERO DP calls mid-bwd!
+    dp_calls.clear()
+    flushed_ranks: list[int] = []
+    for rank in reversed(range(15)):
+        w_l = torch.nn.Parameter(torch.randn(1, 2, 2))
+        _enqueue_one(w_l)
+        n_flushed = nemotron_ep_mod._maybe_flush_deferred_wgrad_window(layer_key=lks[rank], n_tokens=49152)
+        if n_flushed > 0:
+            flushed_ranks.append(rank)
+    assert flushed_ranks == [12, 9, 6, 3]
+    assert dp_calls == [], "mid-backward window flush must never invoke collective DP launch"
+    assert nemotron_ep_mod.get_nemotron_deferred_wgrad_hits()["window_flushes"] == 4
+    # Remaining 3 layers (ranks 2, 1, 0) stay queued for end-of-backward tail RS/DP overlap!
+    assert nemotron_ep_mod.flush_deferred_expert_wgrads() == 3
+    assert dp_calls == [1]
+    assert nemotron_ep_mod._DEFERRED_WGRAD_QUEUED_BYTES == 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

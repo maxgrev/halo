@@ -681,7 +681,7 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
         ):
             return
         comm_ctx = group.comm_ctx
-        _flush_pending_async_rs(comm_ctx)
+        _drain_completed_async_rs(comm_ctx)
 
         if (
             not group.reduce_grads
@@ -698,6 +698,7 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
             or getattr(group, "post_reduce_grad_fn", None) is not None
             or any(p.fsdp_placement.dim != 0 for p in group.fsdp_params)
         ):
+            _flush_pending_async_rs(comm_ctx)
             orig_post_backward(*unused)
             return
 
@@ -715,6 +716,7 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
             elif fsdp_param.unsharded_param.grad is not None:
                 grad_dtypes.add(fsdp_param.unsharded_grad_data.dtype)
         if len(grad_dtypes) > 1:
+            _flush_pending_async_rs(comm_ctx)
             orig_post_backward(*unused)
             return
 
@@ -738,6 +740,12 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
             return
 
         with record_function(group._with_fqn("FSDP::post_backward_async_reduce")), torch.no_grad():
+            _drain_completed_async_rs(comm_ctx)
+            pending_existing = getattr(comm_ctx, "_halo_pending_rs", None)
+            max_pending = max(1, env_non_negative_int("HALO_FSDP_MAX_PENDING_ASYNC_RS", 1))
+            if pending_existing:
+                while len(pending_existing) >= max_pending:
+                    _finalize_async_rs_entry(pending_existing.pop(0))
             if comm_ctx.reduce_scatter_state is not None:
                 if comm_ctx.reduce_scatter_state.event is not None:
                     group.device_handle.current_stream().wait_event(comm_ctx.reduce_scatter_state.event)

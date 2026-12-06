@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -63,6 +65,7 @@ _MEMOPT_HITS.setdefault("moe_save_recv_x", 0)
 # Function.backward on its device worker thread while flush runs via queue_callback or scope exit on the main thread).
 _DEFERRED_WGRAD_LOCK = threading.Lock()
 _DEFERRED_WGRAD_QUEUE: list[tuple[nn.Parameter, torch.Tensor, torch.Tensor, torch.Tensor, torch.dtype]] = []
+_DEFERRED_WGRAD_QUEUED_BYTES: int = 0
 _DEFERRED_WGRAD_CALLBACK_QUEUED: bool = False
 _DEFERRED_WGRAD_LAYER_ORDER: dict[int, int] = {}
 _DEVICE_TOTAL_VRAM: dict[int, int] = {}
@@ -70,6 +73,7 @@ _DEFERRED_WGRAD_HITS: dict[str, int] = {
     "enqueued_down": 0,
     "enqueued_up": 0,
     "flushed": 0,
+    "window_flushes": 0,
     "hbm_skipped": 0,
     "skip_disabled": 0,
     "skip_not_scope": 0,
@@ -94,29 +98,43 @@ def get_nemotron_deferred_wgrad_hits() -> dict[str, int]:
 
 def reset_nemotron_deferred_wgrad_hits() -> None:
     """Reset cross-layer deferred expert wgrad queue counters and forward-order layer registry."""
+    global _DEFERRED_WGRAD_QUEUED_BYTES
     for key in _DEFERRED_WGRAD_HITS:
         _DEFERRED_WGRAD_HITS[key] = 0
     with _DEFERRED_WGRAD_LOCK:
         _DEFERRED_WGRAD_LAYER_ORDER.clear()
+        _DEFERRED_WGRAD_QUEUED_BYTES = 0
 
 
-def _should_defer_wgrad_layer(layer_key: int, n_tokens: int) -> bool:
-    """Gate cross-layer deferred expert wgrads to <=16k tokens and the first K MoE layers in forward order (i.e. the
-    LAST K MoE layers executed in backward, directly overlapping tail FSDP2 ReduceScatter + DP AllReduce with bounded
-    HBM and zero 49k allocator fragmentation)."""
-    max_tokens = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", 16384)
-    if n_tokens > max_tokens:
-        _DEFERRED_WGRAD_HITS["skip_max_tokens"] += 1
-        return False
-    max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS", 6)
-    if max_layers <= 0:
-        _DEFERRED_WGRAD_HITS["skip_max_layers"] += 1
-        return False
+def _register_defer_wgrad_layer_forward(layer_key: int) -> int:
+    """Assign each MoE layer its 0-based forward-pass ordinal so ``rank < max_layers`` selects the bottom-most
+    layers (executed LAST in backward, after top-layer activations have freed)."""
     with _DEFERRED_WGRAD_LOCK:
         rank = _DEFERRED_WGRAD_LAYER_ORDER.get(layer_key)
         if rank is None:
             rank = len(_DEFERRED_WGRAD_LAYER_ORDER)
             _DEFERRED_WGRAD_LAYER_ORDER[layer_key] = rank
+        return rank
+
+
+def _should_defer_wgrad_layer(layer_key: int, n_tokens: int) -> bool:
+    """Gate cross-layer deferred expert wgrads to ``<= HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS`` (default 16384) and the
+    first ``K`` MoE layers in forward order (i.e. the LAST ``K`` MoE layers executed in backward, after forward
+    activations have freed and directly overlapping tail FSDP2 ReduceScatter + DP AllReduce)."""
+    max_tokens = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", 16384)
+    if n_tokens > max_tokens:
+        _DEFERRED_WGRAD_HITS["skip_max_tokens"] += 1
+        return False
+    if os.environ.get("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS") is not None:
+        max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS", 23)
+    elif n_tokens <= 16384:
+        max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_SMALL", 23)
+    else:
+        max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_LARGE", 15)
+    if max_layers <= 0:
+        _DEFERRED_WGRAD_HITS["skip_max_layers"] += 1
+        return False
+    rank = _register_defer_wgrad_layer_forward(layer_key)
     if rank >= max_layers:
         _DEFERRED_WGRAD_HITS["skip_max_layers"] += 1
         return False
@@ -154,33 +172,38 @@ def _can_defer_expert_param(param: Any) -> bool:
 def _has_defer_hbm_headroom(device: torch.device, extra_bytes: int) -> bool:
     if device.type != "cuda":
         return True
-    max_frac = env_float("HALO_NEMOTRON_DEFER_WGRAD_MAX_HBM_FRAC", 0.85)
+    max_frac = env_float("HALO_NEMOTRON_DEFER_WGRAD_MAX_HBM_FRAC", 0.82)
     if max_frac <= 0.0:
         _DEFERRED_WGRAD_HITS["hbm_skipped"] += 1
         return False
     cap_bytes = int(_device_total_vram_bytes(device) * max_frac)
-    used_bytes = max(int(torch.cuda.memory_allocated(device)), int(torch.cuda.memory_reserved(device)))
+    # Check live memory_allocated (not latched memory_reserved): mid-backward PyTorch's caching allocator holds
+    # 40-70 GiB of free cached blocks under the forward high-water mark that deferred dW tensors reuse cleanly.
+    used_bytes = int(torch.cuda.memory_allocated(device))
     if used_bytes + int(extra_bytes) <= cap_bytes:
         return True
     _DEFERRED_WGRAD_HITS["hbm_skipped"] += 1
     return False
 
 
-def flush_deferred_expert_wgrads() -> int:
+def flush_deferred_expert_wgrads(*, launch_dp: bool = True) -> int:
     """Drain all queued cross-layer routed expert ``dW_down`` / ``dW_up`` GEMMs and accumulate into ``param.grad``."""
-    global _DEFERRED_WGRAD_CALLBACK_QUEUED
+    global _DEFERRED_WGRAD_CALLBACK_QUEUED, _DEFERRED_WGRAD_QUEUED_BYTES
     with _DEFERRED_WGRAD_LOCK:
         _DEFERRED_WGRAD_CALLBACK_QUEUED = False
+        _DEFERRED_WGRAD_QUEUED_BYTES = 0
         if not _DEFERRED_WGRAD_QUEUE:
             return 0
-        entries = list(_DEFERRED_WGRAD_QUEUE)
+        entries = deque(_DEFERRED_WGRAD_QUEUE)
         _DEFERRED_WGRAD_QUEUE.clear()
-    # Kick any open DP-average grad buckets asynchronously BEFORE running deferred wgrad GEMMs so the tail
-    # AllReduce overlaps with the expert grouped_mm burst alongside FSDP2's final ReduceScatter.
-    launch_pending_dp_average_grads()
+    # Kick any open DP-average grad buckets asynchronously ONLY at end-of-backward (launch_dp=True); mid-backward
+    # window flushes stay 100% rank-local with zero collective calls.
+    if launch_dp:
+        launch_pending_dp_average_grads()
     flushed = 0
     with torch.no_grad():
-        for param, x_2d, grad_y_2d, offs, output_dtype in entries:
+        while entries:
+            param, x_2d, grad_y_2d, offs, output_dtype = entries.popleft()
             w_det = param.detach()
             w_c = w_det if w_det.dtype == output_dtype else w_det.to(output_dtype)
             if x_2d.is_cuda:
@@ -195,6 +218,7 @@ def flush_deferred_expert_wgrads() -> int:
                     param.grad = grad_w
                 else:
                     param.grad.add_(grad_w)
+                del grad_w
             flushed += 1
             _DEFERRED_WGRAD_HITS["flushed"] += 1
     return flushed
@@ -209,10 +233,12 @@ def _enqueue_deferred_wgrad(
     *,
     kind: str,
 ) -> None:
-    global _DEFERRED_WGRAD_CALLBACK_QUEUED
+    global _DEFERRED_WGRAD_CALLBACK_QUEUED, _DEFERRED_WGRAD_QUEUED_BYTES
     need_callback = False
+    entry_bytes = x_2d.numel() * x_2d.element_size() + grad_y_2d.numel() * grad_y_2d.element_size()
     with _DEFERRED_WGRAD_LOCK:
         _DEFERRED_WGRAD_QUEUE.append((param, x_2d, grad_y_2d, offs, output_dtype))
+        _DEFERRED_WGRAD_QUEUED_BYTES += entry_bytes
         _DEFERRED_WGRAD_HITS[f"enqueued_{kind}"] += 1
         if not _DEFERRED_WGRAD_CALLBACK_QUEUED:
             _DEFERRED_WGRAD_CALLBACK_QUEUED = True
@@ -221,6 +247,36 @@ def _enqueue_deferred_wgrad(
         with contextlib.suppress(RuntimeError):
             # Outside an active autograd engine task: the enclosing scope's finally block flushes safely.
             torch.autograd.Variable._execution_engine.queue_callback(flush_deferred_expert_wgrads)
+
+
+def _maybe_flush_deferred_wgrad_window(*, layer_key: int | None, n_tokens: int) -> int:
+    """Auto-flush queued deferred expert wgrads post-combine on a 100% rank-uniform layer cadence (no collectives).
+
+    - ``<= 4096`` tokens (1k, 2k, 4k): ``0`` mid-backward flushes (all 23 layers held to end-of-backward).
+    - ``4097..16384`` tokens (8k, 16k): flush every 6 layers.
+    - ``> 16384`` tokens (32k, 49k): flush every 3 layers (``rank > 0 and rank % 3 == 0`` -> ``<= 15 GiB`` queued,
+      ``0`` retries), while holding ``rank == 0`` (Layer 0) so the final 3 layers overlap tail FSDP2/DP collectives.
+    """
+    if _DEFERRED_WGRAD_QUEUED_BYTES <= 0 or layer_key is None:
+        return 0
+    if os.environ.get("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW") is not None:
+        window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW", 0)
+    elif n_tokens <= 4096:
+        window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_SMALL", 0)
+    elif n_tokens <= 16384:
+        window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_MID", 6)
+    else:
+        window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_LARGE", 3)
+    if window_layers <= 0:
+        return 0
+    with _DEFERRED_WGRAD_LOCK:
+        rank = _DEFERRED_WGRAD_LAYER_ORDER.get(layer_key)
+    if rank is None or rank <= 0 or (rank % window_layers) != 0:
+        return 0
+    flushed = flush_deferred_expert_wgrads(launch_dp=False)
+    if flushed > 0:
+        _DEFERRED_WGRAD_HITS["window_flushes"] += 1
+    return flushed
 
 
 nemotron_deferred_wgrad_scope = deferred_expert_wgrad_scope
@@ -1419,6 +1475,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         ctx.fixed_cap = bool(fixed_cap)
         ctx.sorted_inv_map = bool(sorted_inv_map)
         ctx.layer_key = layer_key
+        _register_defer_wgrad_layer_forward(layer_key)
         ctx.n_local_tokens = int(flat.shape[0])
         ctx.flat_hidden = int(flat.shape[-1])
         ctx._up_param = up_proj if isinstance(up_proj, nn.Parameter) else None
@@ -1680,6 +1737,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             del grad_out_c
             if flat_c is not None:
                 del flat_c
+        _maybe_flush_deferred_wgrad_window(layer_key=ctx.layer_key, n_tokens=ctx.n_local_tokens)
 
         grad_flat = None
         if needs_flat:
