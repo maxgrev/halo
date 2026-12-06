@@ -50,6 +50,7 @@ _MAMBA_MEMOPT_HITS: dict[str, int] = {
     "full": 0,
     "recompute_conv_norm": 0,
     "recompute_proj_conv_norm": 0,
+    "drop_scan": 0,
 }
 
 _VRAM_GIB_CACHE: dict[int, float] = {}
@@ -98,6 +99,23 @@ def _device_vram_gib(device: torch.device) -> float:
     return cached
 
 
+def should_drop_mamba_scan(
+    n_tokens: int,
+    mode: str,
+    device: torch.device,
+    *,
+    vram_gib_override: float | None = None,
+) -> bool:
+    """Drop ``scan_3d`` (~0.375 GiB/layer = 8.63 GiB across 23 layers at 49k) in non-full Mamba memopt modes on
+    <170 GiB GPUs above 32k tokens, recomputing it cheaply via ``_ssd_forward_core`` in backward (+0.61 ms/layer)
+    while reusing ``(dt_out, g_cs, h_starts, cb)`` with zero duplicate SSD state work."""
+    if mode == "full":
+        return False
+    vram_gib = _device_vram_gib(device) if vram_gib_override is None else float(vram_gib_override)
+    default_drop = n_tokens > 32768 and vram_gib < 170.0
+    return env_flag("HALO_NEMOTRON_MAMBA_DROP_SCAN", default_drop)
+
+
 def resolve_mamba_memopt_mode(
     n_tokens: int,
     rank_from_top: int | None,
@@ -114,6 +132,8 @@ def resolve_mamba_memopt_mode(
         default_mode_a = 23
     elif n_tokens <= 32768:
         default_mode_a = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_32K", 23)
+    elif vram_gib >= 135.0:
+        default_mode_a = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", 18)
     else:
         default_mode_a = 0
     if os.environ.get("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS") is not None:
@@ -284,13 +304,49 @@ class _FusedMemOptMamba2(torch.autograd.Function):
             w_out.dtype,
         )
 
+        drop_scan = should_drop_mamba_scan(B * S, mode, x.device)
+        if drop_scan:
+            saved_scan_3d = None
+            del scan_3d
+            _MAMBA_MEMOPT_HITS["drop_scan"] += 1
+        else:
+            saved_scan_3d = scan_3d
+
         if mode == "recompute_proj_conv_norm":
             ctx.save_for_backward(
-                x, None, None, None, w_in, conv_w_2d, conv_b_c, a_log_c, d_c, dt_bias_c, norm_w_c, w_out, scan_3d, rstd, seq_c
+                x,
+                None,
+                None,
+                None,
+                w_in,
+                conv_w_2d,
+                conv_b_c,
+                a_log_c,
+                d_c,
+                dt_bias_c,
+                norm_w_c,
+                w_out,
+                saved_scan_3d,
+                rstd,
+                seq_c,
             )
         elif mode == "recompute_conv_norm":
             ctx.save_for_backward(
-                x, proj, None, None, w_in, conv_w_2d, conv_b_c, a_log_c, d_c, dt_bias_c, norm_w_c, w_out, scan_3d, rstd, seq_c
+                x,
+                proj,
+                None,
+                None,
+                w_in,
+                conv_w_2d,
+                conv_b_c,
+                a_log_c,
+                d_c,
+                dt_bias_c,
+                norm_w_c,
+                w_out,
+                saved_scan_3d,
+                rstd,
+                seq_c,
             )
         else:
             if save_states:
@@ -402,6 +458,41 @@ class _FusedMemOptMamba2(torch.autograd.Function):
         xbc_in = proj[:, :, d_inner : d_inner + conv_dim]
         dt = proj[:, :, d_inner + conv_dim :]
 
+        # 1b. Recompute conv_out + scan_3d + SSD states if drop_scan dropped scan_3d (reuses states in step 6!)
+        has_saved_states = ctx.has_saved_states
+        xbc_cl: torch.Tensor | None = None
+        if scan_3d is None:
+            xbc_cl = xbc_in.transpose(1, 2)
+            if xbc_cl.stride(2) != 1 and xbc_cl.stride(1) != 1:
+                xbc_cl = xbc_cl.contiguous()
+            if conv_out is None:
+                conv_out = conv_fwd_fn(xbc_cl, conv_w_2d, conv_b_c, seq_c, None, None, True).transpose(1, 2)
+                if conv_out.stride(-1) != 1:
+                    conv_out = conv_out.contiguous()
+            h_view_fwd = conv_out[:, :, :d_inner].view(B, S, heads, head_dim)
+            b_view_fwd = conv_out[:, :, d_inner : d_inner + gn].view(B, S, groups, state_size)
+            c_view_fwd = conv_out[:, :, d_inner + gn :].view(B, S, groups, state_size)
+            scan_out, _, dt_out, g_cs, h_starts, cb = _ssd_forward_core(
+                h_view_fwd,
+                dt,
+                a_log_c,
+                b_view_fwd,
+                c_view_fwd,
+                d_c,
+                dt_bias_c,
+                None,
+                seq_c,
+                True,
+                ctx.dt_limit,
+                False,
+                ctx.cast_free,
+                ctx.use_bf16_dot,
+                a_is_log=True,
+            )
+            scan_3d = scan_out.reshape(B, S, d_inner)
+            del scan_out, h_view_fwd, b_view_fwd, c_view_fwd
+            has_saved_states = True
+
         # 2. Recompute norm_in if Mode A / Mode B
         if norm_in is None:
             norm_out_dtype = (
@@ -439,10 +530,11 @@ class _FusedMemOptMamba2(torch.autograd.Function):
         )
         del d_norm_out, scan_3d, rstd, gate
 
-        # 5. Recompute conv_out if Mode A / Mode B
-        xbc_cl = xbc_in.transpose(1, 2)
-        if xbc_cl.stride(2) != 1 and xbc_cl.stride(1) != 1:
-            xbc_cl = xbc_cl.contiguous()
+        # 5. Recompute conv_out if Mode A / Mode B (skip when step 1b already computed it)
+        if xbc_cl is None:
+            xbc_cl = xbc_in.transpose(1, 2)
+            if xbc_cl.stride(2) != 1 and xbc_cl.stride(1) != 1:
+                xbc_cl = xbc_cl.contiguous()
         if conv_out is None:
             conv_out = conv_fwd_fn(xbc_cl, conv_w_2d, conv_b_c, seq_c, None, None, True).transpose(1, 2)
             if conv_out.stride(-1) != 1:
@@ -472,14 +564,14 @@ class _FusedMemOptMamba2(torch.autograd.Function):
             g_cs=g_cs,
             h_starts=h_starts,
             cb=cb,
-            has_saved_states=ctx.has_saved_states,
+            has_saved_states=has_saved_states,
             dt_softplus=True,
             dt_limit=ctx.dt_limit,
             use_bf16_dot=ctx.use_bf16_dot,
             cast_free=ctx.cast_free,
             a_is_log=True,
         )
-        del h_view, b_view, c_view, conv_out, d_scan_3d, dt
+        del h_view, b_view, c_view, conv_out, d_scan_3d, dt, dt_out, g_cs, h_starts, cb
 
         # 7. Copy d_dt into d_proj and run causal_conv1d backward directly into d_proj[:, :, d_inner:d_inner+conv_dim]!
         d_proj[:, :, d_inner + conv_dim :].copy_(d_dt)
@@ -802,6 +894,14 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
             w_out.dtype,
         )
 
+        drop_scan = should_drop_mamba_scan(n_rows, mode, x_device)
+        if drop_scan:
+            saved_scan_3d = None
+            del scan_3d
+            _MAMBA_MEMOPT_HITS["drop_scan"] += 1
+        else:
+            saved_scan_3d = scan_3d
+
         if mode == "recompute_proj_conv_norm":
             ctx.save_for_backward(
                 upd2d,
@@ -819,7 +919,7 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
                 dt_bias_c,
                 norm_w_c,
                 w_out,
-                scan_3d,
+                saved_scan_3d,
                 rstd,
                 seq_c,
             )
@@ -840,7 +940,7 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
                 dt_bias_c,
                 norm_w_c,
                 w_out,
-                scan_3d,
+                saved_scan_3d,
                 rstd,
                 seq_c,
             )
@@ -976,6 +1076,41 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
         xbc_in = proj[:, :, d_inner : d_inner + conv_dim]
         dt = proj[:, :, d_inner + conv_dim :]
 
+        # 1b. Recompute conv_out + scan_3d + SSD states if drop_scan dropped scan_3d (reuses states in step 6!)
+        has_saved_states = ctx.has_saved_states
+        xbc_cl: torch.Tensor | None = None
+        if scan_3d is None:
+            xbc_cl = xbc_in.transpose(1, 2)
+            if xbc_cl.stride(2) != 1 and xbc_cl.stride(1) != 1:
+                xbc_cl = xbc_cl.contiguous()
+            if conv_out is None:
+                conv_out = conv_fwd_fn(xbc_cl, conv_w_2d, conv_b_c, seq_c, None, None, True).transpose(1, 2)
+                if conv_out.stride(-1) != 1:
+                    conv_out = conv_out.contiguous()
+            h_view_fwd = conv_out[:, :, :d_inner].view(B, S, heads, head_dim)
+            b_view_fwd = conv_out[:, :, d_inner : d_inner + gn].view(B, S, groups, state_size)
+            c_view_fwd = conv_out[:, :, d_inner + gn :].view(B, S, groups, state_size)
+            scan_out, _, dt_out, g_cs, h_starts, cb = _ssd_forward_core(
+                h_view_fwd,
+                dt,
+                a_log_c,
+                b_view_fwd,
+                c_view_fwd,
+                d_c,
+                dt_bias_c,
+                None,
+                seq_c,
+                True,
+                ctx.dt_limit,
+                False,
+                ctx.cast_free,
+                ctx.use_bf16_dot,
+                a_is_log=True,
+            )
+            scan_3d = scan_out.reshape(B, S, d_inner)
+            del scan_out, h_view_fwd, b_view_fwd, c_view_fwd
+            has_saved_states = True
+
         # 2. Recompute norm_in if Mode A / Mode B
         if norm_in is None:
             norm_out_dtype = (
@@ -1012,10 +1147,11 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
         )
         del d_norm_out, scan_3d, rstd, gate
 
-        # 5. Recompute conv_out if Mode A / Mode B
-        xbc_cl = xbc_in.transpose(1, 2)
-        if xbc_cl.stride(2) != 1 and xbc_cl.stride(1) != 1:
-            xbc_cl = xbc_cl.contiguous()
+        # 5. Recompute conv_out if Mode A / Mode B (skip when step 1b already computed it)
+        if xbc_cl is None:
+            xbc_cl = xbc_in.transpose(1, 2)
+            if xbc_cl.stride(2) != 1 and xbc_cl.stride(1) != 1:
+                xbc_cl = xbc_cl.contiguous()
         if conv_out is None:
             conv_out = conv_fwd_fn(xbc_cl, conv_w_2d, conv_b_c, seq_c, None, None, True).transpose(1, 2)
             if conv_out.stride(-1) != 1:
@@ -1045,14 +1181,14 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
             g_cs=g_cs,
             h_starts=h_starts,
             cb=cb,
-            has_saved_states=ctx.has_saved_states,
+            has_saved_states=has_saved_states,
             dt_softplus=True,
             dt_limit=ctx.dt_limit,
             use_bf16_dot=ctx.use_bf16_dot,
             cast_free=ctx.cast_free,
             a_is_log=True,
         )
-        del h_view, b_view, c_view, conv_out, d_scan_3d, dt
+        del h_view, b_view, c_view, conv_out, d_scan_3d, dt, dt_out, g_cs, h_starts, cb
 
         # 7. causal_conv1d backward directly into d_proj[:, :, d_inner:d_inner+conv_dim]
         d_proj[:, :, d_inner + conv_dim :].copy_(d_dt)

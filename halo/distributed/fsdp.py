@@ -53,6 +53,71 @@ from halo.runtime.dtensor import to_local
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+_FSDP_POST_STEP_PREFETCH_HITS = 0
+
+
+def get_fsdp_post_step_prefetch_hits() -> int:
+    """Count of FSDP2 groups prefetched right after ``optimizer.step()`` for the next training forward."""
+    return _FSDP_POST_STEP_PREFETCH_HITS
+
+
+def reset_fsdp_post_step_prefetch_hits() -> None:
+    """Reset the post-step FSDP2 prefetch activation counter."""
+    global _FSDP_POST_STEP_PREFETCH_HITS
+    _FSDP_POST_STEP_PREFETCH_HITS = 0
+
+
+def prefetch_fsdp2_root_for_next_step(model: nn.Module) -> int:
+    """Launch async forward ``AllGather`` for the FSDP2 root + first decoder unit right after ``optimizer.step()``
+    so weight unsharding overlaps step-boundary callbacks, metrics, and DataLoader latency under ZeRO-2."""
+    global _FSDP_POST_STEP_PREFETCH_HITS
+    if not env_flag("HALO_FSDP_POST_STEP_PREFETCH", True):
+        return 0
+    if not hasattr(model, "_get_fsdp_state"):
+        return 0
+    state = model._get_fsdp_state()
+    if state is None:
+        return 0
+    candidates: list[Any] = []
+    seen_ids: set[int] = set()
+    root_group = getattr(state, "_fsdp_param_group", None)
+    if root_group is not None:
+        candidates.append(root_group)
+        seen_ids.add(id(root_group))
+    max_hops = env_non_negative_int("HALO_FSDP_POST_STEP_PREFETCH_HOPS", 2)
+    frontier: list[Any] = [state]
+    visited_states: set[int] = {id(state)}
+    for _ in range(max_hops):
+        next_frontier: list[Any] = []
+        for cur_state in frontier:
+            for target_state in getattr(cur_state, "_states_to_forward_prefetch", ()) or ():
+                if id(target_state) not in visited_states:
+                    visited_states.add(id(target_state))
+                    next_frontier.append(target_state)
+                target_group = getattr(target_state, "_fsdp_param_group", None)
+                if target_group is not None and id(target_group) not in seen_ids:
+                    candidates.append(target_group)
+                    seen_ids.add(id(target_group))
+        if not next_frontier:
+            break
+        frontier = next_frontier
+
+    prefetched = 0
+    for group in candidates:
+        if (
+            getattr(group, "post_forward_mesh_info", None) is not None
+            or getattr(group, "_training_state", None) != TrainingState.IDLE
+            or getattr(group, "is_unsharded", True)
+            or getattr(group, "_all_gather_result", None) is not None
+        ):
+            continue
+        dev = getattr(group, "device", None)
+        if dev is not None and getattr(dev, "type", None) != "cuda":
+            continue
+        FSDPParamGroup._prefetch_unshard(group, "forward")
+        prefetched += 1
+    _FSDP_POST_STEP_PREFETCH_HITS += prefetched
+    return prefetched
 
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
@@ -750,12 +815,15 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
 
     def async_finalize_backward() -> None:
         from halo.distributed.expert_parallel.moe_layer.grad_sync import (  # noqa: PLC0415
+            flush_all_deferred_expert_wgrads,
             launch_pending_dp_average_grads,
         )
 
-        # Launch any remaining EP DP-average bucket asynchronously on dp_stream BEFORE waiting on FSDP2's final
-        # reduce-scatters so the two collectives overlap instead of serializing at the end of backward.
+        # Launch any remaining EP DP-average bucket asynchronously on dp_stream, then run any deferred EP expert
+        # wgrad GEMMs on the compute stream BEFORE waiting on FSDP2's final reduce-scatters so the GEMMs overlap
+        # both root ReduceScatter and tail DP AllReduce instead of stalling behind _flush_pending_async_rs.
         launch_pending_dp_average_grads()
+        flush_all_deferred_expert_wgrads()
         _flush_pending_async_rs(group.comm_ctx)
         orig_finalize_backward()
 

@@ -289,6 +289,10 @@ def _rmsnorm_apply_rstd_kernel(
 def launch_rmsnorm_apply_rstd(upd2d: torch.Tensor, w_c: torch.Tensor, rstd: torch.Tensor) -> torch.Tensor:
     """Recompute normalized ``y2d`` from ``(upd2d, w_c, rstd)`` without re-reducing variance."""
     n_rows, hidden = upd2d.shape
+    if not upd2d.is_cuda:
+        if n_rows == 0:
+            return torch.empty((0, hidden), device=upd2d.device, dtype=upd2d.dtype)
+        return ((upd2d.float() * rstd.unsqueeze(-1)) * w_c.float()).to(upd2d.dtype)
     y = torch.empty((n_rows, hidden), device=upd2d.device, dtype=upd2d.dtype)
     if n_rows > 0:
         block_h = max(16, triton.next_power_of_2(hidden))
@@ -681,6 +685,61 @@ class _FusedAddRMSNorm(torch.autograd.Function):
         return d_res, d_delta, dw, None
 
 
+class _FusedAddRMSNormWithRstd(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        residual: torch.Tensor,
+        delta: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        res2d, orig_shape = _as_2d(residual)
+        delta2d, _ = _as_2d(delta)
+        w_c = weight if weight.is_contiguous() else weight.contiguous()
+        n_rows, hidden = res2d.shape
+        out_dtype = torch.promote_types(res2d.dtype, delta2d.dtype)
+        upd = torch.empty((n_rows, hidden), device=res2d.device, dtype=out_dtype)
+        y = torch.empty((n_rows, hidden), device=res2d.device, dtype=out_dtype)
+        rstd = torch.empty((n_rows,), device=res2d.device, dtype=torch.float32)
+
+        if n_rows > 0:
+            block_h = max(16, triton.next_power_of_2(hidden))
+            num_warps = _num_warps_for_block(block_h)
+            aligned8 = _is_aligned8(hidden, res2d, delta2d, w_c, upd, y)
+            s_r, s_d, s_u, s_y = res2d.stride(0), delta2d.stride(0), upd.stride(0), y.stride(0)
+            fast_launch(
+                _add_rmsnorm_fwd_kernel,
+                (
+                    res2d.dtype,
+                    delta2d.dtype,
+                    w_c.dtype,
+                    out_dtype,
+                    hidden,
+                    block_h,
+                    aligned8,
+                    num_warps,
+                    tensor_spec_mask((res2d, delta2d, w_c, upd, y, rstd)),
+                    int_spec_mask((s_r, s_d, s_u, s_y)),
+                ),
+                (n_rows,),
+                (res2d, delta2d, w_c, upd, y, rstd, n_rows, s_r, s_d, s_u, s_y, float(eps)),
+                {"HIDDEN": hidden, "BLOCK_H": block_h, "ALIGNED8": aligned8, "num_warps": num_warps},
+                dev_idx=res2d.device.index if res2d.device.index is not None else torch.cuda.current_device(),
+            )
+
+        ctx.mark_non_differentiable(rstd)
+        ctx.save_for_backward(upd, w_c, rstd)
+        ctx.orig_shape = orig_shape
+        ctx.res_dtype = residual.dtype
+        ctx.delta_dtype = delta.dtype
+        return upd.view(orig_shape), y.view(orig_shape), rstd
+
+    @staticmethod
+    def backward(ctx, grad_upd: torch.Tensor | None, grad_normed: torch.Tensor | None, _grad_rstd: torch.Tensor | None):
+        return _FusedAddRMSNorm.backward(ctx, grad_upd, grad_normed)
+
+
 def fused_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """Compute exact FP32-math RMSNorm matching ``NemotronHRMSNorm`` via Triton on CUDA, else eager."""
     if _can_use_fused_rmsnorm(x, weight):
@@ -702,3 +761,23 @@ def fused_add_rmsnorm(
         _ADD_RMSNORM_HITS += 1
         return _FusedAddRMSNorm.apply(residual, delta, weight, eps)
     return _eager_add_rmsnorm(residual, delta, weight, eps)
+
+
+def fused_add_rmsnorm_with_rstd(
+    residual: torch.Tensor,
+    delta: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Like :func:`fused_add_rmsnorm`, also returning the non-differentiable per-row ``rstd`` tensor so downstream
+    layers (e.g. EP MoE at 49k) can drop duplicate saved ``normed`` activations and recompute them via
+    :func:`launch_rmsnorm_apply_rstd` with zero extra HBM."""
+    if _can_use_fused_add_rmsnorm(residual, delta, weight):
+        global _ADD_RMSNORM_HITS
+        _ADD_RMSNORM_HITS += 1
+        return _FusedAddRMSNormWithRstd.apply(residual, delta, weight, eps)
+    upd = residual + delta
+    x_f = upd.reshape(-1, upd.shape[-1]).float()
+    rstd = torch.rsqrt(x_f.pow(2).mean(dim=-1) + float(eps))
+    normed = ((x_f * rstd.unsqueeze(-1)) * weight.float()).to(upd.dtype).view(upd.shape)
+    return upd, normed, rstd.detach()

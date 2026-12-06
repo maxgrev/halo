@@ -19,6 +19,7 @@ import triton.language as tl
 from torch.distributed.tensor import DTensor
 
 from halo.env import env_flag, env_non_negative_int, env_str
+from halo.kernels.fused_rmsnorm_residual import launch_rmsnorm_apply_rstd
 from halo.kernels.histogram import accumulate_bincount
 from halo.kernels.triton_launch import fast_launch, int_spec_mask, tensor_spec_mask
 
@@ -804,6 +805,7 @@ class _FusedSigmoidBiasedTopK(torch.autograd.Function):
         norm_topk_prob: bool,
         eps: float,
         load_counter: torch.Tensor | None = None,
+        norm_ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         T, E = logits.shape
         topk_indices = torch.empty((T, top_k), device=logits.device, dtype=torch.int64)
@@ -960,6 +962,7 @@ class _FusedBF16CublasRouter(torch.autograd.Function):
         norm_topk_prob: bool,
         eps: float,
         load_counter: torch.Tensor | None = None,
+        norm_ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         flat_c = flat if flat.is_contiguous() else flat.contiguous()
         w_c = weight if weight.is_contiguous() else weight.contiguous()
@@ -1050,7 +1053,19 @@ class _FusedBF16CublasRouter(torch.autograd.Function):
                     accumulate_bincount(load_counter, topk_indices, E)
 
         ctx.mark_non_differentiable(topk_indices)
-        ctx.save_for_backward(flat_c, w_c, topk_indices, raw_topk_scores, denom)
+        if norm_ctx is not None and norm_ctx[0].numel() == flat_c.numel() and norm_ctx[0].dtype == flat_c.dtype:
+            saved_flat: torch.Tensor | None = None
+            saved_norm_res: torch.Tensor | None = norm_ctx[0]
+            saved_norm_rstd: torch.Tensor | None = norm_ctx[1]
+            saved_norm_w: torch.Tensor | None = norm_ctx[2]
+        else:
+            saved_flat = flat_c
+            saved_norm_res = saved_norm_rstd = saved_norm_w = None
+        ctx.save_for_backward(
+            saved_flat, w_c, topk_indices, raw_topk_scores, denom, saved_norm_res, saved_norm_rstd, saved_norm_w
+        )
+        ctx.flat_dtype = flat_c.dtype
+        ctx.flat_hidden = flat_c.shape[-1]
         ctx.num_experts = E
         ctx.top_k = top_k
         ctx.routed_scaling_factor = float(routed_scaling_factor)
@@ -1061,17 +1076,17 @@ class _FusedBF16CublasRouter(torch.autograd.Function):
     def backward(ctx, _grad_topk_indices: torch.Tensor | None, grad_topk_weights: torch.Tensor | None):
         need_dx, need_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         if grad_topk_weights is None or not (need_dx or need_dw):
-            return (None,) * 8
+            return (None,) * 9
 
-        flat_c, w_c, topk_indices, raw_topk_scores, denom = ctx.saved_tensors
+        flat_c, w_c, topk_indices, raw_topk_scores, denom, norm_res, norm_rstd, norm_w = ctx.saved_tensors
         T = topk_indices.shape[0]
         E = ctx.num_experts
         if T == 0:
-            grad_flat = torch.zeros_like(flat_c) if need_dx else None
+            grad_flat = torch.zeros((0, ctx.flat_hidden), device=w_c.device, dtype=ctx.flat_dtype) if need_dx else None
             grad_weight = torch.zeros_like(w_c) if need_dw else None
-            return grad_flat, grad_weight, None, None, None, None, None, None
+            return grad_flat, grad_weight, None, None, None, None, None, None, None
 
-        grad_logits = torch.empty((T, E), device=flat_c.device, dtype=flat_c.dtype)
+        grad_logits = torch.empty((T, E), device=w_c.device, dtype=ctx.flat_dtype)
         block_e = max(16, triton.next_power_of_2(E))
         block_k = max(8, triton.next_power_of_2(ctx.top_k))
         denom_arg = denom if denom is not None else raw_topk_scores
@@ -1119,15 +1134,17 @@ class _FusedBF16CublasRouter(torch.autograd.Function):
                 "NORM_TOPK_PROB": ctx.norm_topk_prob,
                 "num_warps": 4,
             },
-            dev_idx=flat_c.device.index if flat_c.device.index is not None else torch.cuda.current_device(),
+            dev_idx=w_c.device.index if w_c.device.index is not None else torch.cuda.current_device(),
         )
         grad_flat = grad_weight = None
         with torch.amp.autocast("cuda", enabled=False):
             if need_dx:
                 grad_flat = torch.mm(grad_logits, w_c)
             if need_dw:
+                if flat_c is None:
+                    flat_c = launch_rmsnorm_apply_rstd(norm_res.reshape(-1, ctx.flat_hidden), norm_w, norm_rstd)
                 grad_weight = torch.mm(grad_logits.t(), flat_c)
-        return grad_flat, grad_weight, None, None, None, None, None, None
+        return grad_flat, grad_weight, None, None, None, None, None, None, None
 
 
 def nemotron_fused_route(
@@ -1139,6 +1156,7 @@ def nemotron_fused_route(
     norm_topk_prob: bool = True,
     eps: float = 1e-20,
     load_counter: torch.Tensor | None = None,
+    norm_ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute Nemotron-H MoE routing ``(topk_indices, topk_weights)`` using the BF16-input Triton Tensor-Core GEMM
     (or cuBLAS FP32 ``F.linear`` fallback) and a fused Triton post-GEMM sigmoid + biased top-k + renormalization kernel
@@ -1164,6 +1182,7 @@ def nemotron_fused_route(
                 bool(norm_topk_prob),
                 float(eps),
                 load_counter,
+                norm_ctx,
             )
         if can_use_nemotron_router_triton_gemm(flat, weight):
             _ROUTER_GEMM_HITS += 1

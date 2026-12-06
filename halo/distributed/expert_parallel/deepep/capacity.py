@@ -5,9 +5,10 @@ from __future__ import annotations
 import math
 
 import torch
+import torch.distributed as dist
 
 from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
-from halo.env import env_non_negative_int
+from halo.env import env_flag, env_non_negative_int
 
 # DeepEP V1 (legacy) drives its CUDA-IPC buffer over at most this many NVLink peers; its NVSHMEM
 # internode path is not wired up here, hence ``num_rdma_bytes=0``.
@@ -41,22 +42,75 @@ class CapacityScope:
         # id(group) -> (group, generation, top_k, capacity). The group is held because its id is the
         # key, which the allocator could otherwise recycle onto a rebuilt group.
         self._entries: dict[int, tuple[object, int, int, int]] = {}
+        # id(group) -> (group, target_generation, top_k, local_tokens, work, buf) for async MAX prefetch.
+        self._pending: dict[int, tuple[object, int, int, int, object, torch.Tensor]] = {}
+        self._scalar_bufs: dict[tuple[str, int | None], torch.Tensor] = {}
+
+    def _get_scalar_buf(self, device: torch.device) -> torch.Tensor:
+        key = (device.type, device.index)
+        buf = self._scalar_bufs.get(key)
+        if buf is None:
+            buf = torch.empty((1,), device=device, dtype=torch.int64)
+            self._scalar_bufs[key] = buf
+        return buf
 
     def bump(self) -> None:
         self.generation += 1
 
-    def lookup(self, group_id: int, top_k: int) -> int | None:
+    def prefetch_async(
+        self,
+        group,
+        group_id: int,
+        top_k: int,
+        local_tokens: int,
+        device: torch.device,
+        *,
+        generation: int | None = None,
+    ) -> bool:
+        """Launch a non-blocking ``MAX`` all-reduce for ``local_tokens`` using a device-filled scalar (zero pageable
+        H2D ``cudaStreamSynchronize``) so it overlaps FSDP root AllGather and embedding before Layer 0."""
+        if not (EP_CAPACITY_DEDUP and env_flag("HALO_EP_ASYNC_CAPACITY_PREFETCH", True)):
+            return False
+        if group is None or top_k <= 0 or local_tokens <= 0 or not dist.is_initialized():
+            return False
+        if dist.get_world_size(group) <= 1:
+            return False
+        target_gen = self.generation if generation is None else int(generation)
+        prev = self._pending.pop(group_id, None)
+        if prev is not None and prev[4] is not None:
+            prev[4].wait()
+        buf = self._get_scalar_buf(device)
+        buf.fill_(int(local_tokens))
+        work = dist.all_reduce(buf, op=dist.ReduceOp.MAX, group=group, async_op=True)
+        self._pending[group_id] = (group, target_gen, int(top_k), int(local_tokens), work, buf)
+        return True
+
+    def lookup(self, group_id: int, top_k: int, *, expected_local_tokens: int | None = None) -> int | None:
         entry = self._entries.get(group_id)
-        if entry is None or entry[1] != self.generation or entry[2] != top_k:
-            return None
-        return entry[3]
+        if entry is not None and entry[1] == self.generation and entry[2] == top_k:
+            return entry[3]
+        pending = self._pending.get(group_id)
+        if pending is not None and pending[1] == self.generation and pending[2] == top_k:
+            group, _gen, _tk, prefetched_local, work, buf = self._pending.pop(group_id)
+            if work is not None:
+                work.wait()
+            if expected_local_tokens is None or prefetched_local == expected_local_tokens:
+                needed = ep_dispatch_capacity(int(buf.item()))
+                self._entries[group_id] = (group, self.generation, top_k, needed)
+                return needed
+        return None
 
     def store(self, group, group_id: int, top_k: int, capacity: int) -> None:
         self._entries[group_id] = (group, self.generation, top_k, capacity)
 
     def clear(self) -> None:
         """Drop every entry and the groups they hold (EP teardown)."""
+        for pending in self._pending.values():
+            if pending[4] is not None:
+                pending[4].wait()
+        self._pending.clear()
         self._entries.clear()
+        self._scalar_bufs.clear()
 
 
 capacity_scope = CapacityScope()

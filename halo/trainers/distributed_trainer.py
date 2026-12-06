@@ -13,12 +13,13 @@ from accelerate.utils import send_to_device
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
 from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers, free_unclaimed_ep_buffers
-from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
+from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, register_forward_generation_hook
 from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
 )
-from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.expert_parallel.moe_layer.grad_sync import deferred_expert_wgrad_scope
+from halo.distributed.fsdp import prefetch_fsdp2_root_for_next_step, reshard_fsdp2_modules
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
@@ -51,6 +52,7 @@ from halo.models.introspection.config_access import (
     snapshot_config_fields,
 )
 from halo.models.introspection.context_window import bounded_row_length
+from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
@@ -779,6 +781,80 @@ class DistributedTrainerMixin(
             _stamp_all_ones_mask(prepared, mask_shape, mask_dtype)
         return prepared
 
+    def _prefetch_ep_capacity_scope(self, inputs: Any) -> None:
+        """Start the per-forward EP token-capacity ``MAX`` all-reduce asynchronously before ``model(**inputs)`` so it
+        overlaps FSDP2 root unsharding and token embedding with zero pageable H2D sync."""
+        if (
+            not torch.cuda.is_available()
+            or self.parallelism_config.is_cp_mode
+            or capacity_scope.open_forwards != 0
+            or not isinstance(inputs, Mapping)
+            or "pixel_values" in inputs
+        ):
+            return
+        ep_layers = self._ep_layers()
+        if not ep_layers:
+            return
+        model_cfg = getattr(self._top_level_model(), "config", None)
+        if config_declares_multimodality(model_cfg):
+            return
+        input_ids = inputs.get("input_ids")
+        if not (isinstance(input_ids, torch.Tensor) and input_ids.ndim == 2 and input_ids.numel() > 0):
+            return
+        first_disp = getattr(ep_layers[0], "dispatcher", None)
+        first_group = getattr(first_disp, "dispatch_group", None)
+        first_topk = int(getattr(ep_layers[0], "top_k", 0) or 0)
+        if first_group is None or first_topk <= 0:
+            return
+        device = input_ids.device if input_ids.is_cuda else torch.device("cuda", torch.cuda.current_device())
+        capacity_scope.prefetch_async(
+            first_group,
+            id(first_group),
+            first_topk,
+            int(input_ids.numel()),
+            device,
+            generation=capacity_scope.generation + 1,
+        )
+
+    def _register_fsdp2_post_step_prefetch_hook(self) -> None:
+        """Prefetch FSDP2 root + first decoder unit right after ``optimizer.step()`` under ZeRO-2 so AllGather runs
+        concurrently with step-boundary callbacks, metrics, and DataLoader latency."""
+        if (
+            self.optimizer is None
+            or getattr(self, "_fsdp2_post_step_prefetch_registered", False)
+            or not self._fsdp_wrapped
+            or self.parallelism_config.fsdp_reshard_after_forward
+            or not torch.cuda.is_available()
+        ):
+            return
+
+        def _post_step_prefetch(_optimizer, _args, _kwargs) -> None:
+            if getattr(self, "_materializing_optimizer_state", False):
+                return
+            if not getattr(self.model, "training", False):
+                return
+            state = getattr(self, "state", None)
+            if state is None:
+                return
+            next_step = int(getattr(state, "global_step", 0)) + 1
+            max_steps = int(getattr(state, "max_steps", 0))
+            if max_steps <= 0 or next_step >= max_steps:
+                return
+            eval_strat = str(getattr(self.args, "eval_strategy", "no")).lower()
+            if eval_strat != "no" and eval_strat != "intervalstrategy.no":
+                eval_steps = int(getattr(self.args, "eval_steps", 0) or 0)
+                if eval_steps <= 0 or (next_step % eval_steps == 0):
+                    return
+            save_strat = str(getattr(self.args, "save_strategy", "no")).lower()
+            if save_strat != "no" and save_strat != "savestrategy.no":
+                save_steps = int(getattr(self.args, "save_steps", 0) or 0)
+                if save_steps <= 0 or (next_step % save_steps == 0):
+                    return
+            prefetch_fsdp2_root_for_next_step(self._top_level_model())
+
+        self.optimizer.register_step_post_hook(_post_step_prefetch)
+        self._fsdp2_post_step_prefetch_registered = True
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
@@ -792,8 +868,10 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
+        self._prefetch_ep_capacity_scope(inputs)
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            with deferred_expert_wgrad_scope():
+                loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
@@ -852,6 +930,7 @@ class DistributedTrainerMixin(
 
         self._register_grad_sync_step_hooks()
         self._install_nonfinite_step_skip()
+        self._register_fsdp2_post_step_prefetch_hook()
         return self.optimizer
 
     def cleanup_ep(self):

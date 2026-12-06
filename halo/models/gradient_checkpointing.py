@@ -203,10 +203,10 @@ def _resolve_rank_uniform_tokens(
     if dist.get_world_size(dispatch_group) <= 1:
         return local_tokens
     gid = id(dispatch_group)
-    cached = capacity_scope.lookup(gid, top_k)
+    cached = capacity_scope.lookup(gid, top_k, expected_local_tokens=local_tokens)
     if cached is not None:
         return cached
-    cap = torch.tensor([local_tokens], device=device, dtype=torch.int64)
+    cap = torch.empty((1,), device=device, dtype=torch.int64).fill_(int(local_tokens))
     dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=dispatch_group)
     needed = ep_dispatch_capacity(int(cap.item()))
     capacity_scope.store(dispatch_group, gid, top_k, needed)

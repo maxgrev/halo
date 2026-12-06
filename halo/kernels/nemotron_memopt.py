@@ -79,22 +79,20 @@ def should_recompute_up_layer(layer_key: int, n_tokens: int) -> bool:
     from ``sorted_tokens`` in backward.
 
     Active above ``HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_MIN_TOKENS`` (default 16,384) on the first
-    ``HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS`` MoE layers (default 4 on <170 GiB H200, 0 on >=170 GiB B200),
-    keeping ``up_out`` resident on the highest-index layers that free first in backward.
+    ``HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS`` MoE layers: default 0 on >=135 GiB H200/B200 (Phase 9 HBM knapsack
+    frees ~18 GiB at 49k via Mamba ``drop_scan``, MoE ``recompute_flat``, and ``save_recv_x``), and 4 on <135 GiB GPUs
+    such as 80 GiB H100.
     """
     if not nemotron_memopt_ffn_enabled():
         return False
     min_tokens = env_non_negative_int("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_MIN_TOKENS", 16384)
     if n_tokens <= min_tokens:
         return False
-    default_recompute = (
-        0
-        if (
-            torch.cuda.is_available()
-            and torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024**3) >= 170.0
-        )
-        else 4
-    )
+    if torch.cuda.is_available():
+        vram_gib = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory / (1024**3)
+        default_recompute = 0 if vram_gib >= 135.0 else 4
+    else:
+        default_recompute = 4
     max_layers = env_non_negative_int("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", default_recompute)
     if max_layers <= 0:
         return False

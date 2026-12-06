@@ -4,6 +4,7 @@ sweep, which every rank enters."""
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -30,6 +31,44 @@ _FLUSH_CALLBACK_QUEUED: bool = False
 _SIDE_COMPUTE_STREAMS: dict[int, torch.cuda.Stream] = {}
 # Dedicated high-priority streams for off-stream DP bucket pack + async all-reduce.
 _DP_SYNC_STREAMS: dict[int, torch.cuda.Stream] = {}
+# Process-global scope depth for cross-layer deferred EP-local expert wgrads (drains at end of backward).
+# Must NOT be threading.local(): PyTorch's CUDA autograd engine executes Function.backward on its dedicated
+# device worker thread, which would otherwise see depth == 0.
+_DEFERRED_EXPERT_WGRAD_DEPTH: int = 0
+_DEFERRED_EXPERT_WGRAD_FLUSHERS: list[Callable[[], int]] = []
+
+
+def register_deferred_expert_wgrad_flusher(flusher: Callable[[], int]) -> None:
+    """Register an EP family's deferred expert-wgrad flusher (idempotent)."""
+    if flusher not in _DEFERRED_EXPERT_WGRAD_FLUSHERS:
+        _DEFERRED_EXPERT_WGRAD_FLUSHERS.append(flusher)
+
+
+def in_deferred_expert_wgrad_scope() -> bool:
+    """True inside a trainer ``loss.backward()`` scope where EP-local ``param.grad`` accumulation is guaranteed."""
+    return _DEFERRED_EXPERT_WGRAD_DEPTH > 0
+
+
+def flush_all_deferred_expert_wgrads() -> int:
+    """Flush every registered EP family's deferred expert-wgrad queue."""
+    total = 0
+    for flusher in _DEFERRED_EXPERT_WGRAD_FLUSHERS:
+        total += flusher()
+    return total
+
+
+@contextlib.contextmanager
+def deferred_expert_wgrad_scope():
+    """Enable cross-layer deferred expert wgrad accumulation for ``loss.backward()`` and guarantee flush on exit."""
+    global _DEFERRED_EXPERT_WGRAD_DEPTH
+    _DEFERRED_EXPERT_WGRAD_DEPTH += 1
+    try:
+        yield
+    finally:
+        try:
+            flush_all_deferred_expert_wgrads()
+        finally:
+            _DEFERRED_EXPERT_WGRAD_DEPTH = max(0, _DEFERRED_EXPERT_WGRAD_DEPTH - 1)
 
 
 def _get_dp_sync_stream(dev_idx: int) -> torch.cuda.Stream:

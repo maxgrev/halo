@@ -24,7 +24,12 @@ from halo.kernels.fused_relu2 import (
     fused_relu2_op,
     is_relu2_activation,
 )
-from halo.kernels.fused_rmsnorm_residual import fused_add_rmsnorm, fused_rmsnorm, fused_rmsnorm_enabled
+from halo.kernels.fused_rmsnorm_residual import (
+    fused_add_rmsnorm,
+    fused_add_rmsnorm_with_rstd,
+    fused_rmsnorm,
+    fused_rmsnorm_enabled,
+)
 from halo.kernels.nemotron_mamba_memopt import (
     can_use_nemotron_mamba_memopt,
     nemotron_add_rmsnorm_mamba_memopt_forward,
@@ -767,6 +772,7 @@ def _patch_block_forward() -> None:
                     list(kwargs.keys()),
                 )
 
+        moe_norm_ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
         if prev_residual is not None:
             if (
                 not in_recompute
@@ -775,9 +781,20 @@ def _patch_block_forward() -> None:
                 and prev_residual.shape == hidden_states.shape
                 and prev_residual.dtype == hidden_states.dtype == norm.weight.dtype
             ):
-                residual, hidden_states = fused_add_rmsnorm(
-                    prev_residual, hidden_states, norm.weight, norm.variance_epsilon
-                )
+                if (
+                    self.block_type == "moe"
+                    and hidden_states.numel() // hidden_states.shape[-1] > 32768
+                    and getattr(self.mixer, "_supports_norm_recompute_flat", False)
+                    and env_flag("HALO_NEMOTRON_MOE_RECOMPUTE_FLAT", True)
+                ):
+                    residual, hidden_states, norm_rstd = fused_add_rmsnorm_with_rstd(
+                        prev_residual, hidden_states, norm.weight, norm.variance_epsilon
+                    )
+                    moe_norm_ctx = (residual.detach(), norm_rstd.detach(), norm.weight.detach())
+                else:
+                    residual, hidden_states = fused_add_rmsnorm(
+                        prev_residual, hidden_states, norm.weight, norm.variance_epsilon
+                    )
             else:
                 residual = prev_residual + hidden_states
                 norm_input = residual if residual.dtype == norm.weight.dtype else residual.to(dtype=norm.weight.dtype)
@@ -808,6 +825,12 @@ def _patch_block_forward() -> None:
                 use_cache=use_cache,
                 **kwargs,
             )
+        elif moe_norm_ctx is not None:
+            self.mixer._halo_norm_ctx = moe_norm_ctx
+            try:
+                delta = self.mixer(hidden_states)
+            finally:
+                self.mixer._halo_norm_ctx = None
         else:
             delta = self.mixer(hidden_states)
 

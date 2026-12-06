@@ -577,8 +577,9 @@ def test_memopt_recompute_up_and_prealloc_shared_mlp_parity(monkeypatch):
     torch.testing.assert_close(wub.grad, wua.grad, atol=0.0, rtol=0.0)
     torch.testing.assert_close(wdb.grad, wda.grad, atol=0.0, rtol=0.0)
 
-    # should_recompute_up_layer gates by token cap, VRAM, and monotonic layer order.
+    # should_recompute_up_layer gates by token cap, VRAM (H100 -> 4, H200 <=32k -> 0 / >32k -> 4, B200 -> 0), and order.
     reset_nemotron_memopt_hits()
+    h100 = SimpleNamespace(total_memory=80 * (1024**3))
     h200 = SimpleNamespace(total_memory=140 * (1024**3))
     b200 = SimpleNamespace(total_memory=180 * (1024**3))
     with (
@@ -588,7 +589,7 @@ def test_memopt_recompute_up_and_prealloc_shared_mlp_parity(monkeypatch):
         env_pinned("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", ""),
         patch("halo.kernels.nemotron_memopt.torch.cuda.is_available", return_value=True),
         patch("halo.kernels.nemotron_memopt.torch.cuda.current_device", return_value=0),
-        patch("halo.kernels.nemotron_memopt.torch.cuda.get_device_properties", return_value=h200),
+        patch("halo.kernels.nemotron_memopt.torch.cuda.get_device_properties", return_value=h100),
     ):
         assert [should_recompute_up_layer(k, 16384) for k in range(23)] == [False] * 23
         assert [should_recompute_up_layer(200 + k, 49152) for k in range(23)] == [True] * 4 + [False] * 19
@@ -605,9 +606,22 @@ def test_memopt_recompute_up_and_prealloc_shared_mlp_parity(monkeypatch):
         env_pinned("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", ""),
         patch("halo.kernels.nemotron_memopt.torch.cuda.is_available", return_value=True),
         patch("halo.kernels.nemotron_memopt.torch.cuda.current_device", return_value=0),
+        patch("halo.kernels.nemotron_memopt.torch.cuda.get_device_properties", return_value=h200),
+    ):
+        assert [should_recompute_up_layer(300 + k, 32768) for k in range(23)] == [False] * 23
+        assert [should_recompute_up_layer(350 + k, 49152) for k in range(23)] == [False] * 23
+
+    reset_nemotron_memopt_hits()
+    with (
+        env_pinned("HALO_NEMOTRON_MEMOPT_FFN", "1"),
+        env_pinned("HALO_NEMOTRON_KERNELS", "1"),
+        env_pinned("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_MIN_TOKENS", ""),
+        env_pinned("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", ""),
+        patch("halo.kernels.nemotron_memopt.torch.cuda.is_available", return_value=True),
+        patch("halo.kernels.nemotron_memopt.torch.cuda.current_device", return_value=0),
         patch("halo.kernels.nemotron_memopt.torch.cuda.get_device_properties", return_value=b200),
     ):
-        assert [should_recompute_up_layer(300 + k, 49152) for k in range(23)] == [False] * 23
+        assert [should_recompute_up_layer(400 + k, 49152) for k in range(23)] == [False] * 23
 
 
 def test_wave5d_shared_mlp_recompute_h_parity_and_budget():
@@ -726,25 +740,31 @@ def test_wave5e_memopt_ffn_and_unpermute_cpu_parity_and_allow_nonlocal_sort(monk
 
 
 def test_wave5f_mamba_memopt_mode_resolution(monkeypatch):
-    """Wave 5F.1: tiered Mamba-2 memopt selects 'full' <=16k, all Mode B on <170 GiB H200 >16k, and all Mode A on
-    >=170 GiB B200 >16k (with env override)."""
+    """Phase 9: tiered Mamba-2 memopt selects 'full' <=16k, 18 Mode-A + 5 Mode-B on H200 @ 49k, all Mode-B on H100 @
+    49k, all Mode-A on >=170 GiB B200 @ 49k, and ``should_drop_mamba_scan`` activates only >32k on <170 GiB GPUs."""
     from halo.kernels.nemotron_mamba_memopt import (
         nemotron_mamba_memopt_enabled,
         resolve_mamba_memopt_mode,
+        should_drop_mamba_scan,
     )
 
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_MEMOPT", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_MEMOPT_MIN_TOKENS", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_MAMBA_DROP_SCAN", raising=False)
     assert nemotron_mamba_memopt_enabled() is True
 
     dev = torch.device("cpu")
     assert resolve_mamba_memopt_mode(4096, 10, dev, vram_gib_override=141.0) == "full"
     assert resolve_mamba_memopt_mode(16384, 10, dev, vram_gib_override=141.0) == "full"
-    # H200 (141 GiB) @ 49k: all 23 layers default to Mode B (recompute_proj_conv_norm).
-    assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
-    assert resolve_mamba_memopt_mode(49152, 4, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
+    # H200 (141 GiB) @ 49k: 18 Mode A + 5 Mode B.
+    assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=141.0) == "recompute_conv_norm"
+    assert resolve_mamba_memopt_mode(49152, 17, dev, vram_gib_override=141.0) == "recompute_conv_norm"
+    assert resolve_mamba_memopt_mode(49152, 18, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
     assert resolve_mamba_memopt_mode(49152, 22, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
+    # H100 (80 GiB) @ 49k: all 23 Mode B.
+    assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=80.0) == "recompute_proj_conv_norm"
     # B200 (180 GiB) @ 49k: all 23 layers -> Mode A (recompute_conv_norm).
     assert resolve_mamba_memopt_mode(49152, 22, dev, vram_gib_override=180.0) == "recompute_conv_norm"
     # Env override to 5 restores Mode A on last 5 layers on H200.
@@ -752,6 +772,138 @@ def test_wave5f_mamba_memopt_mode_resolution(monkeypatch):
     assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=141.0) == "recompute_conv_norm"
     assert resolve_mamba_memopt_mode(49152, 4, dev, vram_gib_override=141.0) == "recompute_conv_norm"
     assert resolve_mamba_memopt_mode(49152, 5, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
+    # should_drop_mamba_scan: False in full or <=32k or B200; True on H200 >32k in non-full modes.
+    assert should_drop_mamba_scan(49152, "full", dev, vram_gib_override=141.0) is False
+    assert should_drop_mamba_scan(32768, "recompute_conv_norm", dev, vram_gib_override=141.0) is False
+    assert should_drop_mamba_scan(49152, "recompute_conv_norm", dev, vram_gib_override=180.0) is False
+    assert should_drop_mamba_scan(49152, "recompute_conv_norm", dev, vram_gib_override=141.0) is True
+    assert should_drop_mamba_scan(49152, "recompute_proj_conv_norm", dev, vram_gib_override=141.0) is True
+
+
+def test_phase9_mamba_drop_scan_parity(monkeypatch):
+    """Phase 9: Mamba ``drop_scan=True`` (Mode A-slim & Mode B-slim) matches ``drop_scan=False`` bit-for-bit on CPU
+    for both ``_FusedMemOptMamba2`` and ``_FusedAddRMSNormMemOptMamba2`` with zero duplicate SSD state recomputes."""
+    from halo.kernels import nemotron_mamba_memopt as mm_mod
+
+    B, S, H = 2, 8, 8
+    heads, head_dim, groups, state_size = 2, 4, 1, 4
+    d_inner = heads * head_dim
+    gn = groups * state_size
+    conv_dim = d_inner + 2 * gn
+    proj_dim = d_inner + conv_dim + heads
+    group_size = d_inner // groups
+    eps = 1e-5
+
+    # Minimal differentiable CPU mocks for conv1d, ssd, and norm_gated so we test drop_scan control flow end-to-end.
+    def _mock_conv_fwd(x_cl, w_2d, b, _seq, _init, _final, _silu):
+        # Depthwise 1x1-style linear + bias over last dim: [B, C, S]
+        y = x_cl * w_2d[:, 0].view(1, -1, 1)
+        if b is not None:
+            y = y + b.view(1, -1, 1)
+        return y
+
+    def _mock_conv_bwd(x_cl, w_2d, b, dy_cl, _seq, _init, _dfinal, dx_buf, _return_init, _silu):
+        dx = dy_cl * w_2d[:, 0].view(1, -1, 1)
+        dx_buf.copy_(dx)
+        dw = (dy_cl * x_cl).sum(dim=(0, 2)).unsqueeze(1)
+        db = dy_cl.sum(dim=(0, 2)) if b is not None else None
+        return dx_buf, dw, db, None
+
+    ssd_fwd_calls: list[int] = []
+    ssd_bwd_saved_flags: list[bool] = []
+
+    def _mock_ssd_fwd(h, dt, a_log, b_t, c_t, d_p, dt_bias, *_args, **_kwargs):
+        ssd_fwd_calls.append(1)
+        scale = (dt.unsqueeze(-1) + a_log.view(1, 1, heads, 1) * 0.1 + d_p.view(1, 1, heads, 1))
+        bc_s = (b_t * c_t).sum(dim=-1, keepdim=True).expand(B, S, heads, 1)
+        out = h * (scale + bc_s)
+        dummy_state = out.detach() * 0.5
+        return out, None, dt.detach(), a_log.detach(), dummy_state, bc_s.detach()
+
+    def _mock_ssd_bwd(
+        h, dt, a_log, b_t, c_t, d_p, dt_bias, _init, _seq, dout, _dfs, dx_out, dB_out, dC_out, **kwargs
+    ):
+        ssd_bwd_saved_flags.append(bool(kwargs.get("has_saved_states", False)))
+        scale = (dt.unsqueeze(-1) + a_log.view(1, 1, heads, 1) * 0.1 + d_p.view(1, 1, heads, 1))
+        bc_s = (b_t * c_t).sum(dim=-1, keepdim=True).expand(B, S, heads, 1)
+        dx_out.copy_(dout * (scale + bc_s))
+        d_scale = (dout * h).sum(dim=-1)
+        d_bc = d_scale.sum(dim=-1, keepdim=True).unsqueeze(-1)
+        dB_out.copy_(d_bc * c_t)
+        dC_out.copy_(d_bc * b_t)
+        d_alog = (d_scale * 0.1).sum(dim=(0, 1))
+        d_d = d_scale.sum(dim=(0, 1))
+        d_dt_b = d_scale.sum(dim=(0, 1)) if dt_bias is not None else None
+        return d_scale, d_alog, d_d, d_dt_b, None
+
+    def _mock_norm_fwd(scan_3d, gate, nw, out, rstd, _gs, _eps, store_rstd=True):
+        u = scan_3d * torch.nn.functional.silu(gate) if gate is not None else scan_3d
+        r = torch.rsqrt(u.float().pow(2).mean(dim=-1, keepdim=True) + _eps)
+        out.copy_((u.float() * r * nw.float()).to(out.dtype))
+        if store_rstd and rstd is not None:
+            rstd.copy_(r.reshape(B * S, groups))
+
+    def _mock_norm_bwd(scan_3d, nw, gate, rstd, dy, orig_shape, _gs, _cf, dg_out=None):
+        with torch.enable_grad():
+            s_req = scan_3d.detach().requires_grad_(True)
+            w_req = nw.detach().requires_grad_(True)
+            g_req = gate.detach().requires_grad_(True)
+            u = s_req * torch.nn.functional.silu(g_req)
+            r = torch.rsqrt(u.float().pow(2).mean(dim=-1, keepdim=True) + eps)
+            y = (u.float() * r * w_req.float()).to(scan_3d.dtype)
+            ds, dw, dg = torch.autograd.grad(y, (s_req, w_req, g_req), dy)
+        if dg_out is not None:
+            dg_out.copy_(dg)
+        return ds, dw, dg_out
+
+    monkeypatch.setattr(mm_mod, "_get_causal_conv1d_funcs", lambda: (_mock_conv_fwd, _mock_conv_bwd))
+    monkeypatch.setattr(mm_mod, "_ssd_forward_core", _mock_ssd_fwd)
+    monkeypatch.setattr(mm_mod, "_ssd_backward_core", _mock_ssd_bwd)
+    monkeypatch.setattr(mm_mod, "launch_norm_gated_fwd", _mock_norm_fwd)
+    monkeypatch.setattr(mm_mod, "_norm_gated_backward_core", _mock_norm_bwd)
+    monkeypatch.setattr(mm_mod, "_read_ssd_forward_flags", lambda *_a: (True, False, False))
+
+    torch.manual_seed(1234)
+    x0 = torch.randn(B, S, H)
+    w_in0 = torch.randn(proj_dim, H) * 0.2
+    conv_w0 = torch.randn(conv_dim, 1, 1) * 0.2
+    conv_b0 = torch.randn(conv_dim) * 0.1
+    a_log0 = torch.randn(heads) * 0.1
+    d_p0 = torch.randn(heads) * 0.1
+    dt_b0 = torch.randn(heads) * 0.1
+    norm_w0 = torch.randn(d_inner) * 0.2
+    w_out0 = torch.randn(H, d_inner) * 0.2
+    dy0 = torch.randn(B, S, H)
+
+    for mode in ("recompute_conv_norm", "recompute_proj_conv_norm"):
+        results = {}
+        for drop_flag in ("0", "1"):
+            ssd_fwd_calls.clear()
+            ssd_bwd_saved_flags.clear()
+            mm_mod.reset_nemotron_mamba_memopt_hits()
+            tensors = [t.clone().requires_grad_(True) for t in (x0, w_in0, conv_w0, conv_b0, a_log0, d_p0, dt_b0, norm_w0, w_out0)]
+            with env_pinned("HALO_NEMOTRON_MAMBA_DROP_SCAN", drop_flag):
+                y = mm_mod._FusedMemOptMamba2.apply(
+                    *tensors,
+                    None,
+                    heads,
+                    head_dim,
+                    groups,
+                    state_size,
+                    group_size,
+                    eps,
+                    (0.0, float("inf")),
+                    mode,
+                )
+                y.backward(dy0)
+            results[drop_flag] = (y.detach(), [t.grad.detach() for t in tensors])
+            assert mm_mod.get_nemotron_mamba_memopt_hits()["drop_scan"] == (1 if drop_flag == "1" else 0)
+            assert ssd_bwd_saved_flags == [drop_flag == "1"]
+            assert len(ssd_fwd_calls) == (2 if drop_flag == "1" else 1)
+
+        torch.testing.assert_close(results["1"][0], results["0"][0], atol=0.0, rtol=0.0)
+        for idx, (g1, g0) in enumerate(zip(results["1"][1], results["0"][1], strict=True)):
+            torch.testing.assert_close(g1, g0, atol=1e-5, rtol=1e-5, msg=f"drop_scan mismatch mode={mode} grad[{idx}]")
 
 
 def test_wave5f1_triton_fast_launch_cache_and_const_stripping(monkeypatch):

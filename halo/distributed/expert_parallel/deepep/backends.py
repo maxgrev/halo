@@ -367,7 +367,7 @@ class _ElasticBackend(DeepEPBackend):
         """The arena capacity this forward needs: the first MoE layer all-reduces it, the rest reuse it."""
         d = self._d
         gid = id(d.dispatch_group)
-        cached = capacity_scope.lookup(gid, num_topk) if EP_CAPACITY_DEDUP else None
+        cached = capacity_scope.lookup(gid, num_topk, expected_local_tokens=num_tokens) if EP_CAPACITY_DEDUP else None
         if cached is not None:
             # Judged against the group capacity, as per-layer counts are data-dependent per rank: the rank
             # that outgrows it raises while its peers wait in the dispatch for HALO_DEEPEP_GPU_TIMEOUT_SECONDS.
@@ -380,7 +380,7 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
+        cap = torch.empty((1,), device="cuda", dtype=torch.int64).fill_(int(num_tokens))
         dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
         needed = ep_dispatch_capacity(int(cap.item()))
         if EP_CAPACITY_DEDUP:
@@ -601,9 +601,9 @@ class _LegacyBackend(DeepEPBackend):
         if max_allowed <= 0:
             return 0
         gid = id(self._d.dispatch_group)
-        max_per_rank = capacity_scope.lookup(gid, num_topk)
+        max_per_rank = capacity_scope.lookup(gid, num_topk, expected_local_tokens=num_tokens)
         if max_per_rank is None:
-            cap = torch.tensor([num_tokens], device=device, dtype=torch.int64)
+            cap = torch.empty((1,), device=device, dtype=torch.int64).fill_(int(num_tokens))
             dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=self._d.dispatch_group)
             max_per_rank = ep_dispatch_capacity(int(cap.item()))
             capacity_scope.store(self._d.dispatch_group, gid, num_topk, max_per_rank)

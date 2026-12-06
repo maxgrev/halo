@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import inspect
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -15,21 +16,31 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from halo.distributed import fsdp as fsdp_mod
 from halo.distributed.expert_parallel.deepep import backends as backends_mod
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
 from halo.distributed.expert_parallel.families import nemotron_h as nemotron_ep_mod
 from halo.distributed.expert_parallel.families.nemotron_h import (
     _NemotronAsyncMoERoutedAndShared,
     _NemotronDualChunkMoERoutedAndShared,
+    flush_deferred_expert_wgrads,
+    get_nemotron_deferred_wgrad_hits,
     moe_place_fast_scatter_enabled,
+    nemotron_deferred_wgrad_scope,
     nemotron_fused_relu2_fwd_bwd_enabled,
     nemotron_save_relu2_small_enabled,
+    reset_nemotron_deferred_wgrad_hits,
 )
 from halo.distributed.expert_parallel.moe_layer import grad_sync as grad_sync_mod
+from halo.kernels.fused_rmsnorm_residual import fused_add_rmsnorm_with_rstd
 from halo.kernels.moe_permute import padded_gather_reduce
 from halo.kernels.moe_route_sort import counting_sort_forward_cuda
 from halo.kernels.nemotron_mamba_memopt import resolve_mamba_memopt_mode
-from halo.kernels.nemotron_memopt import get_nemotron_memopt_hits, reset_nemotron_memopt_hits
+from halo.kernels.nemotron_memopt import (
+    get_nemotron_memopt_hits,
+    reset_nemotron_memopt_hits,
+    should_recompute_up_layer,
+)
 
 
 class _MockEventOverlap:
@@ -948,11 +959,12 @@ def test_phase7b_partial_grad_masks_saved_a_and_fused(
 
 
 def test_mamba_memopt_mode_32k_tiering_and_overrides(monkeypatch):
-    """Phase 7B/Wave 4: ``resolve_mamba_memopt_mode`` uses ``full`` at ``<=16384``, all 23 Mode-A at ``32768`` on
-    140 GiB H200, 0 Mode-A + 23 Mode-B at ``49152`` on 140 GiB H200, and respects explicit overrides."""
+    """Phase 9: ``resolve_mamba_memopt_mode`` uses ``full`` at ``<=16384``, all 23 Mode-A at ``32768`` on
+    140 GiB H200, 18 Mode-A + 5 Mode-B at ``49152`` on 140 GiB H200 (0 Mode-A on 80 GiB H100), and honors overrides."""
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_MEMOPT_MIN_TOKENS", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_32K", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", raising=False)
     dev = torch.device("cpu")
 
     # <= 16384 -> full across all 23 layers
@@ -963,9 +975,14 @@ def test_mamba_memopt_mode_32k_tiering_and_overrides(monkeypatch):
     modes_32k = [resolve_mamba_memopt_mode(32768, r, dev, vram_gib_override=140.0) for r in range(23)]
     assert modes_32k == ["recompute_conv_norm"] * 23
 
-    # 49152 on 140 GiB H200 -> 0 Mode-A + 23 Mode-B
+    # 49152 on 140 GiB H200 -> 18 Mode-A + 5 Mode-B
     modes_49k = [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)]
-    assert modes_49k == ["recompute_proj_conv_norm"] * 23
+    assert modes_49k == ["recompute_conv_norm"] * 18 + ["recompute_proj_conv_norm"] * 5
+
+    # 49152 on 80 GiB H100 -> 0 Mode-A + 23 Mode-B
+    assert [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=80.0) for r in range(23)] == [
+        "recompute_proj_conv_norm"
+    ] * 23
 
     # B200 (>= 170 GiB) -> all 23 Mode-A at both 32768 and 49152
     assert [resolve_mamba_memopt_mode(32768, r, dev, vram_gib_override=180.0) for r in range(23)] == [
@@ -980,9 +997,9 @@ def test_mamba_memopt_mode_32k_tiering_and_overrides(monkeypatch):
     modes_32k_custom = [resolve_mamba_memopt_mode(32768, r, dev, vram_gib_override=140.0) for r in range(23)]
     assert modes_32k_custom[:8] == ["recompute_conv_norm"] * 8
     assert modes_32k_custom[8:] == ["recompute_proj_conv_norm"] * 15
-    assert [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)] == [
-        "recompute_proj_conv_norm"
-    ] * 23
+    assert [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)] == (
+        ["recompute_conv_norm"] * 18 + ["recompute_proj_conv_norm"] * 5
+    )
 
     # Explicit HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS overrides ALL token counts (> min_tokens)
     monkeypatch.setenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", "5")
@@ -995,6 +1012,573 @@ def test_mamba_memopt_mode_32k_tiering_and_overrides(monkeypatch):
     assert [resolve_mamba_memopt_mode(32768, r, dev, vram_gib_override=140.0) for r in range(23)] == [
         "recompute_proj_conv_norm"
     ] * 23
+
+
+def test_phase8_cross_layer_deferred_wgrad_parity_accum_and_guards(monkeypatch):
+    """Phase 8A: cross-layer deferred ``dW_down`` + ``dW_up`` matches eager across multi-layer stacks & grad-accum=2,
+    honors kill-switch ``=0``, returns real grads to ``autograd.grad`` outside scope, and handles HBM-cap fallback."""
+    monkeypatch.delenv("HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_DEFER_WGRAD_MAX_HBM_FRAC", raising=False)
+    num_local = 4
+    n_layers = 3
+
+    probs = [_make_problem(10, num_local_experts=num_local, seed=900 + i) for i in range(n_layers)]
+    ref_x = probs[0][0].clone().requires_grad_(True)
+    cand_x = probs[0][0].clone().requires_grad_(True)
+
+    ref_params = []
+    cand_params = []
+    for _, _, weights, up_p, down_p, su_w, sd_w, _ in probs:
+        ref_params.append(
+            (
+                weights.clone().requires_grad_(True),
+                torch.nn.Parameter(up_p.clone()),
+                torch.nn.Parameter(down_p.clone()),
+                torch.nn.Parameter(su_w.clone()),
+                torch.nn.Parameter(sd_w.clone()),
+            )
+        )
+        cand_params.append(
+            (
+                weights.clone().requires_grad_(True),
+                torch.nn.Parameter(up_p.clone()),
+                torch.nn.Parameter(down_p.clone()),
+                torch.nn.Parameter(su_w.clone()),
+                torch.nn.Parameter(sd_w.clone()),
+            )
+        )
+
+    grad_out = probs[-1][7]
+
+    # Run 2 microsteps (gradient_accumulation_steps=2) to verify += accumulation semantics
+    reset_nemotron_deferred_wgrad_hits()
+    for _micro in range(2):
+        h_ref = ref_x
+        for i in range(n_layers):
+            w, up, dn, su, sd = ref_params[i]
+            h_ref = _eager_nemotron_moe_and_shared(h_ref, probs[i][1], w, up, dn, su, sd, num_local)
+        h_ref.backward(grad_out)
+
+        with nemotron_deferred_wgrad_scope():
+            h_cand = cand_x
+            for i in range(n_layers):
+                w, up, dn, su, sd = cand_params[i]
+                backend = _MockDeepEPBackend(num_local, async_dispatch=True, pad_extra_rows=2)
+                h_cand = _NemotronAsyncMoERoutedAndShared.apply(
+                    h_cand,
+                    probs[i][1],
+                    w,
+                    up,
+                    dn,
+                    su,
+                    sd,
+                    backend,
+                    num_local,
+                    torch.float32,
+                    0,
+                    False,
+                    950 + i,
+                    False,
+                    False,
+                )
+            h_cand.backward(grad_out)
+
+    hits = get_nemotron_deferred_wgrad_hits()
+    assert hits["enqueued_down"] == 2 * n_layers
+    assert hits["enqueued_up"] == 2 * n_layers
+    assert hits["flushed"] == 4 * n_layers
+    assert flush_deferred_expert_wgrads() == 0
+
+    torch.testing.assert_close(cand_x.grad, ref_x.grad, atol=1e-4, rtol=1e-4)
+    for i in range(n_layers):
+        for r_p, c_p in zip(ref_params[i], cand_params[i], strict=True):
+            assert c_p.grad is not None
+            torch.testing.assert_close(c_p.grad, r_p.grad, atol=1e-4, rtol=1e-4)
+
+    # Outside nemotron_deferred_wgrad_scope(), torch.autograd.grad MUST receive real grad_up and grad_down (0 hits)
+    reset_nemotron_deferred_wgrad_hits()
+    flat, experts, weights, up_p, down_p, su_w, sd_w, g_out = probs[0]
+    p_up = torch.nn.Parameter(up_p.clone())
+    p_dn = torch.nn.Parameter(down_p.clone())
+    out = _NemotronAsyncMoERoutedAndShared.apply(
+        flat.clone().requires_grad_(True),
+        experts,
+        weights.clone().requires_grad_(True),
+        p_up,
+        p_dn,
+        su_w.clone().requires_grad_(True),
+        sd_w.clone().requires_grad_(True),
+        _MockDeepEPBackend(num_local, async_dispatch=True),
+        num_local,
+        torch.float32,
+        0,
+        False,
+        990,
+        False,
+        False,
+    )
+    g_up, g_dn = torch.autograd.grad(out, (p_up, p_dn), g_out)
+    assert g_up is not None and g_dn is not None
+    h_outside = get_nemotron_deferred_wgrad_hits()
+    assert h_outside["flushed"] == 0
+    assert h_outside["skip_not_scope"] >= 2
+
+    # Kill-switch HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD=0 -> 0 enqueues even inside scope
+    monkeypatch.setenv("HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD", "0")
+    reset_nemotron_deferred_wgrad_hits()
+    p_up2 = torch.nn.Parameter(up_p.clone())
+    p_dn2 = torch.nn.Parameter(down_p.clone())
+    with nemotron_deferred_wgrad_scope():
+        out2 = _NemotronAsyncMoERoutedAndShared.apply(
+            flat.clone().requires_grad_(True),
+            experts,
+            weights.clone().requires_grad_(True),
+            p_up2,
+            p_dn2,
+            su_w.clone().requires_grad_(True),
+            sd_w.clone().requires_grad_(True),
+            _MockDeepEPBackend(num_local, async_dispatch=True),
+            num_local,
+            torch.float32,
+            0,
+            False,
+            991,
+            False,
+            False,
+        )
+        out2.backward(g_out)
+    h_disabled = get_nemotron_deferred_wgrad_hits()
+    assert h_disabled["flushed"] == 0
+    assert h_disabled["skip_disabled"] >= 2
+    torch.testing.assert_close(p_up2.grad, g_up, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(p_dn2.grad, g_dn, atol=1e-4, rtol=1e-4)
+
+    # HBM-cap fallback -> hbm_skipped > 0 and exact grads still computed inline
+    monkeypatch.delenv("HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD", raising=False)
+    monkeypatch.setattr(nemotron_ep_mod, "_has_defer_hbm_headroom", lambda _dev, _bytes: (
+        nemotron_ep_mod._DEFERRED_WGRAD_HITS.__setitem__(
+            "hbm_skipped", nemotron_ep_mod._DEFERRED_WGRAD_HITS["hbm_skipped"] + 1
+        )
+        or False
+    ))
+    reset_nemotron_deferred_wgrad_hits()
+    p_up3 = torch.nn.Parameter(up_p.clone())
+    p_dn3 = torch.nn.Parameter(down_p.clone())
+    with nemotron_deferred_wgrad_scope():
+        out3 = _NemotronAsyncMoERoutedAndShared.apply(
+            flat.clone().requires_grad_(True),
+            experts,
+            weights.clone().requires_grad_(True),
+            p_up3,
+            p_dn3,
+            su_w.clone().requires_grad_(True),
+            sd_w.clone().requires_grad_(True),
+            _MockDeepEPBackend(num_local, async_dispatch=True),
+            num_local,
+            torch.float32,
+            0,
+            False,
+            992,
+            False,
+            False,
+        )
+        out3.backward(g_out)
+    h3 = get_nemotron_deferred_wgrad_hits()
+    assert h3["hbm_skipped"] >= 2
+    assert h3["flushed"] == 0
+    torch.testing.assert_close(p_up3.grad, g_up, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(p_dn3.grad, g_dn, atol=1e-4, rtol=1e-4)
+
+
+def test_phase8_cross_thread_deferred_wgrad(monkeypatch):
+    """Phase 8B: deferred wgrad scope entered on main thread must be visible when backward runs on a worker thread
+    (matching PyTorch's CUDA autograd engine, which runs Function.backward on a dedicated device worker thread)."""
+    monkeypatch.delenv("HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD", raising=False)
+    reset_nemotron_deferred_wgrad_hits()
+
+    num_local = 4
+    flat, experts, weights, up_p, down_p, su_w, sd_w, grad_out = _make_problem(
+        n_tokens=10, num_local_experts=num_local, num_global_experts=6, dtype=torch.float32, seed=811
+    )
+    ref_x = flat.clone().requires_grad_(True)
+    ref_w = weights.clone().requires_grad_(True)
+    ref_up = torch.nn.Parameter(up_p.clone())
+    ref_dn = torch.nn.Parameter(down_p.clone())
+    ref_su = torch.nn.Parameter(su_w.clone())
+    ref_sd = torch.nn.Parameter(sd_w.clone())
+    _eager_nemotron_moe_and_shared(ref_x, experts, ref_w, ref_up, ref_dn, ref_su, ref_sd, num_local).backward(grad_out)
+
+    cand_x = flat.clone().requires_grad_(True)
+    cand_w = weights.clone().requires_grad_(True)
+    cand_up = torch.nn.Parameter(up_p.clone())
+    cand_dn = torch.nn.Parameter(down_p.clone())
+    cand_su = torch.nn.Parameter(su_w.clone())
+    cand_sd = torch.nn.Parameter(sd_w.clone())
+
+    worker_exc: list[BaseException] = []
+    with nemotron_deferred_wgrad_scope():
+        out = _NemotronAsyncMoERoutedAndShared.apply(
+            cand_x,
+            experts,
+            cand_w,
+            cand_up,
+            cand_dn,
+            cand_su,
+            cand_sd,
+            _MockDeepEPBackend(num_local, async_dispatch=True, pad_extra_rows=2),
+            num_local,
+            torch.float32,
+            0,
+            False,
+            995,
+            False,
+            False,
+        )
+
+        def _run_backward() -> None:
+            try:
+                out.backward(grad_out)
+            except BaseException as exc:  # noqa: BLE001
+                worker_exc.append(exc)
+
+        t = threading.Thread(target=_run_backward)
+        t.start()
+        t.join()
+
+    assert not worker_exc, f"Worker backward raised: {worker_exc[0]!r}"
+    hits = get_nemotron_deferred_wgrad_hits()
+    assert hits["enqueued_down"] == 1
+    assert hits["enqueued_up"] == 1
+    assert hits["flushed"] == 2
+    assert hits["skip_not_scope"] == 0
+    assert flush_deferred_expert_wgrads() == 0
+    for r_p, c_p in zip(
+        (ref_x, ref_w, ref_up, ref_dn, ref_su, ref_sd),
+        (cand_x, cand_w, cand_up, cand_dn, cand_su, cand_sd),
+        strict=True,
+    ):
+        assert c_p.grad is not None
+        torch.testing.assert_close(c_p.grad, r_p.grad, atol=1e-4, rtol=1e-4)
+
+
+def test_phase8_should_recompute_up_h200_zero_default(monkeypatch):
+    """Phase 9: ``should_recompute_up_layer`` defaults to 0 on >=135 GiB H200/B200 (all lengths) and 4 on H100."""
+    monkeypatch.delenv("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_MIN_TOKENS", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    # 140 GiB H200 -> 0 recompute-up layers at both 32k and 49k (Phase 9 HBM knapsack frees ~18 GiB at 49k)
+    reset_nemotron_memopt_hits()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _idx: SimpleNamespace(total_memory=int(139.8 * (1024**3)))
+    )
+    assert [should_recompute_up_layer(1000 + i, 32768) for i in range(23)] == [False] * 23
+    assert [should_recompute_up_layer(1100 + i, 49152) for i in range(23)] == [False] * 23
+
+    # 180 GiB B200 -> 0 recompute-up layers at 49k
+    reset_nemotron_memopt_hits()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _idx: SimpleNamespace(total_memory=int(180.0 * (1024**3)))
+    )
+    assert [should_recompute_up_layer(1500 + i, 49152) for i in range(23)] == [False] * 23
+
+    # 80 GiB H100 -> first 4 layers recompute up at 49k
+    reset_nemotron_memopt_hits()
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _idx: SimpleNamespace(total_memory=int(80.0 * (1024**3)))
+    )
+    assert [should_recompute_up_layer(2000 + i, 49152) for i in range(6)] == [True, True, True, True, False, False]
+
+
+def test_phase9_deferred_wgrad_bounds_and_moe_knapsack_parity(monkeypatch):
+    """Phase 9: verify bounded deferred wgrad (max_tokens & max_layers), MoE ``norm_ctx`` flat recompute, and
+    ``save_recv_x`` sorted_tokens recompute all preserve exact gradient parity."""
+    monkeypatch.delenv("HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_DEFER_WGRAD_MAX_HBM_FRAC", raising=False)
+    num_local = 4
+    probs = [_make_problem(10, num_local_experts=num_local, seed=940 + i) for i in range(3)]
+
+    # 1. max_tokens cap -> 0 deferred enqueues, skip_max_tokens > 0, exact grads
+    monkeypatch.setenv("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", "8")
+    monkeypatch.setenv("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS", "6")
+    reset_nemotron_deferred_wgrad_hits()
+    flat, experts, weights, up_p, down_p, su_w, sd_w, g_out = probs[0]
+    p_up = torch.nn.Parameter(up_p.clone())
+    p_dn = torch.nn.Parameter(down_p.clone())
+    with nemotron_deferred_wgrad_scope():
+        out = _NemotronAsyncMoERoutedAndShared.apply(
+            flat.clone().requires_grad_(True),
+            experts,
+            weights.clone().requires_grad_(True),
+            p_up,
+            p_dn,
+            su_w.clone().requires_grad_(True),
+            sd_w.clone().requires_grad_(True),
+            _MockDeepEPBackend(num_local, async_dispatch=True),
+            num_local,
+            torch.float32,
+            0,
+            False,
+            9401,
+            False,
+            False,
+        )
+        out.backward(g_out)
+    h_tok = get_nemotron_deferred_wgrad_hits()
+    assert h_tok["flushed"] == 0
+    assert h_tok["skip_max_tokens"] == 1
+    assert p_up.grad is not None and p_dn.grad is not None
+
+    # 2. max_layers=2 across 3 layers -> exactly 2 layers deferred (4 flushed), 1 skipped (skip_max_layers == 1)
+    monkeypatch.setenv("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", "16384")
+    monkeypatch.setenv("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS", "2")
+    reset_nemotron_deferred_wgrad_hits()
+    cand_x = probs[0][0].clone().requires_grad_(True)
+    cand_params = [
+        (
+            w.clone().requires_grad_(True),
+            torch.nn.Parameter(up.clone()),
+            torch.nn.Parameter(dn.clone()),
+            torch.nn.Parameter(su.clone()),
+            torch.nn.Parameter(sd.clone()),
+        )
+        for _, _, w, up, dn, su, sd, _ in probs
+    ]
+    with nemotron_deferred_wgrad_scope():
+        h = cand_x
+        for i in range(3):
+            w, up, dn, su, sd = cand_params[i]
+            h = _NemotronAsyncMoERoutedAndShared.apply(
+                h,
+                probs[i][1],
+                w,
+                up,
+                dn,
+                su,
+                sd,
+                _MockDeepEPBackend(num_local, async_dispatch=True),
+                num_local,
+                torch.float32,
+                0,
+                False,
+                9500 + i,
+                False,
+                False,
+            )
+        h.backward(probs[-1][7])
+    h_lay = get_nemotron_deferred_wgrad_hits()
+    assert h_lay["enqueued_down"] == 2
+    assert h_lay["enqueued_up"] == 2
+    assert h_lay["flushed"] == 4
+    assert h_lay["skip_max_layers"] == 1
+    assert all(p.grad is not None for group in cand_params for p in group)
+
+    # 3. MoE norm_ctx (moe_recompute_flat) + save_recv_x (moe_save_recv_x) exact parity vs eager
+    monkeypatch.setenv("HALO_NEMOTRON_MOE_SAVE_RECV_X", "1")
+    monkeypatch.setenv("HALO_NEMOTRON_MOE_SAVE_RECV_X_MIN_TOKENS", "1")
+    reset_nemotron_memopt_hits()
+    reset_nemotron_deferred_wgrad_hits()
+    # Use top_k=2 with all experts local (0..num_local-1) so sorted_tokens has 2*N rows vs recv_x N rows (N*10 < 2*N*8).
+    torch.manual_seed(955)
+    n_tok, hidden = 12, 16
+    prev_res = torch.randn(n_tok, hidden, dtype=torch.float32)
+    delta_in = torch.randn(n_tok, hidden, dtype=torch.float32)
+    norm_w = torch.randn(hidden, dtype=torch.float32)
+    eps = 1e-5
+    experts_local = torch.stack(
+        [torch.arange(n_tok) % num_local, (torch.arange(n_tok) + 1) % num_local], dim=1
+    ).long()
+    weights_l = torch.softmax(torch.randn(n_tok, 2, dtype=torch.float32), dim=-1)
+    up_l = torch.randn(num_local, hidden, 24, dtype=torch.float32) * 0.2
+    dn_l = torch.randn(num_local, 24, hidden, dtype=torch.float32) * 0.2
+    su_l = torch.randn(20, hidden, dtype=torch.float32) * 0.2
+    sd_l = torch.randn(hidden, 20, dtype=torch.float32) * 0.2
+    dy_l = torch.randn(n_tok, hidden, dtype=torch.float32)
+
+    r_prev = prev_res.clone().requires_grad_(True)
+    r_delta = delta_in.clone().requires_grad_(True)
+    r_nw = norm_w.clone().requires_grad_(True)
+    r_w = weights_l.clone().requires_grad_(True)
+    r_up = up_l.clone().requires_grad_(True)
+    r_dn = dn_l.clone().requires_grad_(True)
+    r_su = su_l.clone().requires_grad_(True)
+    r_sd = sd_l.clone().requires_grad_(True)
+    r_upd = r_prev + r_delta
+    r_flat = (r_upd.float() * torch.rsqrt(r_upd.float().pow(2).mean(-1, keepdim=True) + eps) * r_nw.float()).to(
+        r_upd.dtype
+    )
+    r_out = _eager_nemotron_moe_and_shared(r_flat, experts_local, r_w, r_up, r_dn, r_su, r_sd, num_local)
+    (r_out + r_upd).backward(dy_l)
+
+    c_prev = prev_res.clone().requires_grad_(True)
+    c_delta = delta_in.clone().requires_grad_(True)
+    c_nw = norm_w.clone().requires_grad_(True)
+    c_w = weights_l.clone().requires_grad_(True)
+    c_up = torch.nn.Parameter(up_l.clone())
+    c_dn = torch.nn.Parameter(dn_l.clone())
+    c_su = torch.nn.Parameter(su_l.clone())
+    c_sd = torch.nn.Parameter(sd_l.clone())
+    c_upd, c_flat, c_rstd = fused_add_rmsnorm_with_rstd(c_prev, c_delta, c_nw, eps)
+    c_out = _NemotronAsyncMoERoutedAndShared.apply(
+        c_flat,
+        experts_local,
+        c_w,
+        c_up,
+        c_dn,
+        c_su,
+        c_sd,
+        _MockDeepEPBackend(num_local, async_dispatch=False),
+        num_local,
+        torch.float32,
+        0,
+        False,
+        9600,
+        False,
+        True,
+        (c_upd.detach(), c_rstd.detach(), c_nw.detach()),
+    )
+    (c_out + c_upd).backward(dy_l)
+
+    mhits = get_nemotron_memopt_hits()
+    assert mhits["moe_recompute_flat"] == 1
+    assert mhits["moe_save_recv_x"] == 1
+    torch.testing.assert_close(c_out, r_out, atol=1e-5, rtol=1e-5)
+    for name, rt, ct in zip(
+        ("prev", "delta", "nw", "weights", "up", "down", "su", "sd"),
+        (r_prev, r_delta, r_nw, r_w, r_up, r_dn, r_su, r_sd),
+        (c_prev, c_delta, c_nw, c_w, c_up, c_dn, c_su, c_sd),
+        strict=True,
+    ):
+        assert ct.grad is not None, f"Missing grad for {name}"
+        torch.testing.assert_close(ct.grad, rt.grad, atol=1e-4, rtol=1e-4, msg=f"Grad mismatch on {name}")
+
+
+def test_phase8_capacity_scope_async_prefetch(monkeypatch):
+    """Phase 8B: ``capacity_scope.prefetch_async`` overlaps MAX all-reduce and checks expected_local_tokens."""
+    waited: list[bool] = []
+
+    class _FakeWork:
+        def wait(self) -> None:
+            waited.append(True)
+
+    def _fake_all_reduce(tensor, op=None, group=None, async_op=False):
+        assert async_op is True
+        tensor.fill_(4100)
+        return _FakeWork()
+
+    monkeypatch.delenv("HALO_EP_ASYNC_CAPACITY_PREFETCH", raising=False)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda _g=None: 8)
+    monkeypatch.setattr(torch.distributed, "all_reduce", _fake_all_reduce)
+
+    fake_group = object()
+    capacity_scope.clear()
+    try:
+        assert capacity_scope.prefetch_async(
+            fake_group, id(fake_group), 6, 4096, torch.device("cpu"), generation=capacity_scope.generation + 1
+        )
+        capacity_scope.bump()
+        # Lookup matches generation + expected_local_tokens -> waits and returns aligned 4352
+        cap = capacity_scope.lookup(id(fake_group), 6, expected_local_tokens=4096)
+        assert cap == 4352
+        assert len(waited) == 1
+        # Cached hit requires no second wait
+        assert capacity_scope.lookup(id(fake_group), 6, expected_local_tokens=4096) == 4352
+        assert len(waited) == 1
+
+        # Mismatched expected_local_tokens safely waits & returns None (falls back to sync all-reduce)
+        assert capacity_scope.prefetch_async(
+            fake_group, id(fake_group), 6, 4096, torch.device("cpu"), generation=capacity_scope.generation + 1
+        )
+        capacity_scope.bump()
+        assert capacity_scope.lookup(id(fake_group), 6, expected_local_tokens=2048) is None
+        assert len(waited) == 2
+    finally:
+        capacity_scope.clear()
+
+
+def test_phase8_prefetch_fsdp2_root_for_next_step(monkeypatch):
+    """Phase 8B: ``prefetch_fsdp2_root_for_next_step`` prefetches IDLE resharded ZeRO-2 CUDA groups only."""
+    prefetched: list[tuple[object, str]] = []
+    monkeypatch.setattr(
+        fsdp_mod.FSDPParamGroup,
+        "_prefetch_unshard",
+        staticmethod(lambda group, mode: prefetched.append((group, mode))),
+    )
+    monkeypatch.delenv("HALO_FSDP_POST_STEP_PREFETCH", raising=False)
+
+    g_ok1 = SimpleNamespace(
+        post_forward_mesh_info=None,
+        _training_state=fsdp_mod.TrainingState.IDLE,
+        is_unsharded=False,
+        _all_gather_result=None,
+        device=SimpleNamespace(type="cuda"),
+    )
+    g_ok2 = SimpleNamespace(
+        post_forward_mesh_info=None,
+        _training_state=fsdp_mod.TrainingState.IDLE,
+        is_unsharded=False,
+        _all_gather_result=None,
+        device=SimpleNamespace(type="cuda"),
+    )
+    g_skip_unsharded = SimpleNamespace(
+        post_forward_mesh_info=None,
+        _training_state=fsdp_mod.TrainingState.IDLE,
+        is_unsharded=True,
+        _all_gather_result=None,
+        device=SimpleNamespace(type="cuda"),
+    )
+    g_skip_z3 = SimpleNamespace(
+        post_forward_mesh_info=object(),
+        _training_state=fsdp_mod.TrainingState.IDLE,
+        is_unsharded=False,
+        _all_gather_result=None,
+        device=SimpleNamespace(type="cuda"),
+    )
+    g_hop2 = SimpleNamespace(
+        post_forward_mesh_info=None,
+        _training_state=fsdp_mod.TrainingState.IDLE,
+        is_unsharded=False,
+        _all_gather_result=None,
+        device=SimpleNamespace(type="cuda"),
+    )
+    hop2_state = SimpleNamespace(_fsdp_param_group=g_hop2, _states_to_forward_prefetch=[])
+    root_state = SimpleNamespace(
+        _fsdp_param_group=None,
+        _states_to_forward_prefetch=[
+            SimpleNamespace(_fsdp_param_group=g_ok1, _states_to_forward_prefetch=[hop2_state]),
+            SimpleNamespace(_fsdp_param_group=g_ok2, _states_to_forward_prefetch=[]),
+            SimpleNamespace(_fsdp_param_group=g_skip_unsharded, _states_to_forward_prefetch=[]),
+            SimpleNamespace(_fsdp_param_group=g_skip_z3, _states_to_forward_prefetch=[]),
+        ],
+    )
+    fake_model = SimpleNamespace(_get_fsdp_state=lambda: root_state)
+
+    monkeypatch.delenv("HALO_FSDP_POST_STEP_PREFETCH_HOPS", raising=False)
+    fsdp_mod.reset_fsdp_post_step_prefetch_hits()
+    n = fsdp_mod.prefetch_fsdp2_root_for_next_step(fake_model)  # type: ignore[arg-type]
+    assert n == 3
+    assert prefetched == [(g_ok1, "forward"), (g_ok2, "forward"), (g_hop2, "forward")]
+    assert fsdp_mod.get_fsdp_post_step_prefetch_hits() == 3
+
+    # Hops=1 stops at hop 1 (skips g_hop2)
+    prefetched.clear()
+    monkeypatch.setenv("HALO_FSDP_POST_STEP_PREFETCH_HOPS", "1")
+    n1 = fsdp_mod.prefetch_fsdp2_root_for_next_step(fake_model)  # type: ignore[arg-type]
+    assert n1 == 2
+    assert prefetched == [(g_ok1, "forward"), (g_ok2, "forward")]
+
+    # Kill-switch =0 -> 0 prefetches
+    monkeypatch.setenv("HALO_FSDP_POST_STEP_PREFETCH", "0")
+    assert fsdp_mod.prefetch_fsdp2_root_for_next_step(fake_model) == 0  # type: ignore[arg-type]
+
+    # Verify async_finalize_backward flushes deferred expert wgrads BEFORE waiting on pending async RS.
+    fsdp_src = inspect.getsource(fsdp_mod)
+    i_dp = fsdp_src.index("launch_pending_dp_average_grads()")
+    i_wgrad = fsdp_src.index("flush_all_deferred_expert_wgrads()", i_dp)
+    i_rs = fsdp_src.index("_flush_pending_async_rs(group.comm_ctx)", i_wgrad)
+    assert i_dp < i_wgrad < i_rs
 
 
 if __name__ == "__main__":

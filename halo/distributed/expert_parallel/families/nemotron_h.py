@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -13,11 +15,18 @@ import triton.language as tl
 
 from halo.distributed.expert_parallel.deepep.backends import deep_ep
 from halo.distributed.expert_parallel.deepep.dispatcher import _prepare_wire_input
-from halo.distributed.expert_parallel.moe_layer.grad_sync import register_side_compute_stream
+from halo.distributed.expert_parallel.moe_layer.grad_sync import (
+    deferred_expert_wgrad_scope,
+    in_deferred_expert_wgrad_scope,
+    launch_pending_dp_average_grads,
+    register_deferred_expert_wgrad_flusher,
+    register_side_compute_stream,
+)
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag, env_float, env_non_negative_int
 from halo.kernels import moe_permute
 from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation
+from halo.kernels.fused_rmsnorm_residual import launch_rmsnorm_apply_rstd
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.moe_route_sort import counting_sort_backward_cuda, counting_sort_forward_cuda
 from halo.kernels.nemotron_memopt import (
@@ -47,6 +56,175 @@ _MEMOPT_HITS.setdefault("async_dispatch_overlap", 0)
 _MEMOPT_HITS.setdefault("dual_chunk_moe_fwd", 0)
 _MEMOPT_HITS.setdefault("fused_relu2_fwd_bwd", 0)
 _MEMOPT_HITS.setdefault("save_relu2_small", 0)
+_MEMOPT_HITS.setdefault("moe_recompute_flat", 0)
+_MEMOPT_HITS.setdefault("moe_save_recv_x", 0)
+
+# Process-global deferred wgrad queue protected by a lock (must NOT be threading.local(): CUDA autograd executes
+# Function.backward on its device worker thread while flush runs via queue_callback or scope exit on the main thread).
+_DEFERRED_WGRAD_LOCK = threading.Lock()
+_DEFERRED_WGRAD_QUEUE: list[tuple[nn.Parameter, torch.Tensor, torch.Tensor, torch.Tensor, torch.dtype]] = []
+_DEFERRED_WGRAD_CALLBACK_QUEUED: bool = False
+_DEFERRED_WGRAD_LAYER_ORDER: dict[int, int] = {}
+_DEVICE_TOTAL_VRAM: dict[int, int] = {}
+_DEFERRED_WGRAD_HITS: dict[str, int] = {
+    "enqueued_down": 0,
+    "enqueued_up": 0,
+    "flushed": 0,
+    "hbm_skipped": 0,
+    "skip_disabled": 0,
+    "skip_not_scope": 0,
+    "skip_not_param": 0,
+    "skip_dtensor": 0,
+    "skip_hooks": 0,
+    "skip_max_tokens": 0,
+    "skip_max_layers": 0,
+}
+
+
+def nemotron_cross_layer_defer_wgrad_enabled() -> bool:
+    """Defer EP-local routed expert ``dW_down`` / ``dW_up`` across layers to end-of-backward to collapse per-layer
+    DeepEP barrier straggler skew and overlap tail FSDP2/DP collectives."""
+    return env_flag("HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD", True)
+
+
+def get_nemotron_deferred_wgrad_hits() -> dict[str, int]:
+    """Snapshot of cross-layer deferred expert wgrad queue counters."""
+    return dict(_DEFERRED_WGRAD_HITS)
+
+
+def reset_nemotron_deferred_wgrad_hits() -> None:
+    """Reset cross-layer deferred expert wgrad queue counters and forward-order layer registry."""
+    for key in _DEFERRED_WGRAD_HITS:
+        _DEFERRED_WGRAD_HITS[key] = 0
+    with _DEFERRED_WGRAD_LOCK:
+        _DEFERRED_WGRAD_LAYER_ORDER.clear()
+
+
+def _should_defer_wgrad_layer(layer_key: int, n_tokens: int) -> bool:
+    """Gate cross-layer deferred expert wgrads to <=16k tokens and the first K MoE layers in forward order (i.e. the
+    LAST K MoE layers executed in backward, directly overlapping tail FSDP2 ReduceScatter + DP AllReduce with bounded
+    HBM and zero 49k allocator fragmentation)."""
+    max_tokens = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", 16384)
+    if n_tokens > max_tokens:
+        _DEFERRED_WGRAD_HITS["skip_max_tokens"] += 1
+        return False
+    max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS", 6)
+    if max_layers <= 0:
+        _DEFERRED_WGRAD_HITS["skip_max_layers"] += 1
+        return False
+    with _DEFERRED_WGRAD_LOCK:
+        rank = _DEFERRED_WGRAD_LAYER_ORDER.get(layer_key)
+        if rank is None:
+            rank = len(_DEFERRED_WGRAD_LAYER_ORDER)
+            _DEFERRED_WGRAD_LAYER_ORDER[layer_key] = rank
+    if rank >= max_layers:
+        _DEFERRED_WGRAD_HITS["skip_max_layers"] += 1
+        return False
+    return True
+
+
+def _device_total_vram_bytes(device: torch.device) -> int:
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    total = _DEVICE_TOTAL_VRAM.get(idx)
+    if total is None:
+        total = int(torch.cuda.get_device_properties(idx).total_memory)
+        _DEVICE_TOTAL_VRAM[idx] = total
+    return total
+
+
+def _can_defer_expert_param(param: Any) -> bool:
+    if not nemotron_cross_layer_defer_wgrad_enabled():
+        _DEFERRED_WGRAD_HITS["skip_disabled"] += 1
+        return False
+    if not in_deferred_expert_wgrad_scope():
+        _DEFERRED_WGRAD_HITS["skip_not_scope"] += 1
+        return False
+    if not isinstance(param, nn.Parameter) or not param.requires_grad:
+        _DEFERRED_WGRAD_HITS["skip_not_param"] += 1
+        return False
+    if hasattr(param, "_local_tensor"):
+        _DEFERRED_WGRAD_HITS["skip_dtensor"] += 1
+        return False
+    if getattr(param, "_post_accumulate_grad_hooks", None) or getattr(param, "_backward_hooks", None):
+        _DEFERRED_WGRAD_HITS["skip_hooks"] += 1
+        return False
+    return True
+
+
+def _has_defer_hbm_headroom(device: torch.device, extra_bytes: int) -> bool:
+    if device.type != "cuda":
+        return True
+    max_frac = env_float("HALO_NEMOTRON_DEFER_WGRAD_MAX_HBM_FRAC", 0.85)
+    if max_frac <= 0.0:
+        _DEFERRED_WGRAD_HITS["hbm_skipped"] += 1
+        return False
+    cap_bytes = int(_device_total_vram_bytes(device) * max_frac)
+    used_bytes = max(int(torch.cuda.memory_allocated(device)), int(torch.cuda.memory_reserved(device)))
+    if used_bytes + int(extra_bytes) <= cap_bytes:
+        return True
+    _DEFERRED_WGRAD_HITS["hbm_skipped"] += 1
+    return False
+
+
+def flush_deferred_expert_wgrads() -> int:
+    """Drain all queued cross-layer routed expert ``dW_down`` / ``dW_up`` GEMMs and accumulate into ``param.grad``."""
+    global _DEFERRED_WGRAD_CALLBACK_QUEUED
+    with _DEFERRED_WGRAD_LOCK:
+        _DEFERRED_WGRAD_CALLBACK_QUEUED = False
+        if not _DEFERRED_WGRAD_QUEUE:
+            return 0
+        entries = list(_DEFERRED_WGRAD_QUEUE)
+        _DEFERRED_WGRAD_QUEUE.clear()
+    # Kick any open DP-average grad buckets asynchronously BEFORE running deferred wgrad GEMMs so the tail
+    # AllReduce overlaps with the expert grouped_mm burst alongside FSDP2's final ReduceScatter.
+    launch_pending_dp_average_grads()
+    flushed = 0
+    with torch.no_grad():
+        for param, x_2d, grad_y_2d, offs, output_dtype in entries:
+            w_det = param.detach()
+            w_c = w_det if w_det.dtype == output_dtype else w_det.to(output_dtype)
+            if x_2d.is_cuda:
+                _, grad_w = grouped_mm_grads(x_2d, w_c, grad_y_2d, offs, False, True)
+            else:
+                _, grad_w = _cpu_grouped_mm_grads(x_2d, w_c, grad_y_2d, offs, False, True)
+            del x_2d, grad_y_2d, offs, w_c, w_det
+            if grad_w is not None:
+                if grad_w.dtype != param.dtype:
+                    grad_w = grad_w.to(param.dtype)
+                if param.grad is None:
+                    param.grad = grad_w
+                else:
+                    param.grad.add_(grad_w)
+            flushed += 1
+            _DEFERRED_WGRAD_HITS["flushed"] += 1
+    return flushed
+
+
+def _enqueue_deferred_wgrad(
+    param: nn.Parameter,
+    x_2d: torch.Tensor,
+    grad_y_2d: torch.Tensor,
+    offs: torch.Tensor,
+    output_dtype: torch.dtype,
+    *,
+    kind: str,
+) -> None:
+    global _DEFERRED_WGRAD_CALLBACK_QUEUED
+    need_callback = False
+    with _DEFERRED_WGRAD_LOCK:
+        _DEFERRED_WGRAD_QUEUE.append((param, x_2d, grad_y_2d, offs, output_dtype))
+        _DEFERRED_WGRAD_HITS[f"enqueued_{kind}"] += 1
+        if not _DEFERRED_WGRAD_CALLBACK_QUEUED:
+            _DEFERRED_WGRAD_CALLBACK_QUEUED = True
+            need_callback = True
+    if need_callback:
+        with contextlib.suppress(RuntimeError):
+            # Outside an active autograd engine task: the enclosing scope's finally block flushes safely.
+            torch.autograd.Variable._execution_engine.queue_callback(flush_deferred_expert_wgrads)
+
+
+nemotron_deferred_wgrad_scope = deferred_expert_wgrad_scope
+register_deferred_expert_wgrad_flusher(flush_deferred_expert_wgrads)
 
 
 def moe_place_fast_scatter_enabled() -> bool:
@@ -476,6 +654,8 @@ def _routed_chunk_backward(
     defer_dw_up: bool = False,
     saved_a: torch.Tensor | None = None,
     sorted_inv_map: bool = True,
+    defer_down_param: nn.Parameter | None = None,
+    defer_up_param: nn.Parameter | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -682,10 +862,21 @@ def _routed_chunk_backward(
                     gw_f32[:active_n] = torch.where(w_f.abs() > 1e-20, total / w_f, 0.0)
         _MEMOPT_HITS["fused_relu2_fwd_bwd"] = _MEMOPT_HITS.get("fused_relu2_fwd_bwd", 0) + 1
         del grad_act, up_out
-        if is_cuda:
-            _, grad_down = grouped_mm_grads(act_out, down_w_c, grad_expert, offs, False, True)
+        if (
+            defer_down_param is not None
+            and _can_defer_expert_param(defer_down_param)
+            and _has_defer_hbm_headroom(
+                grad_expert.device,
+                act_out.numel() * act_out.element_size() + grad_expert.numel() * grad_expert.element_size(),
+            )
+        ):
+            _enqueue_deferred_wgrad(defer_down_param, act_out, grad_expert, offs, output_dtype, kind="down")
+            grad_down = None
         else:
-            _, grad_down = _cpu_grouped_mm_grads(act_out, down_w_c, grad_expert, offs, False, True)
+            if is_cuda:
+                _, grad_down = grouped_mm_grads(act_out, down_w_c, grad_expert, offs, False, True)
+            else:
+                _, grad_down = _cpu_grouped_mm_grads(act_out, down_w_c, grad_expert, offs, False, True)
         del act_out, grad_expert
     else:
         if saved_a is not None:
@@ -696,6 +887,15 @@ def _routed_chunk_backward(
         else:
             # needs_down is False: grouped_mm_grads(..., True, False) does not read mat_a.
             act_out = up_out
+        defer_down_now = (
+            needs_down
+            and defer_down_param is not None
+            and _can_defer_expert_param(defer_down_param)
+            and _has_defer_hbm_headroom(
+                grad_expert.device,
+                act_out.numel() * act_out.element_size() + grad_expert.numel() * grad_expert.element_size(),
+            )
+        )
         if is_cuda:
             grad_act, grad_down = grouped_mm_grads(
                 act_out,
@@ -703,7 +903,7 @@ def _routed_chunk_backward(
                 grad_expert,
                 offs,
                 needs_act_grad,
-                needs_down,
+                needs_down and not defer_down_now,
             )
         else:
             grad_act, grad_down = _cpu_grouped_mm_grads(
@@ -712,8 +912,11 @@ def _routed_chunk_backward(
                 grad_expert,
                 offs,
                 needs_act_grad,
-                needs_down,
+                needs_down and not defer_down_now,
             )
+        if defer_down_now:
+            _enqueue_deferred_wgrad(defer_down_param, act_out, grad_expert, offs, output_dtype, kind="down")
+            grad_down = None
         del act_out, grad_expert
 
         if needs_act_grad:
@@ -825,7 +1028,26 @@ def _routed_chunk_backward(
         del gw_f32
         if needs_routed_up_stage:
             grad_up_out_c = grad_up_out if grad_up_out.dtype == output_dtype else grad_up_out.to(output_dtype)
-            if defer_dw_up and needs_up:
+            defer_up_cross_layer = (
+                needs_up
+                and defer_up_param is not None
+                and _can_defer_expert_param(defer_up_param)
+                and _has_defer_hbm_headroom(
+                    st_c.device,
+                    st_c.numel() * st_c.element_size() + grad_up_out_c.numel() * grad_up_out_c.element_size(),
+                )
+            )
+            if defer_up_cross_layer:
+                if needs_flat:
+                    grad_sorted, _ = (
+                        grouped_mm_grads(st_c, up_w_c, grad_up_out_c, offs, True, False)
+                        if is_cuda
+                        else _cpu_grouped_mm_grads(st_c, up_w_c, grad_up_out_c, offs, True, False)
+                    )
+                _enqueue_deferred_wgrad(defer_up_param, st_c, grad_up_out_c, offs, output_dtype, kind="up")
+                grad_up = None
+                del grad_up_out_c
+            elif defer_dw_up and needs_up:
                 if needs_flat:
                     grad_sorted, _ = (
                         grouped_mm_grads(st_c, up_w_c, grad_up_out_c, offs, True, False)
@@ -1065,6 +1287,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         layer_key: int,
         recompute_up: bool,
         recompute_shared_h: bool,
+        norm_ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         flat_wire = _prepare_wire_input(flat, backend)
         topk_idx_dtype = _resolve_topk_idx_dtype(backend, experts)
@@ -1141,7 +1364,23 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             else recv_topk_weights.to(dtype=torch.float32).contiguous()
         )
         recv_weights_shape = recv_topk_weights.shape
-        del recv_x, recv_topk_idx, recv_topk_weights
+        save_recv_x = (
+            flat.shape[0] > env_non_negative_int("HALO_NEMOTRON_MOE_SAVE_RECV_X_MIN_TOKENS", 32768)
+            and env_flag("HALO_NEMOTRON_MOE_SAVE_RECV_X", True)
+            and wire_padded_cols == 0
+            and recv_x.is_contiguous()
+            and recv_x.shape[0] * 10 < sorted_tokens.shape[0] * 8
+        )
+        if save_recv_x:
+            saved_sorted_tokens: torch.Tensor | None = None
+            saved_recv_x: torch.Tensor | None = recv_x
+            del sorted_tokens
+            _MEMOPT_HITS["moe_save_recv_x"] = _MEMOPT_HITS.get("moe_save_recv_x", 0) + 1
+        else:
+            saved_sorted_tokens = sorted_tokens
+            saved_recv_x = None
+            del recv_x
+        del recv_topk_idx, recv_topk_weights
         routed_combined, combine_evt = backend.combine_forward_async(unperm_wire, combine_w_f32, handle)
 
         with _overlap_event(combine_evt):
@@ -1180,6 +1419,20 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         ctx.fixed_cap = bool(fixed_cap)
         ctx.sorted_inv_map = bool(sorted_inv_map)
         ctx.layer_key = layer_key
+        ctx.n_local_tokens = int(flat.shape[0])
+        ctx.flat_hidden = int(flat.shape[-1])
+        ctx._up_param = up_proj if isinstance(up_proj, nn.Parameter) else None
+        ctx._down_param = down_proj if isinstance(down_proj, nn.Parameter) else None
+
+        if norm_ctx is not None and norm_ctx[0].numel() == flat.numel() and norm_ctx[0].dtype == flat.dtype:
+            saved_flat: torch.Tensor | None = None
+            saved_norm_res: torch.Tensor | None = norm_ctx[0]
+            saved_norm_rstd: torch.Tensor | None = norm_ctx[1]
+            saved_norm_w: torch.Tensor | None = norm_ctx[2]
+            _MEMOPT_HITS["moe_recompute_flat"] = _MEMOPT_HITS.get("moe_recompute_flat", 0) + 1
+        else:
+            saved_flat = flat
+            saved_norm_res = saved_norm_rstd = saved_norm_w = None
 
         if recompute_shared_h:
             if shared_h is not None:
@@ -1214,8 +1467,8 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
                 _MEMOPT_HITS["save_relu2_small"] = _MEMOPT_HITS.get("save_relu2_small", 0) + 1
 
         ctx.save_for_backward(
-            flat,
-            sorted_tokens,
+            saved_flat,
+            saved_sorted_tokens,
             saved_up_out,
             saved_act,
             sw,
@@ -1229,6 +1482,10 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             shared_up_w,
             shared_down_w,
             saved_shared_h,
+            saved_recv_x,
+            saved_norm_res,
+            saved_norm_rstd,
+            saved_norm_w,
         )
         global _ASYNC_MOE_OVERLAP_HITS
         _ASYNC_MOE_OVERLAP_HITS += 1
@@ -1255,9 +1512,21 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             shared_up_w,
             shared_down_w,
             saved_shared_h,
+            saved_recv_x,
+            norm_res,
+            norm_rstd,
+            norm_w,
         ) = ctx.saved_tensors
         offload_handle = ctx._offload_handle
         ctx._offload_handle = None
+        defer_up_param = getattr(ctx, "_up_param", None)
+        defer_down_param = getattr(ctx, "_down_param", None)
+        ctx._up_param = None
+        ctx._down_param = None
+        allow_layer_defer = _should_defer_wgrad_layer(ctx.layer_key, ctx.n_local_tokens)
+        if not allow_layer_defer:
+            defer_up_param = None
+            defer_down_param = None
 
         needs_flat = ctx.needs_input_grad[0]
         needs_weights = ctx.needs_input_grad[2]
@@ -1277,12 +1546,11 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
                 _pop_and_prefetch_prev(offload_handle.dev_idx, offload_handle, None)
                 offload_handle.release()
 
-        hidden = flat.shape[-1]
+        hidden = ctx.flat_hidden
         output_dtype = ctx.output_dtype
         grad_out_2d = grad_out.reshape(-1, hidden)
         grad_out_wire = _prepare_wire_input(grad_out_2d.to(ctx.input_dtype), ctx.backend)
         grad_out_c = grad_out_2d.to(output_dtype)
-        flat_c = flat.to(output_dtype)
         su_w = shared_up_w.to(output_dtype)
         sd_w = shared_down_w.to(output_dtype)
 
@@ -1297,8 +1565,13 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         grad_flat_shared = None
         grad_a = None
         h_2d = None
+        flat_c: torch.Tensor | None = None
         with _overlap_event(combine_bwd_evt):
             if needs_shared_any:
+                if flat is None:
+                    flat = launch_rmsnorm_apply_rstd(norm_res.reshape(-1, hidden), norm_w, norm_rstd)
+                flat_c = flat if flat.dtype == output_dtype else flat.to(output_dtype)
+                del flat
                 if saved_shared_h is None and ctx.recompute_shared_h:
                     h_2d = torch.mm(flat_c, su_w.t())
                 else:
@@ -1325,9 +1598,22 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
                 elif (not ctx.recompute_shared_h) and (needs_flat or needs_shared_up):
                     grad_a = torch.mm(grad_out_c, sd_w)
 
-        del grad_out_wire
+        del grad_out_wire, norm_res, norm_rstd, norm_w
         if defer_dw_up:
-            del grad_out_c, flat_c
+            del grad_out_c
+            if flat_c is not None:
+                del flat_c
+                flat_c = None
+
+        if sorted_tokens is None and saved_recv_x is not None:
+            if needs_routed_up_stage or ctx.recompute_up:
+                active_n_ptr = offs[-1:] if ctx.fixed_cap else None
+                sorted_tokens = moe_permute.gather_permute_forward_cuda(
+                    saved_recv_x, sorted_token_idx, active_n_ptr=active_n_ptr
+                )
+            else:
+                sorted_tokens = saved_recv_x
+            del saved_recv_x
 
         grad_recv_x, grad_recv_w, grad_up, grad_down, defer_up_args = _routed_chunk_backward(
             grad_unperm,
@@ -1355,6 +1641,8 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             defer_dw_up=defer_dw_up,
             saved_a=saved_act,
             sorted_inv_map=ctx.sorted_inv_map,
+            defer_down_param=defer_down_param,
+            defer_up_param=defer_up_param,
         )
         del grad_unperm, sorted_tokens, up_out, saved_act
 
@@ -1389,7 +1677,9 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         ctx.handle = None
         del grad_recv_x_wire, grad_recv_x, grad_recv_w, grad_out_2d
         if not defer_dw_up:
-            del grad_out_c, flat_c
+            del grad_out_c
+            if flat_c is not None:
+                del flat_c
 
         grad_flat = None
         if needs_flat:
@@ -1422,6 +1712,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             grad_down,
             grad_shared_up_w,
             grad_shared_down_w,
+            None,
             None,
             None,
             None,
@@ -1463,6 +1754,7 @@ class _NemotronDualChunkMoERoutedAndShared(torch.autograd.Function):
         layer_key: int,
         recompute_up: bool,
         recompute_shared_h: bool,
+        norm_ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         mid = flat.shape[0] // 2
         topk_idx_dtype = _resolve_topk_idx_dtype(backend, experts)
@@ -1857,6 +2149,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
+    _supports_norm_recompute_flat = True
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
@@ -1957,6 +2250,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 norm_topk_prob=self.norm_topk_prob,
                 eps=self._TOPK_WEIGHT_NORM_EPS,
                 load_counter=load_counter,
+                norm_ctx=getattr(self, "_halo_norm_ctx", None),
             )
             if load_counter is not None:
                 self._fused_load_recorded = True
@@ -2256,6 +2550,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                     layer_key,
                     recompute_up,
                     recompute_shared_h,
+                    getattr(self, "_halo_norm_ctx", None),
                 )
             return out.view(*orig_shape)
 
