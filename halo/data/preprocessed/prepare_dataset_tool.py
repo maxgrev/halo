@@ -3,6 +3,7 @@ arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -14,7 +15,7 @@ from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
@@ -27,6 +28,7 @@ from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
+from halo.env import env_flag
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
@@ -83,7 +85,24 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+    tokenizer = None
+    if (
+        env_flag("HALO_FAST_TOKENIZER_LOAD", True)
+        and not config.trust_remote_code
+        and os.path.isdir(config.model_name_or_path)
+        and os.path.isfile(os.path.join(config.model_name_or_path, "tokenizer.json"))
+    ):
+        tok_cfg_path = os.path.join(config.model_name_or_path, "tokenizer_config.json")
+        tok_class = None
+        if os.path.isfile(tok_cfg_path):
+            with open(tok_cfg_path, encoding="utf-8") as f:
+                tok_class = json.load(f).get("tokenizer_class")
+        if tok_class in (None, "PreTrainedTokenizerFast", "TokenizersBackend"):
+            tokenizer = PreTrainedTokenizerFast.from_pretrained(config.model_name_or_path)
+    if tokenizer is None:
+        tokenizer = AutoTokenizer.from_pretrained(
+            config.model_name_or_path, trust_remote_code=config.trust_remote_code
+        )
     apply_tokenizer_overrides(tokenizer, config)
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")

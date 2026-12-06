@@ -129,7 +129,17 @@ def _tokenize_splits(
     for split, split_data in splits.items():
         if split_data is None:
             continue
-        rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
+        if config.is_vlm:
+            rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
+        else:
+            rows = tokenize(
+                split_data,
+                tokenizer_or_processor,
+                config,
+                split,
+                eos_token_ids=eos_token_ids,
+                include_attention_mask=not config.pack_sequences,
+            )
         if config.pack_sequences:
             rows = coordinated_pack(
                 rows,

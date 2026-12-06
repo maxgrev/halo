@@ -5,7 +5,10 @@ import os
 import pickle
 from collections.abc import Mapping
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
+from datasets.table import InMemoryTable
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -34,6 +37,7 @@ from halo.data.sources.paths import (
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
+from halo.env import env_flag
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
@@ -56,6 +60,17 @@ _DEFAULT_DATA_SEED = 42
 
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
+
+
+def _load_local_parquet_fast(key: str) -> DatasetDict:
+    """Read a local Parquet file directly into an in-memory Arrow Dataset, avoiding HF's disk cache copy."""
+    if hasattr(os, "sched_getaffinity"):
+        pa.set_cpu_count(max(1, len(os.sched_getaffinity(0))))
+    table = pq.read_table(key, use_threads=True)
+    st = os.stat(key)
+    fp_src = f"parquet-fast:{os.path.realpath(key)}:{st.st_size}:{st.st_mtime_ns}:{table.num_rows}:{table.schema}"
+    fingerprint = hashlib.sha256(fp_src.encode()).hexdigest()[:16]
+    return DatasetDict({"train": Dataset(InMemoryTable(table), fingerprint=fingerprint)})
 
 
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
@@ -91,6 +106,8 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
             if builder is not None:
+                if builder == "parquet" and os.path.isfile(key) and env_flag("HALO_FAST_PARQUET_LOAD", True):
+                    return _load_local_parquet_fast(key)
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
         except (FileNotFoundError, OSError, ValueError) as e:
