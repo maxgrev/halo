@@ -21,6 +21,7 @@ import functools
 import logging
 
 import torch
+import torch.distributed as dist
 from torch.distributed.fsdp import FSDPModule
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState, is_bw
 from torch.distributed.tensor import DTensor
@@ -406,6 +407,99 @@ def _maybe_arm_fsdp_dense_budgeted_gc(model: torch.nn.Module) -> None:
     install_dense_budgeted_gc(model, reserve_gib=env_float("HALO_DENSE_GC_FSDP_RESERVE_GIB", 18.0))
 
 
+_VISION_SUBMODULE_NAMES = (
+    "vision_tower",
+    "vision_adapter",
+    "vision_projection",
+    "multi_modal_projector",
+)
+
+
+def _find_frozen_vision_submodules(model: torch.nn.Module) -> list[torch.nn.Module]:
+    """Return frozen, non-DTensor vision encoder/projector submodules for lazy single-GPU CPU offload."""
+    candidates: list[torch.nn.Module] = []
+    seen_ids: set[int] = set()
+    roots: list[torch.nn.Module] = [model]
+    for attr in ("model", "base_model"):
+        child = getattr(model, attr, None)
+        if isinstance(child, torch.nn.Module) and id(child) not in {id(r) for r in roots}:
+            roots.append(child)
+            grand = getattr(child, "model", None)
+            if isinstance(grand, torch.nn.Module) and id(grand) not in {id(r) for r in roots}:
+                roots.append(grand)
+    for root in roots:
+        for name in _VISION_SUBMODULE_NAMES:
+            sub = getattr(root, name, None)
+            if isinstance(sub, torch.nn.Module) and id(sub) not in seen_ids:
+                seen_ids.add(id(sub))
+                candidates.append(sub)
+    if not candidates:
+        return []
+    for sub in candidates:
+        if isinstance(sub, FSDPModule):
+            return []
+        for param in sub.parameters():
+            if param.requires_grad or isinstance(param, DTensor) or hasattr(param, "_local_tensor"):
+                return []
+    return candidates
+
+
+def _maybe_manage_frozen_vision_offload(model: torch.nn.Module, *, has_media: bool) -> bool:
+    """Lazily offload frozen unused vision submodules to CPU on single-GPU text-only training steps.
+
+    Restores them transparently to their original device if any subsequent step supplies ``pixel_values``
+    or ``pixel_values_videos``. Returns True when vision submodules are currently offloaded on CPU.
+    """
+    if not (model.training and env_flag("HALO_MUSE_GLIMMER_OFFLOAD_FROZEN_VISION", True)):
+        return False
+    if isinstance(model, FSDPModule) or isinstance(getattr(model, "lm_head", None), FSDPModule):
+        return False
+    if dist.is_initialized() and dist.get_world_size() > 1:
+        return False
+
+    offloaded_device: torch.device | None = getattr(model, "_halo_vision_offloaded_device", None)
+    offloaded_mods: list[torch.nn.Module] = getattr(model, "_halo_vision_offloaded_mods", [])
+
+    if has_media:
+        if offloaded_device is not None and offloaded_mods:
+            for sub in offloaded_mods:
+                sub.to(offloaded_device)
+            model._halo_vision_offloaded_device = None
+            logger.info("Muse-Glimmer vision_offload restored %d frozen vision submodule(s) to %s", len(offloaded_mods), offloaded_device)
+        return False
+
+    if offloaded_device is not None:
+        return True
+
+    subs = _find_frozen_vision_submodules(model)
+    if not subs:
+        return False
+    orig_device: torch.device | None = None
+    total_bytes = 0
+    for sub in subs:
+        for param in sub.parameters():
+            if orig_device is None:
+                orig_device = param.device
+            total_bytes += param.numel() * param.element_size()
+        for buf in sub.buffers():
+            total_bytes += buf.numel() * buf.element_size()
+    if orig_device is None or orig_device.type != "cuda":
+        return False
+
+    for sub in subs:
+        sub.to("cpu", non_blocking=False)
+    torch.cuda.empty_cache()
+    model._halo_vision_offloaded_device = orig_device
+    model._halo_vision_offloaded_mods = subs
+    logger.info(
+        "Muse-Glimmer vision_offload moved %d frozen vision submodule(s) (%.2f GiB) from %s to CPU",
+        len(subs),
+        total_bytes / (1024**3),
+        orig_device,
+    )
+    return True
+
+
 def _maybe_fast_attention_mask(
     attention_mask: torch.Tensor | None,
     pixel_values: torch.Tensor | None,
@@ -446,6 +540,10 @@ def _for_conditional_generation_forward(
     lm_head = self.lm_head
     if self.training and (isinstance(self, FSDPModule) or isinstance(lm_head, FSDPModule)):
         _maybe_arm_fsdp_dense_budgeted_gc(self)
+    else:
+        _maybe_manage_frozen_vision_offload(
+            self, has_media=(pixel_values is not None or pixel_values_videos is not None)
+        )
 
     model_attention_mask = _maybe_fast_attention_mask(attention_mask, pixel_values, pixel_values_videos)
     use_fused_head = _can_use_fused_muse_glimmer_head(self, labels, logits_to_keep, kwargs)

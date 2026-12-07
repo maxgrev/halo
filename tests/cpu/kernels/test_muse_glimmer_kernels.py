@@ -353,6 +353,7 @@ def test_layer_uses_fused_lora_and_counters(monkeypatch):
         "fused_lora_matmul": 0,
         "xdrop_saved": 0,
         "swiglu_down_lora": 0,
+        "wgrad_stream_overlaps": 0,
     }
     monkeypatch.delenv("HALO_FUSED_LORA_MATMUL", raising=False)
     monkeypatch.delenv("HALO_FUSED_LORA_NO_CAT_BWD", raising=False)

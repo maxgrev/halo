@@ -58,9 +58,29 @@ _COUNTS: dict[str, int] = {
     "fused_lora_matmul": 0,
     "xdrop_saved": 0,
     "swiglu_down_lora": 0,
+    "wgrad_stream_overlaps": 0,
 }
 
 _LORA_SAVE_XDROP_ACTIVE: bool = False
+_LORA_WGRAD_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def fused_lora_wgrad_stream_enabled() -> bool:
+    """Dynamic toggle for overlapping LoRA ``dA``/``dB`` backward GEMMs on a dedicated side stream."""
+    return env_flag("HALO_FUSED_LORA_WGRAD_STREAM", True)
+
+
+def _get_lora_wgrad_stream(device: torch.device) -> torch.cuda.Stream | None:
+    if not (fused_lora_wgrad_stream_enabled() and device.type == "cuda" and torch.cuda.is_available()):
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    stream = _LORA_WGRAD_STREAMS.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _LORA_WGRAD_STREAMS[idx] = stream
+    return stream
 
 
 def fused_lora_enabled() -> bool:
@@ -2447,6 +2467,61 @@ class _FusedLoRALinearFn(torch.autograd.Function):
             return dx, None, da, db, None, None, None
 
         pre_scaled = seed >= 0
+        wgrad_stream = _get_lora_wgrad_stream(dy2d.device) if (needs_x and (needs_a or needs_b)) else None
+        if wgrad_stream is not None:
+            main_stream = torch.cuda.current_stream(dy2d.device)
+            ready_evt = torch.cuda.Event()
+            ready_evt.record(main_stream)
+
+            # Critical path: launch heavy frozen-base dX GEMM on main_stream first.
+            dx2d = torch.mm(dy2d, w)
+
+            # Concurrently on wgrad_stream: compute dB, dH, and dA behind base dX.
+            with torch.cuda.stream(wgrad_stream):
+                wgrad_stream.wait_event(ready_evt)
+                dy2d.record_stream(wgrad_stream)
+                h.record_stream(wgrad_stream)
+                b.record_stream(wgrad_stream)
+                db = (torch.mm(dy2d.t(), h) if pre_scaled else torch.mm(dy2d.t(), h * scaling)) if needs_b else None
+                dh = (
+                    (torch.mm(dy2d, b) if pre_scaled else torch.mm(dy2d, b).mul_(scaling))
+                    if (needs_x or needs_a)
+                    else None
+                )
+                da = None
+                if needs_a:
+                    if saved_x_drop is not None:
+                        saved_x_drop.record_stream(wgrad_stream)
+                        da = torch.mm(dh.t(), saved_x_drop)
+                    elif seed >= 0:
+                        x2d.record_stream(wgrad_stream)
+                        x_drop = _philox_dropout(x2d, dropout_p, seed, scale=scaling)
+                        da = torch.mm(dh.t(), x_drop)
+                        del x_drop
+                    else:
+                        x2d.record_stream(wgrad_stream)
+                        da = torch.mm(dh.t(), x2d)
+                done_evt = torch.cuda.Event()
+                done_evt.record(wgrad_stream)
+
+            main_stream.wait_event(done_evt)
+            if db is not None:
+                db.record_stream(main_stream)
+            if dh is not None:
+                dh.record_stream(main_stream)
+            if da is not None:
+                da.record_stream(main_stream)
+            _COUNTS["wgrad_stream_overlaps"] += 1
+
+            if seed >= 0:
+                d_drop = torch.mm(dh, a)
+                _philox_dropout_bwd_add_inplace(dx2d, d_drop, dropout_p, seed, scale=scaling)
+                del d_drop
+            else:
+                dx2d.addmm_(dh, a, beta=1.0, alpha=1.0)
+            dx = dx2d.view(orig_shape)
+            return dx, None, da, db, None, None, None
+
         db = (torch.mm(dy2d.t(), h) if pre_scaled else torch.mm(dy2d.t(), h * scaling)) if needs_b else None
         dh = (torch.mm(dy2d, b) if pre_scaled else torch.mm(dy2d, b).mul_(scaling)) if (needs_x or needs_a) else None
 
@@ -2631,6 +2706,83 @@ class _FusedPackedGateUpLoRAFn(torch.autograd.Function):
 
         pre_g = seed_g >= 0
         pre_u = seed_u >= 0
+        wgrad_stream = (
+            _get_lora_wgrad_stream(dgu2d.device)
+            if (needs_x and (needs_ag or needs_bg or needs_au or needs_bu))
+            else None
+        )
+        if wgrad_stream is not None:
+            main_stream = torch.cuda.current_stream(dgu2d.device)
+            ready_evt = torch.cuda.Event()
+            ready_evt.record(main_stream)
+
+            # Critical path: launch packed 2*inter frozen-base dX GEMM on main_stream first.
+            dx2d = torch.mm(dgu2d, w_packed)
+
+            # Concurrently on wgrad_stream: compute dB_g/u, dH_g/u, and dA_g/u behind base dX.
+            with torch.cuda.stream(wgrad_stream):
+                wgrad_stream.wait_event(ready_evt)
+                dgu2d.record_stream(wgrad_stream)
+                h_g.record_stream(wgrad_stream)
+                h_u.record_stream(wgrad_stream)
+                b_g.record_stream(wgrad_stream)
+                b_u.record_stream(wgrad_stream)
+                db_g = (torch.mm(dg.t(), h_g) if pre_g else torch.mm(dg.t(), h_g * s_g)) if needs_bg else None
+                db_u = (torch.mm(du.t(), h_u) if pre_u else torch.mm(du.t(), h_u * s_u)) if needs_bu else None
+                d_hg = (torch.mm(dg, b_g) if pre_g else torch.mm(dg, b_g).mul_(s_g)) if (needs_x or needs_ag) else None
+                d_hu = (torch.mm(du, b_u) if pre_u else torch.mm(du, b_u).mul_(s_u)) if (needs_x or needs_au) else None
+
+                da_g = None
+                if needs_ag and saved_xdg is not None:
+                    saved_xdg.record_stream(wgrad_stream)
+                    da_g = torch.mm(d_hg.t(), saved_xdg)
+                da_u = None
+                if needs_au and saved_xdu is not None:
+                    saved_xdu.record_stream(wgrad_stream)
+                    da_u = torch.mm(d_hu.t(), saved_xdu)
+                need_recomp_g = needs_ag and da_g is None
+                need_recomp_u = needs_au and da_u is None
+                if need_recomp_g or need_recomp_u:
+                    x2d.record_stream(wgrad_stream)
+                if need_recomp_g and need_recomp_u and seed_g >= 0 and seed_u >= 0:
+                    x_dg, x_du = _philox_dropout_2x(x2d, p_g, seed_g, p_u, seed_u, s_g, s_u)
+                    da_g = torch.mm(d_hg.t(), x_dg)
+                    del x_dg
+                    da_u = torch.mm(d_hu.t(), x_du)
+                    del x_du
+                else:
+                    if need_recomp_g:
+                        x_dg = _philox_dropout(x2d, p_g, seed_g, scale=s_g) if seed_g >= 0 else x2d
+                        da_g = torch.mm(d_hg.t(), x_dg)
+                        if seed_g >= 0:
+                            del x_dg
+                    if need_recomp_u:
+                        x_du = _philox_dropout(x2d, p_u, seed_u, scale=s_u) if seed_u >= 0 else x2d
+                        da_u = torch.mm(d_hu.t(), x_du)
+                        if seed_u >= 0:
+                            del x_du
+                done_evt = torch.cuda.Event()
+                done_evt.record(wgrad_stream)
+
+            main_stream.wait_event(done_evt)
+            for t in (db_g, db_u, d_hg, d_hu, da_g, da_u):
+                if t is not None:
+                    t.record_stream(main_stream)
+            _COUNTS["wgrad_stream_overlaps"] += 1
+
+            if seed_g >= 0 or seed_u >= 0:
+                d_drop_g = torch.mm(d_hg, a_g)
+                d_drop_u = torch.mm(d_hu, a_u)
+                _philox_dual_dropout_bwd_add_inplace(
+                    dx2d, d_drop_g, p_g, seed_g, d_drop_u, p_u, seed_u, s_g, s_u
+                )
+                del d_drop_g, d_drop_u
+            else:
+                dx2d.addmm_(d_hg, a_g, beta=1.0, alpha=1.0)
+                dx2d.addmm_(d_hu, a_u, beta=1.0, alpha=1.0)
+            dx = dx2d.view(orig_shape)
+            return dx, None, da_g, db_g, None, None, None, da_u, db_u, None, None, None, None
+
         db_g = (torch.mm(dg.t(), h_g) if pre_g else torch.mm(dg.t(), h_g * s_g)) if needs_bg else None
         db_u = (torch.mm(du.t(), h_u) if pre_u else torch.mm(du.t(), h_u * s_u)) if needs_bu else None
         d_hg = (torch.mm(dg, b_g) if pre_g else torch.mm(dg, b_g).mul_(s_g)) if (needs_x or needs_ag) else None
@@ -3028,6 +3180,175 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
         pre_q = seed_q >= 0
         pre_k = seed_k >= 0
         pre_v = seed_v >= 0
+        wgrad_stream = (
+            _get_lora_wgrad_stream(x2d.device)
+            if (needs_x and (needs_aq or needs_bq or needs_ak or needs_bk or needs_av or needs_bv))
+            else None
+        )
+        if wgrad_stream is not None:
+            main_stream = torch.cuda.current_stream(x2d.device)
+            ready_evt = torch.cuda.Event()
+            ready_evt.record(main_stream)
+
+            # Critical path: launch packed QKV+Gate frozen-base dX GEMM on main_stream first.
+            dx2d = (
+                _qkvg_base_dx_no_cat(m, k_dim, w_packed, dq_s, dk_s, dv_s, dg_s, o1, o2, o3, o4)
+                if no_cat
+                else torch.mm(dqkvg, w_packed)
+            )
+
+            # Concurrently on wgrad_stream: compute dB_q/k/v, dH_q/k/v, and dA_q/k/v behind base dX.
+            with torch.cuda.stream(wgrad_stream):
+                wgrad_stream.wait_event(ready_evt)
+                for src_t in (dqkvg, dq_s, dk_s, dv_s, h_q, h_k, h_v, b_q, b_k, b_v):
+                    if src_t is not None:
+                        src_t.record_stream(wgrad_stream)
+                db_q = (
+                    (torch.mm(dq_s.t(), h_q) if pre_q else torch.mm(dq_s.t(), h_q * s_q))
+                    if (needs_bq and dq_s is not None)
+                    else None
+                )
+                db_k = (
+                    (torch.mm(dk_s.t(), h_k) if pre_k else torch.mm(dk_s.t(), h_k * s_k))
+                    if (needs_bk and dk_s is not None)
+                    else None
+                )
+                db_v = (
+                    (torch.mm(dv_s.t(), h_v) if pre_v else torch.mm(dv_s.t(), h_v * s_v))
+                    if (needs_bv and dv_s is not None)
+                    else None
+                )
+
+                d_hq = (
+                    (torch.mm(dq_s, b_q) if pre_q else torch.mm(dq_s, b_q).mul_(s_q))
+                    if ((needs_x or needs_aq) and dq_s is not None)
+                    else None
+                )
+                d_hk = (
+                    (torch.mm(dk_s, b_k) if pre_k else torch.mm(dk_s, b_k).mul_(s_k))
+                    if ((needs_x or needs_ak) and dk_s is not None)
+                    else None
+                )
+                d_hv = (
+                    (torch.mm(dv_s, b_v) if pre_v else torch.mm(dv_s, b_v).mul_(s_v))
+                    if ((needs_x or needs_av) and dv_s is not None)
+                    else None
+                )
+
+                da_q = None
+                if needs_aq and d_hq is not None and saved_xdq is not None:
+                    saved_xdq.record_stream(wgrad_stream)
+                    da_q = torch.mm(d_hq.t(), saved_xdq)
+                da_k = None
+                if needs_ak and d_hk is not None and saved_xdk is not None:
+                    saved_xdk.record_stream(wgrad_stream)
+                    da_k = torch.mm(d_hk.t(), saved_xdk)
+                da_v = None
+                if needs_av and d_hv is not None and saved_xdv is not None:
+                    saved_xdv.record_stream(wgrad_stream)
+                    da_v = torch.mm(d_hv.t(), saved_xdv)
+                need_recomp_q = needs_aq and d_hq is not None and da_q is None
+                need_recomp_k = needs_ak and d_hk is not None and da_k is None
+                need_recomp_v = needs_av and d_hv is not None and da_v is None
+                if need_recomp_q or need_recomp_k or need_recomp_v:
+                    x2d.record_stream(wgrad_stream)
+                if need_recomp_q and need_recomp_k and need_recomp_v and seed_q >= 0 and seed_k >= 0 and seed_v >= 0:
+                    x_dq, x_dk, x_dv = _philox_dropout_3x(x2d, p_q, seed_q, p_k, seed_k, p_v, seed_v, s_q, s_k, s_v)
+                    da_q = torch.mm(d_hq.t(), x_dq)
+                    del x_dq
+                    da_k = torch.mm(d_hk.t(), x_dk)
+                    del x_dk
+                    da_v = torch.mm(d_hv.t(), x_dv)
+                    del x_dv
+                else:
+                    if need_recomp_q:
+                        x_dq = _philox_dropout(x2d, p_q, seed_q, scale=s_q) if seed_q >= 0 else x2d
+                        da_q = torch.mm(d_hq.t(), x_dq)
+                        if seed_q >= 0:
+                            del x_dq
+                    if need_recomp_k:
+                        x_dk = _philox_dropout(x2d, p_k, seed_k, scale=s_k) if seed_k >= 0 else x2d
+                        da_k = torch.mm(d_hk.t(), x_dk)
+                        if seed_k >= 0:
+                            del x_dk
+                    if need_recomp_v:
+                        x_dv = _philox_dropout(x2d, p_v, seed_v, scale=s_v) if seed_v >= 0 else x2d
+                        da_v = torch.mm(d_hv.t(), x_dv)
+                        if seed_v >= 0:
+                            del x_dv
+                done_evt = torch.cuda.Event()
+                done_evt.record(wgrad_stream)
+
+            main_stream.wait_event(done_evt)
+            for t in (db_q, db_k, db_v, d_hq, d_hk, d_hv, da_q, da_k, da_v):
+                if t is not None:
+                    t.record_stream(main_stream)
+            _COUNTS["wgrad_stream_overlaps"] += 1
+
+            if d_hq is not None and d_hk is not None and d_hv is not None:
+                if seed_q >= 0 or seed_k >= 0 or seed_v >= 0:
+                    d_drop_q = torch.mm(d_hq, a_q)
+                    d_drop_k = torch.mm(d_hk, a_k)
+                    d_drop_v = torch.mm(d_hv, a_v)
+                    _philox_triple_dropout_bwd_add_inplace(
+                        dx2d,
+                        d_drop_q,
+                        p_q,
+                        seed_q,
+                        d_drop_k,
+                        p_k,
+                        seed_k,
+                        d_drop_v,
+                        p_v,
+                        seed_v,
+                        s_q,
+                        s_k,
+                        s_v,
+                    )
+                    del d_drop_q, d_drop_k, d_drop_v
+                else:
+                    dx2d.addmm_(d_hq, a_q, beta=1.0, alpha=1.0)
+                    dx2d.addmm_(d_hk, a_k, beta=1.0, alpha=1.0)
+                    dx2d.addmm_(d_hv, a_v, beta=1.0, alpha=1.0)
+            else:
+                for dh_b, a_b, p_b, seed_b, s_b in (
+                    (d_hq, a_q, p_q, seed_q, s_q),
+                    (d_hk, a_k, p_k, seed_k, s_k),
+                    (d_hv, a_v, p_v, seed_v, s_v),
+                ):
+                    if dh_b is None:
+                        continue
+                    if seed_b >= 0:
+                        d_drop = torch.mm(dh_b, a_b)
+                        _philox_dropout_bwd_add_inplace(dx2d, d_drop, p_b, seed_b, scale=s_b)
+                        del d_drop
+                    else:
+                        dx2d.addmm_(dh_b, a_b, beta=1.0, alpha=1.0)
+            dx = dx2d.view(orig_shape)
+            return (
+                dx,
+                None,
+                da_q,
+                db_q,
+                None,
+                None,
+                None,
+                da_k,
+                db_k,
+                None,
+                None,
+                None,
+                da_v,
+                db_v,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+
         db_q = (torch.mm(dq_s.t(), h_q) if pre_q else torch.mm(dq_s.t(), h_q * s_q)) if (needs_bq and dq_s is not None) else None
         db_k = (torch.mm(dk_s.t(), h_k) if pre_k else torch.mm(dk_s.t(), h_k * s_k)) if (needs_bk and dk_s is not None) else None
         db_v = (torch.mm(dv_s.t(), h_v) if pre_v else torch.mm(dv_s.t(), h_v * s_v)) if (needs_bv and dv_s is not None) else None
@@ -3323,6 +3644,156 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
         needs_b = ctx.needs_input_grad[3]
 
         pre_scaled = seed >= 0
+        wgrad_stream = (
+            _get_lora_wgrad_stream(dy2d.device)
+            if (needs_gu and n_rows > 0 and (needs_a or needs_b))
+            else None
+        )
+        if wgrad_stream is not None:
+            main_stream = torch.cuda.current_stream(dy2d.device)
+            ready_evt = torch.cuda.Event()
+            ready_evt.record(main_stream)
+
+            # Critical path: launch heavy frozen down_proj d_swiglu = dy @ W_down on main_stream first.
+            d_swiglu = torch.mm(dy2d, w_down)
+            if d_swiglu.stride(1) != 1:
+                d_swiglu = d_swiglu.contiguous()
+
+            # Concurrently on wgrad_stream: compute dB, dH, and dA behind d_swiglu GEMM.
+            with torch.cuda.stream(wgrad_stream):
+                wgrad_stream.wait_event(ready_evt)
+                dy2d.record_stream(wgrad_stream)
+                h.record_stream(wgrad_stream)
+                b_down.record_stream(wgrad_stream)
+                db = (torch.mm(dy2d.t(), h) if pre_scaled else torch.mm(dy2d.t(), h * scaling)) if needs_b else None
+                dh = (
+                    (torch.mm(dy2d, b_down) if pre_scaled else torch.mm(dy2d, b_down).mul_(scaling))
+                    if (needs_gu or needs_a)
+                    else None
+                )
+                da = None
+                if needs_a:
+                    if saved_x_drop is not None:
+                        saved_x_drop.record_stream(wgrad_stream)
+                        da = torch.mm(dh.t(), saved_x_drop)
+                    elif seed >= 0:
+                        gu2d.record_stream(wgrad_stream)
+                        x_drop = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
+                        inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
+                        _mg_swiglu_packed_philox_fwd_kernel[
+                            (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
+                        ](
+                            gu2d,
+                            x_drop,
+                            x_drop,
+                            gu2d.stride(0),
+                            x_drop.stride(0),
+                            inter,
+                            n_rows,
+                            _prob_to_u32(dropout_p),
+                            inv_keep_scaled,
+                            int(seed),
+                            BLOCK=_SWIGLU_BLOCK,
+                            QUARTER=_SWIGLU_QUARTER,
+                            ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
+                            N_ROUNDS=_PHILOX_ROUNDS,
+                            WRITE_Y=False,
+                            WRITE_XDROP=True,
+                            num_warps=_SWIGLU_NUM_WARPS,
+                        )
+                        da = torch.mm(dh.t(), x_drop)
+                        del x_drop
+                    else:
+                        gu2d.record_stream(wgrad_stream)
+                        swiglu_recomp = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
+                        _mg_swiglu_packed_philox_fwd_kernel[
+                            (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
+                        ](
+                            gu2d,
+                            swiglu_recomp,
+                            swiglu_recomp,
+                            gu2d.stride(0),
+                            swiglu_recomp.stride(0),
+                            inter,
+                            n_rows,
+                            0,
+                            1.0,
+                            0,
+                            BLOCK=_SWIGLU_BLOCK,
+                            QUARTER=_SWIGLU_QUARTER,
+                            ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
+                            N_ROUNDS=_PHILOX_ROUNDS,
+                            WRITE_Y=True,
+                            WRITE_XDROP=False,
+                            num_warps=_SWIGLU_NUM_WARPS,
+                        )
+                        da = torch.mm(dh.t(), swiglu_recomp)
+                        del swiglu_recomp
+                done_evt = torch.cuda.Event()
+                done_evt.record(wgrad_stream)
+
+            main_stream.wait_event(done_evt)
+            for t in (db, dh, da):
+                if t is not None:
+                    t.record_stream(main_stream)
+            _COUNTS["wgrad_stream_overlaps"] += 1
+
+            dgu2d = torch.empty((n_rows, 2 * inter), device=gu2d.device, dtype=gu2d.dtype)
+            grid = (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
+            if seed >= 0:
+                d_drop = torch.mm(dh, a_down)
+                if d_drop.stride(1) != 1:
+                    d_drop = d_drop.contiguous()
+                inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
+                _mg_swiglu_packed_philox_bwd_kernel[grid](
+                    gu2d,
+                    d_swiglu,
+                    d_drop,
+                    dgu2d,
+                    gu2d.stride(0),
+                    d_swiglu.stride(0),
+                    d_drop.stride(0),
+                    dgu2d.stride(0),
+                    inter,
+                    n_rows,
+                    _prob_to_u32(dropout_p),
+                    inv_keep_scaled,
+                    int(seed),
+                    BLOCK=_SWIGLU_BLOCK,
+                    QUARTER=_SWIGLU_QUARTER,
+                    ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
+                    N_ROUNDS=_PHILOX_ROUNDS,
+                    HAS_DROP=True,
+                    num_warps=_SWIGLU_NUM_WARPS,
+                )
+                del d_drop
+            else:
+                d_swiglu.addmm_(dh, a_down, beta=1.0, alpha=1.0)
+                _mg_swiglu_packed_philox_bwd_kernel[grid](
+                    gu2d,
+                    d_swiglu,
+                    d_swiglu,
+                    dgu2d,
+                    gu2d.stride(0),
+                    d_swiglu.stride(0),
+                    d_swiglu.stride(0),
+                    dgu2d.stride(0),
+                    inter,
+                    n_rows,
+                    0,
+                    1.0,
+                    0,
+                    BLOCK=_SWIGLU_BLOCK,
+                    QUARTER=_SWIGLU_QUARTER,
+                    ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
+                    N_ROUNDS=_PHILOX_ROUNDS,
+                    HAS_DROP=False,
+                    num_warps=_SWIGLU_NUM_WARPS,
+                )
+            del d_swiglu
+            dgu = dgu2d.view(orig_shape)
+            return dgu, None, da, db, None, None, None
+
         db = (torch.mm(dy2d.t(), h) if pre_scaled else torch.mm(dy2d.t(), h * scaling)) if needs_b else None
         dh = (torch.mm(dy2d, b_down) if pre_scaled else torch.mm(dy2d, b_down).mul_(scaling)) if (
             needs_gu or needs_a

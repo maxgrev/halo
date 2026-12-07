@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import os
 import threading
 from collections.abc import Callable, Sequence
 
@@ -29,6 +30,12 @@ from halo.kernels.fused_lora import (
     set_lora_save_xdrop_active,
 )
 from halo.kernels.muse_glimmer import muse_glimmer_memopt_swiglu_dense_enabled
+from halo.models.activation_offload import (
+    AsyncPinnedOffloadController,
+    default_host_offload_budget_bytes,
+    dense_activation_offload_enabled,
+    dense_activation_offload_fsdp_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +45,7 @@ _GC_HITS: dict[str, int] = {
     "direct_hits": 0,
     "selective_direct_hits": 0,
     "high_direct_hits": 0,
+    "offload_direct_hits": 0,
     "checkpoint_hits": 0,
 }
 
@@ -897,6 +905,7 @@ class _DenseBudgetState:
     __slots__ = (
         "num_layers",
         "direct_start_idx",
+        "offload_start_idx",
         "mlp_direct_start_idx",
         "reserve_gib",
         "stack",
@@ -904,12 +913,15 @@ class _DenseBudgetState:
         "fsdp_checked_after_wrap",
         "fsdp_overhead_bytes",
         "supports_selective_attn_ckpt",
+        "offload_controller",
+        "offload_logged",
     )
 
     def __init__(self, stack: Sequence[nn.Module], reserve_gib: float):
         self.stack = tuple(stack)
         self.num_layers = len(self.stack)
         self.direct_start_idx = self.num_layers
+        self.offload_start_idx = self.num_layers
         self.mlp_direct_start_idx = self.num_layers
         self.reserve_gib = reserve_gib
         self.is_fsdp = _stack_is_fsdp(self.stack)
@@ -920,6 +932,8 @@ class _DenseBudgetState:
             or type(layer).__name__ == "MuseGlimmerTextDecoderLayer"
             for layer in self.stack
         )
+        self.offload_controller: AsyncPinnedOffloadController | None = None
+        self.offload_logged = False
 
 
 def _sync_fsdp_budget_max(num_tokens: int, alloc_now: int, device: torch.device) -> tuple[int, int]:
@@ -959,6 +973,7 @@ def _make_dense_budget_checkpoint_func(
                             state.fsdp_overhead_bytes = estimate_fsdp_transient_overhead_bytes(state.stack)
                     if state.is_fsdp and not dense_budgeted_gc_fsdp_enabled():
                         state.direct_start_idx = state.num_layers
+                        state.offload_start_idx = state.num_layers
                         state.mlp_direct_start_idx = state.num_layers
                         set_lora_save_xdrop_active(False)
                     else:
@@ -975,6 +990,7 @@ def _make_dense_budget_checkpoint_func(
                             if state.is_fsdp
                             else state.reserve_gib
                         )
+                        use_fused_lora = _layer_uses_fused_lora(layer)
                         k_full, k_mlp, save_xdrop = compute_dense_layer_budget(
                             state.num_layers,
                             num_tokens,
@@ -985,7 +1001,7 @@ def _make_dense_budget_checkpoint_func(
                             alloc_now,
                             reserve_gib=effective_reserve,
                             elem_bytes=hs.element_size(),
-                            fused_lora=_layer_uses_fused_lora(layer),
+                            fused_lora=use_fused_lora,
                             extra_overhead_bytes=state.fsdp_overhead_bytes if state.is_fsdp else 0,
                             is_fsdp=state.is_fsdp,
                             supports_selective_attn_ckpt=state.supports_selective_attn_ckpt,
@@ -999,11 +1015,114 @@ def _make_dense_budget_checkpoint_func(
                             save_xdrop = False
                         set_lora_save_xdrop_active(save_xdrop)
                         state.direct_start_idx = state.num_layers - k_full
+                        state.offload_start_idx = state.direct_start_idx
                         state.mlp_direct_start_idx = max(0, state.direct_start_idx - k_mlp)
+
+                        # When not all layers fit in HBM, stream overflow layers' large saved activations
+                        # to pinned host RAM (zero GEMM recomputation) up to the safe host RAM budget.
+                        offload_allowed = (
+                            k_full < state.num_layers
+                            and max_override < 0
+                            and dense_activation_offload_enabled()
+                            and (not state.is_fsdp or dense_activation_offload_fsdp_enabled())
+                            and total_vram >= int(75.0 * (1024**3))
+                        )
+                        if offload_allowed:
+                            local_ws = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+                            if state.is_fsdp and dist.is_initialized():
+                                local_ws = max(local_ws, dist.get_world_size())
+                            host_budget = default_host_offload_budget_bytes(local_world_size=local_ws)
+                            if host_budget > 0:
+                                est_layer_bytes = estimate_dense_layer_activation_bytes(
+                                    num_tokens,
+                                    hidden_size,
+                                    inter_size,
+                                    q_dim,
+                                    elem_bytes=hs.element_size(),
+                                    fused_lora=use_fused_lora,
+                                )
+                                prefetch_hbm_need = 2 * est_layer_bytes
+                                avail_hbm = max(
+                                    0,
+                                    total_vram
+                                    - alloc_now
+                                    - (state.fsdp_overhead_bytes if state.is_fsdp else 0)
+                                    - int(effective_reserve * (1024**3)),
+                                )
+                                if avail_hbm > prefetch_hbm_need:
+                                    # Reserve 2-layer prefetch window + 32 MiB/offloaded-layer small residual tensors.
+                                    max_possible_offload = min(
+                                        state.num_layers, host_budget // max(1, est_layer_bytes)
+                                    )
+                                    small_residual_bytes = max_possible_offload * 32 * 1024 * 1024
+                                    k_direct_safe = min(
+                                        k_full,
+                                        max(
+                                            0,
+                                            (avail_hbm - prefetch_hbm_need - small_residual_bytes)
+                                            // max(1, est_layer_bytes),
+                                        ),
+                                    )
+                                    state.direct_start_idx = state.num_layers - k_direct_safe
+                                    rem_layers = state.direct_start_idx
+                                    n_offload = min(rem_layers, host_budget // max(1, est_layer_bytes))
+                                    if n_offload > 0:
+                                        if state.offload_controller is None:
+                                            state.offload_controller = AsyncPinnedOffloadController(
+                                                device=hs.device,
+                                                host_budget_bytes=host_budget,
+                                            )
+                                        else:
+                                            state.offload_controller.set_host_budget(host_budget)
+                                        state.offload_controller.reset_step()
+                                        state.offload_start_idx = state.direct_start_idx - n_offload
+                                        # Any remaining layers beyond host RAM safely standard-checkpoint (no k_mlp double-count).
+                                        state.mlp_direct_start_idx = state.offload_start_idx
+                                        if not state.offload_logged:
+                                            state.offload_logged = True
+                                            logger.info(
+                                                "Dense activation_offload armed: num_layers=%d tokens=%d "
+                                                "hbm_direct=%d offload_direct=%d ckpt=%d host_budget=%.1fGiB (local_ws=%d)",
+                                                state.num_layers,
+                                                num_tokens,
+                                                state.num_layers - state.direct_start_idx,
+                                                state.direct_start_idx - state.offload_start_idx,
+                                                state.offload_start_idx,
+                                                host_budget / (1024**3),
+                                                local_ws,
+                                            )
+                        elif state.offload_controller is not None:
+                            state.offload_controller.reset_step()
+                trigger_layer = min(state.num_layers - 1, state.direct_start_idx + 1)
                 if layer_idx >= state.direct_start_idx:
                     layer._halo_ckpt_attn_only = False
                     _GC_HITS["direct_hits"] += 1
-                    return function(*args, **kwargs)
+                    out = function(*args, **kwargs)
+                    if (
+                        layer_idx == trigger_layer
+                        and state.offload_controller is not None
+                        and state.offload_start_idx < state.direct_start_idx
+                    ):
+                        first_t = out if isinstance(out, torch.Tensor) else (
+                            out[0] if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor) else None
+                        )
+                        if first_t is not None and first_t.requires_grad:
+                            ctrl = state.offload_controller
+                            first_t.register_hook(lambda grad, _c=ctrl: (_c.trigger_initial_prefetch(), grad)[1])
+                    return out
+                if layer_idx >= state.offload_start_idx and state.offload_controller is not None:
+                    layer._halo_ckpt_attn_only = False
+                    _GC_HITS["offload_direct_hits"] += 1
+                    with state.offload_controller.offload_layer(layer_idx):
+                        out = function(*args, **kwargs)
+                    if layer_idx == trigger_layer:
+                        first_t = out if isinstance(out, torch.Tensor) else (
+                            out[0] if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor) else None
+                        )
+                        if first_t is not None and first_t.requires_grad:
+                            ctrl = state.offload_controller
+                            first_t.register_hook(lambda grad, _c=ctrl: (_c.trigger_initial_prefetch(), grad)[1])
+                    return out
                 if layer_idx >= state.mlp_direct_start_idx:
                     layer._halo_ckpt_attn_only = True
                     _GC_HITS["selective_direct_hits"] += 1
