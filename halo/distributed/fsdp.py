@@ -67,9 +67,10 @@ def reset_fsdp_post_step_prefetch_hits() -> None:
     _FSDP_POST_STEP_PREFETCH_HITS = 0
 
 
-def prefetch_fsdp2_root_for_next_step(model: nn.Module) -> int:
-    """Launch async forward ``AllGather`` for the FSDP2 root + first decoder unit right after ``optimizer.step()``
-    so weight unsharding overlaps step-boundary callbacks, metrics, and DataLoader latency under ZeRO-2."""
+def prefetch_fsdp2_root_for_next_step(model: nn.Module, *, max_hops: int | None = None) -> int:
+    """Launch async forward ``AllGather`` for the FSDP2 root + forward-prefetch chain right after ``optimizer.step()``
+    (or overlapped with EP expert AdamW) so weight unsharding overlaps remaining compute, step-boundary callbacks,
+    metrics, and DataLoader latency under ZeRO-2."""
     global _FSDP_POST_STEP_PREFETCH_HITS
     if not env_flag("HALO_FSDP_POST_STEP_PREFETCH", True):
         return 0
@@ -84,10 +85,10 @@ def prefetch_fsdp2_root_for_next_step(model: nn.Module) -> int:
     if root_group is not None:
         candidates.append(root_group)
         seen_ids.add(id(root_group))
-    max_hops = env_non_negative_int("HALO_FSDP_POST_STEP_PREFETCH_HOPS", 2)
+    hops = env_non_negative_int("HALO_FSDP_POST_STEP_PREFETCH_HOPS", 2) if max_hops is None else max(0, int(max_hops))
     frontier: list[Any] = [state]
     visited_states: set[int] = {id(state)}
-    for _ in range(max_hops):
+    for _ in range(hops):
         next_frontier: list[Any] = []
         for cur_state in frontier:
             for target_state in getattr(cur_state, "_states_to_forward_prefetch", ()) or ():
@@ -911,6 +912,142 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
     group.finalize_backward = async_finalize_backward
 
 
+_ISOLATED_VISION_ATTRS: tuple[str, ...] = (
+    "vision_tower",
+    "vision_model",
+    "visual",
+    "vision_adapter",
+    "vision_projection",
+    "multi_modal_projector",
+    "mm_projector",
+)
+_MEDIA_FORWARD_KWARGS: tuple[str, ...] = (
+    "pixel_values",
+    "pixel_values_videos",
+    "input_features",
+    "audio_values",
+    "mm_encoder_outputs",
+    "image_grid_thw",
+    "video_grid_thw",
+)
+
+
+def _find_isolated_vision_modules(
+    model: nn.Module,
+    embed_backbone: nn.Module,
+    lm_head: nn.Module | None,
+    root_reserved: IdentityParamSet,
+    ignored_params: IdentityParamSet,
+    *,
+    underlying_model: nn.Module | None = None,
+) -> list[nn.Module]:
+    """Return vision-tower and multimodal-projector submodules that can be sharded into their own FSDP2 groups so
+    text-only steps never AllGather vision weights (~5 GB / ~32 ms saved per step on Muse-Glimmer-30B)."""
+    text_backbone = underlying_model if underlying_model is not None else embed_backbone
+    # Exclude modules inside the text decoder backbone (decoder layers / text embeddings). On composites such as
+    # MuseGlimmerForConditionalGeneration, ``embed_backbone`` is ``model.model`` (holding both ``language_model`` and
+    # ``vision_tower``), while ``underlying_model`` is ``language_model`` so ``model.model.vision_tower`` is eligible.
+    text_backbone_module_ids = {id(m) for m in text_backbone.modules()} if text_backbone is not model else set()
+    if underlying_model is None and embed_backbone is not getattr(model, "model", None):
+        text_backbone_module_ids |= {id(m) for m in embed_backbone.modules()}
+
+    roots: list[nn.Module] = [model]
+    inner_model = getattr(model, "model", None)
+    if isinstance(inner_model, nn.Module) and inner_model is not model:
+        roots.append(inner_model)
+    base_model = base_transformers_model(model)
+    if isinstance(base_model, nn.Module) and base_model not in roots:
+        roots.append(base_model)
+        base_inner = getattr(base_model, "model", None)
+        if isinstance(base_inner, nn.Module) and base_inner not in roots:
+            roots.append(base_inner)
+
+    excluded_ids = {id(model), id(embed_backbone)}
+    if underlying_model is not None:
+        excluded_ids.add(id(underlying_model))
+    if lm_head is not None:
+        excluded_ids.add(id(lm_head))
+
+    raw_candidates: list[nn.Module] = []
+    seen_ids: set[int] = set()
+    for root in roots:
+        for attr in _ISOLATED_VISION_ATTRS:
+            vmod = getattr(root, attr, None)
+            if not isinstance(vmod, nn.Module):
+                continue
+            vid = id(vmod)
+            if vid in seen_ids or vid in excluded_ids or isinstance(vmod, FSDPModule):
+                continue
+            if vid in text_backbone_module_ids:
+                continue
+            vmod_sub_ids = {id(m) for m in vmod.modules()}
+            if id(embed_backbone) in vmod_sub_ids or (
+                underlying_model is not None and id(underlying_model) in vmod_sub_ids
+            ):
+                continue
+            params = list(vmod.parameters())
+            if not params:
+                continue
+            if any(p in root_reserved for p in params):
+                continue
+            if not any(p not in ignored_params for p in params):
+                continue
+            seen_ids.add(vid)
+            raw_candidates.append(vmod)
+
+    # Drop any candidate nested inside another selected vision module (order-independent).
+    selected: list[nn.Module] = []
+    for cand in raw_candidates:
+        cid = id(cand)
+        if any(other is not cand and any(id(sub) == cid for sub in other.modules()) for other in raw_candidates):
+            continue
+        selected.append(cand)
+    return selected
+
+
+def _install_isolated_vision_media_unshard_hook(
+    model: nn.Module,
+    vision_modules: Sequence[nn.Module],
+    dp_mesh: DeviceMesh,
+) -> None:
+    """Keep isolated vision FSDP2 groups sharded on all-text steps and lockstep-unshard them across DP ranks whenever
+    any rank receives media inputs (avoiding deadlocks on mixed image+text multimodal batches under ZeRO-2)."""
+    if not vision_modules or dp_mesh.size() <= 1 or getattr(model, "_halo_vision_media_hook", False):
+        return
+    model._halo_vision_media_hook = True
+    fsdp_vision_modules = tuple(m for m in vision_modules if isinstance(m, FSDPModule))
+    if not fsdp_vision_modules:
+        return
+    gloo_pg = _get_world_gloo_group() if (dist.is_initialized() and dp_mesh.size() == dist.get_world_size()) else None
+
+    @disable_if_config_true
+    def _maybe_unshard_vision(_module: nn.Module, _args: tuple, kwargs: dict) -> None:
+        if is_bw():
+            return
+        local_has_media = any(kwargs.get(k) is not None for k in _MEDIA_FORWARD_KWARGS)
+        if gloo_pg is not None:
+            flag = torch.tensor([1 if local_has_media else 0], dtype=torch.int32, device="cpu")
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=gloo_pg)
+            any_has_media = int(flag.item()) != 0
+        else:
+            dev = getattr(dp_mesh, "device_type", "cpu")
+            flag = torch.tensor([1 if local_has_media else 0], dtype=torch.int32, device=dev)
+            if dp_mesh.ndim == 1:
+                dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=dp_mesh.get_group())
+            else:
+                for dim in range(dp_mesh.ndim):
+                    dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=dp_mesh.get_group(dim))
+            any_has_media = int(flag.item()) != 0
+        if not any_has_media:
+            return
+        for vmod in fsdp_vision_modules:
+            vgroup = vmod._get_fsdp_state()._fsdp_param_group
+            if vgroup is not None and not vgroup.is_unsharded:
+                vmod.unshard()
+
+    model.register_forward_pre_hook(_maybe_unshard_vision, prepend=False, with_kwargs=True)
+
+
 def _find_untied_lm_head(
     model: nn.Module,
     embed_backbone: nn.Module,
@@ -1095,9 +1232,48 @@ def apply_fsdp2_per_layer(
 
     sharded = 0
     split_off: list[str] = []
+    isolated_vision_groups: list[nn.Module] = []
     device_type = getattr(dp_mesh, "device_type", None)
     explicit_prefetch = env_flag("HALO_FSDP_EXPLICIT_PREFETCH", True)
     async_prefetch = device_type == "cuda" and env_flag("HALO_FSDP_ASYNC_PREFETCH", True)
+    isolate_vision = (
+        device_type == "cuda"
+        and not reshard_after_forward
+        and config_declares_multimodality(getattr(model, "config", None))
+        and env_flag("HALO_FSDP_ISOLATE_VISION_TOWER", True)
+    )
+
+    def _shard_isolated_vision(lm_head_mod: nn.Module | None) -> None:
+        nonlocal sharded
+        if not isolate_vision or isolated_vision_groups:
+            return
+        vision_mods = _find_isolated_vision_modules(
+            model,
+            embed_backbone,
+            lm_head_mod,
+            root_reserved,
+            ignored_params,
+            underlying_model=underlying_model,
+        )
+        for vmod in vision_mods:
+            vmod_left_out = _left_out((vmod,), root_reserved)
+            vmod_splits = _uniform_dtype_split(vmod, vmod_left_out)
+            for sub in vmod_splits:
+                _shard(sub, reserved=root_reserved)
+                sharded += 1
+                isolated_vision_groups.append(sub)
+            _shard(vmod, reserved=root_reserved)
+            sharded += 1
+            isolated_vision_groups.append(vmod)
+            if vmod_splits:
+                _unshard_with_layer(vmod, vmod_splits)
+        if vision_mods and is_global_main_process():
+            logger.info(
+                f"    - Isolated {len(vision_mods)} vision/multimodal submodule(s) into dedicated FSDP2 group(s): "
+                f"{[type(m).__name__ for m in vision_mods]}"
+            )
+
+    lm_head: nn.Module | None = None
     if layers is not None:
         head = find_mtp_head(model)
         trunk = [layer for layer in layers if layer is not head]
@@ -1152,21 +1328,25 @@ def apply_fsdp2_per_layer(
             for i in range(1, len(unit_roots)):
                 if hasattr(unit_roots[i], "set_modules_to_backward_prefetch"):
                     unit_roots[i].set_modules_to_backward_prefetch([unit_roots[i - 1]])
+        if model is not embed_backbone and device_type == "cuda" and env_flag("HALO_FSDP_SHARD_LM_HEAD", True):
+            lm_head = _find_untied_lm_head(model, embed_backbone, root_reserved, ignored_params)
+        # Isolate vision/multimodal submodules BEFORE sharding ``embed_backbone`` (composites like
+        # MuseGlimmerForConditionalGeneration place ``vision_tower`` inside ``embed_backbone = model.model``) and
+        # before sharding ``model`` root so text-only steps never AllGather vision weights.
+        _shard_isolated_vision(lm_head)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if explicit_prefetch and unit_roots:
             _set_forward_prefetch(embed_backbone, [unit_roots[0]], async_prefetch=async_prefetch)
-        if model is not embed_backbone and device_type == "cuda" and env_flag("HALO_FSDP_SHARD_LM_HEAD", True):
-            lm_head = _find_untied_lm_head(model, embed_backbone, root_reserved, ignored_params)
-            if lm_head is not None:
-                _shard(lm_head, reserved=root_reserved)
-                sharded += 1
-                if explicit_prefetch and unit_roots:
-                    _set_forward_prefetch(unit_roots[-1], [lm_head], async_prefetch=async_prefetch)
-                defer_lm_head_rs = not reshard_after_forward and env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", False)
-                _install_lm_head_backbone_hook(embed_backbone, lm_head, defer_post_backward=defer_lm_head_rs)
-                if defer_lm_head_rs:
-                    _defer_lm_head_post_backward(lm_head)
+        if lm_head is not None:
+            _shard(lm_head, reserved=root_reserved)
+            sharded += 1
+            if explicit_prefetch and unit_roots:
+                _set_forward_prefetch(unit_roots[-1], [lm_head], async_prefetch=async_prefetch)
+            defer_lm_head_rs = not reshard_after_forward and env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", False)
+            _install_lm_head_backbone_hook(embed_backbone, lm_head, defer_post_backward=defer_lm_head_rs)
+            if defer_lm_head_rs:
+                _defer_lm_head_post_backward(lm_head)
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "
@@ -1174,6 +1354,7 @@ def apply_fsdp2_per_layer(
             )
 
     # With no reachable layer list the root is sharded anyway, or nothing would sync its gradients.
+    _shard_isolated_vision(lm_head)
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
@@ -1198,9 +1379,12 @@ def apply_fsdp2_per_layer(
         for group in fsdp2_param_groups(model):
             _install_async_reduce_scatter(group)
 
+    if isolated_vision_groups:
+        _install_isolated_vision_media_unshard_hook(model, isolated_vision_groups, dp_mesh)
+
     if config_declares_multimodality(getattr(model, "config", None)):
         seen_agree: set[int] = set()
-        for module in (embed_backbone, model):
+        for module in (*isolated_vision_groups, embed_backbone, model):
             if id(module) not in seen_agree:
                 seen_agree.add(id(module))
                 _agree_grad_presence_before_reducing(module)

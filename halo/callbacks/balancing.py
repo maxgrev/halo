@@ -10,7 +10,9 @@ from halo.callbacks.moe_metrics import (
     compute_moe_load_metrics,
     compute_moe_load_metrics_async,
 )
+from halo.distributed.expert_parallel.eplb import eplb_enabled, rebalance_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import env_non_negative_int
 from halo.models.introspection.config_access import (
     config_model_types,
     get_config_field,
@@ -351,6 +353,7 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         self._cached_model_id: int | None = None
         self._cached_routers: list | None = None
         self._run_counts_tensor: torch.Tensor | None = None
+        self._eplb_accum_counts: torch.Tensor | None = None
 
     def _get_routers(self, model) -> list:
         model_id = id(model)
@@ -378,6 +381,7 @@ class BalancingBiasCallback(MoELoadMetricsBase):
             return
         self._cached_model_id = None
         self._cached_routers = None
+        self._eplb_accum_counts = None
         routers = list(iter_balancing_routers(model))
         if not routers:
             if is_global_main_process():
@@ -447,6 +451,16 @@ class BalancingBiasCallback(MoELoadMetricsBase):
             )
 
         real_counts = counters[:, :-1] if self.exclude_last_slot else counters
+        if eplb_enabled():
+            real_f32 = real_counts.detach().to(dtype=torch.float32)
+            if (
+                self._eplb_accum_counts is None
+                or self._eplb_accum_counts.shape != real_f32.shape
+                or self._eplb_accum_counts.device != real_f32.device
+            ):
+                self._eplb_accum_counts = real_f32.clone()
+            else:
+                self._eplb_accum_counts.add_(real_f32)
         mean_real = real_counts.mean(dim=-1, keepdim=True)
         update = self.update_rate * torch.sign(mean_real - real_counts)
         bias_dtype = routers[0].balancing_biases.dtype
@@ -501,3 +515,21 @@ class BalancingBiasCallback(MoELoadMetricsBase):
                     f"metrics: {self._pending}"
                 )
             self._first_log = False
+
+        if eplb_enabled() and self._eplb_accum_counts is not None:
+            step_num = int(getattr(state, "global_step", 0))
+            warmup_step = env_non_negative_int("HALO_EP_EPLB_WARMUP_STEP", 3)
+            interval = env_non_negative_int("HALO_EP_EPLB_INTERVAL_STEPS", 200)
+            should_rebalance = (warmup_step > 0 and step_num == warmup_step) or (
+                interval > 0 and step_num > warmup_step and (step_num - warmup_step) % interval == 0
+            )
+            if should_rebalance:
+                optimizer = kwargs.get("optimizer")
+                rebalance_ep_layers(
+                    model,
+                    self._eplb_accum_counts,
+                    optimizer=optimizer,
+                    routers=routers,
+                    step=step_num,
+                )
+                self._eplb_accum_counts = None

@@ -763,9 +763,10 @@ def test_wave5e_memopt_ffn_and_unpermute_cpu_parity_and_allow_nonlocal_sort(monk
 
 
 def test_wave5f_mamba_memopt_mode_resolution(monkeypatch):
-    """Track A / Phase 9: tiered Mamba-2 memopt selects 'full' <=16k, all 23 Mode-A on >=135 GiB H200 @ 49k,
-    all Mode-B on H100 @ 49k, all Mode-A on >=170 GiB B200 @ 49k, and ``should_drop_mamba_scan`` keeps the top 10
-    layers on H200 @ 49k while honoring explicit ``HALO_NEMOTRON_MAMBA_DROP_SCAN`` overrides."""
+    """Track A / Phase 9: tiered Mamba-2 memopt selects 'full' <=16k, 18 Mode-A + 5 Mode-B on >=135 GiB H200 @ 49k,
+    all Mode-B on H100 @ 49k, all Mode-A on >=170 GiB B200 @ 49k, and ``should_drop_mamba_scan`` drops all 23 layers
+    by default on H200 @ 49k (keep=0) while honoring ``HALO_NEMOTRON_MAMBA_KEEP_SCAN_LAYERS_49K`` and
+    ``HALO_NEMOTRON_MAMBA_DROP_SCAN`` overrides."""
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_MEMOPT", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_MEMOPT_MIN_TOKENS", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", raising=False)
@@ -777,14 +778,15 @@ def test_wave5f_mamba_memopt_mode_resolution(monkeypatch):
     dev = torch.device("cpu")
     assert resolve_mamba_memopt_mode(4096, 10, dev, vram_gib_override=140.0) == "full"
     assert resolve_mamba_memopt_mode(16384, 10, dev, vram_gib_override=140.0) == "full"
-    # H200 (140 GiB) @ 49k: all 23 layers -> Mode A (recompute_conv_norm).
-    assert [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)] == [
-        "recompute_conv_norm"
-    ] * 23
-    # HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K override still splits Mode A / Mode B cleanly.
-    with env_pinned("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", "18"):
-        assert resolve_mamba_memopt_mode(49152, 17, dev, vram_gib_override=140.0) == "recompute_conv_norm"
-        assert resolve_mamba_memopt_mode(49152, 18, dev, vram_gib_override=140.0) == "recompute_proj_conv_norm"
+    # H200 (140 GiB) @ 49k: top 18 layers -> Mode A (recompute_conv_norm), bottom 5 -> Mode B.
+    assert [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)] == (
+        ["recompute_conv_norm"] * 18 + ["recompute_proj_conv_norm"] * 5
+    )
+    # HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K override tunes Mode A / Mode B split cleanly.
+    with env_pinned("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", "23"):
+        assert [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)] == [
+            "recompute_conv_norm"
+        ] * 23
     # H100 (80 GiB) @ 49k: all 23 Mode B.
     assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=80.0) == "recompute_proj_conv_norm"
     # B200 (180 GiB) @ 49k: all 23 layers -> Mode A (recompute_conv_norm).
@@ -802,11 +804,11 @@ def test_wave5f_mamba_memopt_mode_resolution(monkeypatch):
     assert should_drop_mamba_scan(49152, "recompute_conv_norm", dev, vram_gib_override=140.0) is True
     assert should_drop_mamba_scan(49152, "recompute_proj_conv_norm", dev, vram_gib_override=140.0) is True
 
-    # On 140 GiB H200 @ 49k with rank_from_top: keeps scan_3d (False) for rank_from_top < 10, drops (True) for >= 10.
+    # On 140 GiB H200 @ 49k with rank_from_top: default keep_scan_layers=0 drops all 23 layers.
     assert [
         should_drop_mamba_scan(49152, "recompute_conv_norm", dev, rank_from_top=r, vram_gib_override=140.0)
         for r in range(23)
-    ] == [False] * 10 + [True] * 13
+    ] == [True] * 23
 
     # On <135 GiB H100 @ 49k: 0 keep layers (drops all 23).
     assert [
@@ -1319,9 +1321,8 @@ def test_wave5f3_defaults_and_cpu_helpers():
 
 
 def test_track_a_defer_wgrad_49k_window1_cadence_and_parity(monkeypatch):
-    """Track A: at 49k tokens, deferred expert wgrads allow all 23 layers (<=65536 tokens), flush every layer
-    ``rank >= 1`` immediately (``window_layers=1``), hold ``rank == 0`` until end-of-backward, and match
-    ``HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD=0`` gradients exactly."""
+    """Deferred expert wgrad defaults (max_tokens=16384, max_layers_large=15, window_layers_large=3), opt-in
+    49k window_layers=1 override, and exact gradient parity vs ``HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD=0``."""
     for var in (
         "HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD",
         "HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS",
@@ -1335,7 +1336,7 @@ def test_track_a_defer_wgrad_49k_window1_cadence_and_parity(monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
 
-    # 1. Cadence & defaults: all 23 layers eligible at 49152 (and 65536), skipped at 65537; window_layers=1 at 49k.
+    # 1. Defaults: max_tokens=16384; when raised to 65536, max_layers_large=15 and window_layers_large=3.
     nemotron_ep_mod.reset_nemotron_deferred_wgrad_hits()
     dp_calls: list[int] = []
     monkeypatch.setattr(nemotron_ep_mod, "launch_pending_dp_average_grads", lambda: dp_calls.append(1))
@@ -1344,12 +1345,19 @@ def test_track_a_defer_wgrad_49k_window1_cadence_and_parity(monkeypatch):
     for i, lk in enumerate(lks):
         assert nemotron_ep_mod._register_defer_wgrad_layer_forward(lk) == i
 
-    assert [nemotron_ep_mod._should_defer_wgrad_layer(lk, 49152) for lk in reversed(lks)] == [True] * 23
-    assert nemotron_ep_mod._should_defer_wgrad_layer(lks[0], 65536) is True
-    assert nemotron_ep_mod._should_defer_wgrad_layer(lks[0], 65537) is False
+    assert [nemotron_ep_mod._should_defer_wgrad_layer(lk, 16384) for lk in reversed(lks)] == [True] * 23
+    assert nemotron_ep_mod._should_defer_wgrad_layer(lks[0], 16385) is False
+    assert nemotron_ep_mod._should_defer_wgrad_layer(lks[0], 49152) is False
+
+    with env_pinned("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", "65536"):
+        assert [nemotron_ep_mod._should_defer_wgrad_layer(lk, 49152) for lk in reversed(lks)] == (
+            [False] * 8 + [True] * 15
+        )
+        assert nemotron_ep_mod._should_defer_wgrad_layer(lks[0], 65536) is True
+        assert nemotron_ep_mod._should_defer_wgrad_layer(lks[0], 65537) is False
 
     offs1 = torch.tensor([1], dtype=torch.int32)
-    flushed_ranks: list[int] = []
+    flushed_ranks_w3: list[int] = []
     for rank in reversed(range(23)):
         w_l = torch.nn.Parameter(torch.randn(1, 2, 2))
         nemotron_ep_mod._enqueue_deferred_wgrad(
@@ -1362,12 +1370,36 @@ def test_track_a_defer_wgrad_49k_window1_cadence_and_parity(monkeypatch):
         )
         n_flushed = nemotron_ep_mod._maybe_flush_deferred_wgrad_window(layer_key=lks[rank], n_tokens=49152)
         if n_flushed > 0:
-            assert n_flushed == 1
-            flushed_ranks.append(rank)
+            flushed_ranks_w3.append(rank)
+    assert flushed_ranks_w3 == [21, 18, 15, 12, 9, 6, 3]
+    assert dp_calls == [], "mid-backward window flush must never launch DP collectives"
+    assert nemotron_ep_mod.get_nemotron_deferred_wgrad_hits()["window_flushes"] == 7
+    # Remaining 3 layers (ranks 2, 1, 0) stay queued until end-of-backward flush.
+    assert nemotron_ep_mod.flush_deferred_expert_wgrads() == 3
+    assert dp_calls == [1]
+    assert nemotron_ep_mod._DEFERRED_WGRAD_QUEUED_BYTES == 0
+
+    # Explicit window_layers_large=1 flushes every rank >= 1 immediately and holds rank 0 to end-of-backward.
+    dp_calls.clear()
+    flushed_ranks: list[int] = []
+    with env_pinned("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_LARGE", "1"):
+        for rank in reversed(range(23)):
+            w_l = torch.nn.Parameter(torch.randn(1, 2, 2))
+            nemotron_ep_mod._enqueue_deferred_wgrad(
+                w_l,
+                torch.ones((1, 2), dtype=torch.float32),
+                torch.ones((1, 2), dtype=torch.float32),
+                offs1,
+                torch.float32,
+                kind="down",
+            )
+            n_flushed = nemotron_ep_mod._maybe_flush_deferred_wgrad_window(layer_key=lks[rank], n_tokens=49152)
+            if n_flushed > 0:
+                assert n_flushed == 1
+                flushed_ranks.append(rank)
     assert flushed_ranks == list(reversed(range(1, 23)))
     assert dp_calls == [], "mid-backward window flush must never launch DP collectives"
-    assert nemotron_ep_mod.get_nemotron_deferred_wgrad_hits()["window_flushes"] == 22
-    # Only rank 0 remains queued until end-of-backward flush.
+    assert nemotron_ep_mod.get_nemotron_deferred_wgrad_hits()["window_flushes"] == 29
     assert nemotron_ep_mod.flush_deferred_expert_wgrads() == 1
     assert dp_calls == [1]
     assert nemotron_ep_mod._DEFERRED_WGRAD_QUEUED_BYTES == 0

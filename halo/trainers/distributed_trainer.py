@@ -25,7 +25,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
@@ -885,7 +885,7 @@ class DistributedTrainerMixin(
         before device transfer, preserving stamps from ``_wrap_dataloader_stamp_all_ones_mask``."""
         stamps = None
         if env_flag("HALO_CPU_PRECHECK_ATTENTION_MASK", True) and isinstance(inputs, Mapping):
-            target_dev = getattr(self.args, "device", None)
+            target_dev = getattr(getattr(self, "args", None), "device", None)
             target_is_cuda = isinstance(target_dev, torch.device) and target_dev.type == "cuda"
             stamps = _extract_batch_cpu_stamps(inputs, include_metric_counts=target_is_cuda)
         prepared = super()._prepare_inputs(inputs)
@@ -928,9 +928,21 @@ class DistributedTrainerMixin(
             generation=capacity_scope.generation + 1,
         )
 
+    def save_model(self, output_dir: str = None, _internal_call: bool = False):
+        """Restore canonical logical expert order before exporting or checkpointing EPLB-permuted EP layers."""
+        if self._ep_config is not None:
+            try:
+                from halo.distributed.expert_parallel.eplb import restore_eplb_logical_order  # noqa: PLC0415
+
+                restore_eplb_logical_order(self._top_level_model(), self.optimizer)
+            except ImportError:
+                pass
+        return super().save_model(output_dir=output_dir, _internal_call=_internal_call)
+
     def _register_fsdp2_post_step_prefetch_hook(self) -> None:
-        """Prefetch FSDP2 root + first decoder unit right after ``optimizer.step()`` under ZeRO-2 so AllGather runs
-        concurrently with step-boundary callbacks, metrics, and DataLoader latency."""
+        """Prefetch FSDP2 root + forward-prefetch chain right after FSDP2 AdamW chunks (overlapping EP expert AdamW)
+        or right after ``optimizer.step()`` under ZeRO-2 so AllGather overlaps remaining compute, step-boundary
+        callbacks, metrics, and DataLoader latency."""
         if (
             self.optimizer is None
             or getattr(self, "_fsdp2_post_step_prefetch_registered", False)
@@ -940,30 +952,50 @@ class DistributedTrainerMixin(
         ):
             return
 
-        def _post_step_prefetch(_optimizer, _args, _kwargs) -> None:
+        def _should_prefetch_next_step() -> bool:
             if getattr(self, "_materializing_optimizer_state", False):
-                return
+                return False
             if not getattr(self.model, "training", False):
-                return
+                return False
             state = getattr(self, "state", None)
             if state is None:
-                return
+                return False
             next_step = int(getattr(state, "global_step", 0)) + 1
             max_steps = int(getattr(state, "max_steps", 0))
             if max_steps <= 0 or next_step >= max_steps:
-                return
+                return False
             eval_strat = str(getattr(self.args, "eval_strategy", "no")).lower()
             if eval_strat != "no" and eval_strat != "intervalstrategy.no":
                 eval_steps = int(getattr(self.args, "eval_steps", 0) or 0)
                 if eval_steps <= 0 or (next_step % eval_steps == 0):
-                    return
+                    return False
             save_strat = str(getattr(self.args, "save_strategy", "no")).lower()
             if save_strat != "no" and save_strat != "savestrategy.no":
                 save_steps = int(getattr(self.args, "save_steps", 0) or 0)
                 if save_steps <= 0 or (next_step % save_steps == 0):
-                    return
+                    return False
+            return True
+
+        def _overlapped_prefetch() -> None:
+            if not _should_prefetch_next_step():
+                return
+            prefetch_fsdp2_root_for_next_step(
+                self._top_level_model(),
+                max_hops=env_non_negative_int("HALO_FSDP_OVERLAPPED_PREFETCH_HOPS", 16),
+            )
+
+        def _post_step_prefetch(_optimizer, _args, _kwargs) -> None:
+            if not _should_prefetch_next_step():
+                return
             prefetch_fsdp2_root_for_next_step(self._top_level_model())
 
+        inner_opt = getattr(self.optimizer, "optimizer", self.optimizer)
+        if (
+            hasattr(inner_opt, "set_post_fsdp_step_hook")
+            and self._ep_config is not None
+            and env_flag("HALO_FSDP_OVERLAP_PREFETCH_WITH_ADAMW", True)
+        ):
+            inner_opt.set_post_fsdp_step_hook(_overlapped_prefetch)
         self.optimizer.register_step_post_hook(_post_step_prefetch)
         self._fsdp2_post_step_prefetch_registered = True
 

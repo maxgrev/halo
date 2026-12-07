@@ -112,7 +112,7 @@ def should_drop_mamba_scan(
     while reusing ``(dt_out, g_cs, h_starts, cb)`` with zero duplicate SSD state work.
 
     On >=135 GiB GPUs (e.g. H200), keeps ``scan_3d`` in the top ``HALO_NEMOTRON_MAMBA_KEEP_SCAN_LAYERS_49K``
-    (default 10; 0 on <135 GiB GPUs) layers when ``rank_from_top`` is provided unless
+    (default 0; set > 0 to trade HBM for less scan recompute) layers when ``rank_from_top`` is provided unless
     ``HALO_NEMOTRON_MAMBA_DROP_SCAN`` is explicitly set.
     """
     if mode == "full":
@@ -123,7 +123,7 @@ def should_drop_mamba_scan(
     if raw_override is not None and raw_override.strip():
         return env_flag("HALO_NEMOTRON_MAMBA_DROP_SCAN", default_drop)
     if default_drop and rank_from_top is not None and vram_gib >= 135.0:
-        keep_scan_layers = env_non_negative_int("HALO_NEMOTRON_MAMBA_KEEP_SCAN_LAYERS_49K", 10)
+        keep_scan_layers = env_non_negative_int("HALO_NEMOTRON_MAMBA_KEEP_SCAN_LAYERS_49K", 0)
         if rank_from_top < keep_scan_layers:
             return False
     return default_drop
@@ -146,7 +146,7 @@ def resolve_mamba_memopt_mode(
     elif n_tokens <= 32768:
         default_mode_a = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_32K", 23)
     elif vram_gib >= 135.0:
-        default_mode_a = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", 23)
+        default_mode_a = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", 18)
     else:
         default_mode_a = 0
     if os.environ.get("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS") is not None:

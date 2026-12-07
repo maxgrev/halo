@@ -284,5 +284,139 @@ def test_prescale_kernel_hoists_one_minus_beta_and_leaves_plain_kernel_unchanged
     assert {"one_minus_beta1", "one_minus_beta2"} <= plain_in_loop
 
 
+class _FakeCudaDTensorParam(_CudaParameter):
+    """CUDA bf16 Parameter mimicking an FSDP2 DTensor via ``_local_tensor`` for CPU unit tests."""
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor):
+        obj = super().__new__(cls, data, requires_grad=True)
+        obj._local_tensor = data
+        return obj
+
+
+def test_fast_param_meta_cache_hit_invalidation_and_none_grad_step(monkeypatch):
+    """``AdamWBF16`` caches static per-param metadata on CUDA fused steps, skips redundant ``to_local``/
+    ``sr_param_index`` on cache hits, invalidates on state/pointer replacement, and still advances ``state['step']``
+    when ``p.grad is None``."""
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    adamw_bf16._tensors_per_launch.cache_clear()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (9, 0))
+
+    to_local_calls = 0
+    sr_idx_calls = 0
+    orig_to_local = adamw_bf16.to_local
+    orig_sr_idx = adamw_bf16.sr_param_index
+
+    def _counting_to_local(t):
+        nonlocal to_local_calls
+        to_local_calls += 1
+        return orig_to_local(t)
+
+    def _counting_sr_idx(name):
+        nonlocal sr_idx_calls
+        sr_idx_calls += 1
+        return orig_sr_idx(name)
+
+    monkeypatch.setattr(adamw_bf16, "to_local", _counting_to_local)
+    monkeypatch.setattr(adamw_bf16, "sr_param_index", _counting_sr_idx)
+
+    try:
+        p_active = _CudaParameter(torch.zeros(64, dtype=torch.bfloat16))
+        p_idle = _CudaParameter(torch.zeros(64, dtype=torch.bfloat16))
+        opt = AdamWBF16([("active", p_active), ("idle", p_idle)], lr=1e-3)
+
+        # Step 1: cold cache populates _fast_param_meta for active param; idle param still increments step.
+        p_active.grad = torch.ones(64, dtype=torch.bfloat16)
+        p_idle.grad = None
+        opt.step()
+        assert opt.state[p_active]["step"] == 1
+        assert opt.state[p_idle]["step"] == 1
+        assert id(p_active) in opt._fast_param_meta
+        assert id(p_idle) not in opt._fast_param_meta
+        meta = opt._fast_param_meta[id(p_active)]
+        assert len(meta) == 15
+        assert meta[0] is p_active
+        assert meta[14] is False
+        assert sr_idx_calls == 1
+        assert to_local_calls == 3  # p, exp_avg, exp_avg_sq (plain torch.Tensor grad bypasses to_local)
+
+        # Step 2: hot cache hits cleanly with zero to_local / sr_param_index calls.
+        to_local_calls = 0
+        sr_idx_calls = 0
+        p_active.grad = torch.ones(64, dtype=torch.bfloat16)
+        opt.step()
+        assert opt.state[p_active]["step"] == 2
+        assert opt.state[p_idle]["step"] == 2
+        assert to_local_calls == 0
+        assert sr_idx_calls == 0
+
+        # Step 3: replacing state["exp_avg"] invalidates the cache entry and refreshes it.
+        opt.state[p_active]["exp_avg"] = torch.zeros_like(p_active)
+        p_active.grad = torch.ones(64, dtype=torch.bfloat16)
+        opt.step()
+        assert to_local_calls == 3
+        assert opt._fast_param_meta[id(p_active)][1] is opt.state[p_active]["exp_avg"]
+    finally:
+        adamw_bf16._tensors_per_launch.cache_clear()
+
+
+def test_post_fsdp_step_hook_splits_chunks_and_fires_between_fsdp_and_ep(monkeypatch):
+    """When ``set_post_fsdp_step_hook`` is registered, FSDP2 DTensor params and plain EP expert params never mix in
+    a launch chunk, all FSDP2 chunks launch first, the hook fires immediately before non-FSDP chunks, and pure-FSDP
+    or pure-EP steps do not fire the hook early."""
+    events: list[tuple[str, list[bool]]] = []
+
+    def _recording_launch(chunk, *_args, **_kwargs):
+        events.append(("launch", [hasattr(u.param, "_local_tensor") for u in chunk]))
+
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", _recording_launch)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    adamw_bf16._tensors_per_launch.cache_clear()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (9, 0))
+
+    try:
+        # Interleaved EP expert (plain) and FSDP2 (DTensor) params.
+        p_ep0 = _CudaParameter(torch.zeros(64, dtype=torch.bfloat16))
+        p_fsdp0 = _FakeCudaDTensorParam(torch.zeros(64, dtype=torch.bfloat16))
+        p_ep1 = _CudaParameter(torch.zeros(64, dtype=torch.bfloat16))
+        p_fsdp1 = _FakeCudaDTensorParam(torch.zeros(64, dtype=torch.bfloat16))
+        all_params = [p_ep0, p_fsdp0, p_ep1, p_fsdp1]
+
+        opt = AdamWBF16(
+            [("ep0", p_ep0), ("fsdp0", p_fsdp0), ("ep1", p_ep1), ("fsdp1", p_fsdp1)],
+            lr=1e-3,
+        )
+        opt.set_post_fsdp_step_hook(lambda: events.append(("hook", [])))
+        for p in all_params:
+            p.grad = torch.ones(64, dtype=torch.bfloat16)
+        opt.step()
+
+        assert events == [
+            ("launch", [True, True]),
+            ("hook", []),
+            ("launch", [False, False]),
+        ]
+
+        # Pure FSDP2 step (no EP grads): hook must NOT fire early.
+        events.clear()
+        p_ep0.grad = None
+        p_ep1.grad = None
+        p_fsdp0.grad = torch.ones(64, dtype=torch.bfloat16)
+        p_fsdp1.grad = torch.ones(64, dtype=torch.bfloat16)
+        opt.step()
+        assert events == [("launch", [True, True])]
+
+        # Clearing the hook reverts to mixed single-chunk launch.
+        events.clear()
+        opt.set_post_fsdp_step_hook(None)
+        for p in all_params:
+            p.grad = torch.ones(64, dtype=torch.bfloat16)
+        opt.step()
+        assert events == [("launch", [False, True, False, True])]
+    finally:
+        adamw_bf16._tensors_per_launch.cache_clear()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

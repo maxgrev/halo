@@ -118,11 +118,11 @@ def _register_defer_wgrad_layer_forward(layer_key: int) -> int:
 
 
 def _should_defer_wgrad_layer(layer_key: int, n_tokens: int) -> bool:
-    """Gate cross-layer deferred expert wgrads to ``<= HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS`` (default 65536) and the
-    first ``K`` MoE layers in forward order (default 23 for both ``<= 16384`` and ``> 16384`` tokens; i.e. the LAST
-    ``K`` MoE layers executed in backward, after forward activations have freed and directly overlapping tail FSDP2
-    ReduceScatter + DP AllReduce)."""
-    max_tokens = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", 65536)
+    """Gate cross-layer deferred expert wgrads to ``<= HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS`` (default 16384) and the
+    first ``K`` MoE layers in forward order (default 23 for ``<= 16384`` tokens and 15 for ``> 16384`` tokens when
+    ``MAX_TOKENS`` is raised; i.e. the LAST ``K`` MoE layers executed in backward, after forward activations have freed
+    and directly overlapping tail FSDP2 ReduceScatter + DP AllReduce)."""
+    max_tokens = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", 16384)
     if n_tokens > max_tokens:
         _DEFERRED_WGRAD_HITS["skip_max_tokens"] += 1
         return False
@@ -131,7 +131,7 @@ def _should_defer_wgrad_layer(layer_key: int, n_tokens: int) -> bool:
     elif n_tokens <= 16384:
         max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_SMALL", 23)
     else:
-        max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_LARGE", 23)
+        max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_LARGE", 15)
     if max_layers <= 0:
         _DEFERRED_WGRAD_HITS["skip_max_layers"] += 1
         return False
@@ -255,9 +255,8 @@ def _maybe_flush_deferred_wgrad_window(*, layer_key: int | None, n_tokens: int) 
 
     - ``<= 4096`` tokens (1k, 2k, 4k): ``0`` mid-backward flushes (all 23 layers held to end-of-backward).
     - ``4097..16384`` tokens (8k, 16k): flush every 6 layers.
-    - ``> 16384`` tokens (32k, 49k): strict 1-layer cadence (``window_layers=1``, ``rank > 0 and rank % 1 == 0``),
-      holding only 1 layer per flush immediately after Window B2 while keeping ``rank == 0`` (Layer 0) queued for
-      tail FSDP2/DP overlap.
+    - ``> 16384`` tokens (32k, 49k): flush every 3 layers (``window_layers=3``, ``rank > 0 and rank % 3 == 0``),
+      holding at most 3 layers per flush while keeping ``rank == 0`` (Layer 0) queued for tail FSDP2/DP overlap.
     """
     if _DEFERRED_WGRAD_QUEUED_BYTES <= 0 or layer_key is None:
         return 0
@@ -268,7 +267,7 @@ def _maybe_flush_deferred_wgrad_window(*, layer_key: int | None, n_tokens: int) 
     elif n_tokens <= 16384:
         window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_MID", 6)
     else:
-        window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_LARGE", 1)
+        window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_LARGE", 3)
     if window_layers <= 0:
         return 0
     with _DEFERRED_WGRAD_LOCK:
@@ -2199,6 +2198,17 @@ class _NemotronDualChunkMoERoutedAndShared(torch.autograd.Function):
         )
 
 
+def _eplb_map_experts(layer: Any, experts: torch.Tensor) -> torch.Tensor:
+    """Map logical routed expert IDs to physical EPLB slots when ``layer`` holds a non-identity permutation."""
+    l2p = getattr(layer, "_eplb_l2p_dev", None)
+    if not getattr(layer, "_eplb_is_identity", True) and l2p is not None:
+        if l2p.device != experts.device:
+            l2p = l2p.to(experts.device)
+            layer._eplb_l2p_dev = l2p
+        return l2p[experts.long()].to(experts.dtype) if experts.dtype != torch.int64 else l2p[experts]
+    return experts
+
+
 class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     """EP layer for ``NemotronHMoE``. Routing reads the hidden state, while ``fc1_latent_proj`` and
     ``fc2_latent_proj`` stay replicated around the dispatch, so the wire and the experts run at the latent's width. The
@@ -2210,6 +2220,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
     _supports_norm_recompute_flat = True
+    _eplb_supported = True
+    _eplb_is_identity: bool = True
+    _eplb_physical_to_logical: list[int] | None = None
+    _eplb_l2p_dev: torch.Tensor | None = None
 
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
@@ -2231,6 +2245,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             up, down = self._etp_narrow(up, 1), self._etp_narrow(down, 2)
         self.up_proj = nn.Parameter(up.transpose(1, 2).contiguous())
         self.down_proj = nn.Parameter(down.transpose(1, 2).contiguous())
+        # Plain attributes (never registered buffers) so state_dict() keys stay invariant under EPLB.
+        self._eplb_is_identity = True
+        self._eplb_physical_to_logical = None
+        self._eplb_l2p_dev = None
 
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
         """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
@@ -2271,6 +2289,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         return resolve_expert_load_weights(flat[:, :1]) is None
 
     def _record_expert_load(self, indices: torch.Tensor) -> None:
+        if getattr(self, "_eplb_skip_base_record_load", False):
+            return
         if getattr(self, "_fused_load_recorded", False):
             self._fused_load_recorded = False
             return
@@ -2560,8 +2580,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         if shared_fn is not None and self._can_async_moe_overlap(flat, shared_mod):
             self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
             self._record_expert_load(experts)
+            dispatch_experts = _eplb_map_experts(self, experts)
             flat = self._rank_uniform_dispatch_input(flat, weights)
-            self.dispatcher._ensure_buffer(flat.shape[0], experts.shape[1])
+            self.dispatcher._ensure_buffer(flat.shape[0], dispatch_experts.shape[1])
             layer_key = id(self)
             n_tok = getattr(self, "_pre_dispatch_tokens", flat.shape[0])
             offload = should_offload_layer(layer_key, n_tok)
@@ -2579,7 +2600,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             if use_dual_chunk:
                 out = _NemotronDualChunkMoERoutedAndShared.apply(
                     flat,
-                    experts,
+                    dispatch_experts,
                     weights,
                     self.up_proj,
                     self.down_proj,
@@ -2596,7 +2617,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             else:
                 out = _NemotronAsyncMoERoutedAndShared.apply(
                     flat,
-                    experts,
+                    dispatch_experts,
                     weights,
                     self.up_proj,
                     self.down_proj,
@@ -2656,6 +2677,24 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:
+        if not getattr(self, "_eplb_is_identity", True) and getattr(self, "_eplb_l2p_dev", None) is not None:
+            # Record load and routing capture in logical expert space once before mapping to physical EPLB slots.
+            self._record_expert_load(experts)
+            if getattr(self, "_capture_routing", False):
+                self._captured_routing_chunks.append(experts.detach().to(torch.int16))
+            dispatch_experts = _eplb_map_experts(self, experts)
+            prev_skip = getattr(self, "_eplb_skip_base_record_load", False)
+            prev_capture = getattr(self, "_capture_routing", False)
+            self._eplb_skip_base_record_load = True
+            self._capture_routing = False
+            try:
+                routed = super()._dispatch_compute_combine(
+                    self.fc1_latent_proj(flat), dispatch_experts, weights, input_dtype
+                )
+            finally:
+                self._eplb_skip_base_record_load = prev_skip
+                self._capture_routing = prev_capture
+            return self.fc2_latent_proj(routed)
         routed = super()._dispatch_compute_combine(self.fc1_latent_proj(flat), experts, weights, input_dtype)
         return self.fc2_latent_proj(routed)
 

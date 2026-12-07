@@ -403,7 +403,7 @@ def _maybe_arm_fsdp_dense_budgeted_gc(model: torch.nn.Module) -> None:
         gc_fn = getattr(mod, "_gradient_checkpointing_func", None)
         if gc_fn is not None and (getattr(gc_fn, "_dense_budget_wrapped", False) or getattr(gc_fn, "_ep_scoped", False)):
             return
-    install_dense_budgeted_gc(model, reserve_gib=env_float("HALO_DENSE_GC_FSDP_RESERVE_GIB", 12.0))
+    install_dense_budgeted_gc(model, reserve_gib=env_float("HALO_DENSE_GC_FSDP_RESERVE_GIB", 18.0))
 
 
 def _maybe_fast_attention_mask(
