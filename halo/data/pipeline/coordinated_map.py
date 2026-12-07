@@ -525,7 +525,10 @@ def coordinated_pack(
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
         rank = get_global_rank()
         logger.info(f"[{operation_name}] Main (rank {rank})...")
-        arrow_table = documents.with_format("arrow")[:]
+        if documents._indices is None and hasattr(documents.data, "table"):
+            arrow_table = documents.data.table
+        else:
+            arrow_table = documents.with_format("arrow")[:]
         packed_table = _fast_pack_in_memory(arrow_table, seq_length, strategy, num_proc)
         packed = Dataset(InMemoryTable(packed_table))
         stamp_cache_key(packed, cache_file_name)
