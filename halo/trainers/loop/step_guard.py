@@ -247,8 +247,8 @@ class NonFiniteStepGuardMixin:
         ):
             local_val = float(self._verdict_tr_loss)
             if dist.is_initialized() and dist.get_world_size() > 1:
-                ok, gloo_pg = _get_world_gloo_group()
-                if ok:
+                gloo_pg = _get_world_gloo_group()
+                if gloo_pg is not None:
                     t_cpu = torch.tensor([local_val], dtype=torch.float32)
                     dist.all_reduce(t_cpu, op=dist.ReduceOp.SUM, group=gloo_pg)
                     mean_val = float(t_cpu.item()) / dist.get_world_size()
