@@ -708,10 +708,10 @@ def estimate_fsdp_transient_overhead_bytes(stack: Sequence[nn.Module]) -> int:
     if all_reshard_after_forward:
         head_and_slack = min(4 * (1024**3), local_bytes)
         return int(min(full_bytes + 2 * max_unit_bytes, local_bytes + 6 * max_unit_bytes + head_and_slack))
-    # Under SHARD_GRAD_OP, include local sharded grad buffers (+local_bytes) and untied head + FLCE slab
-    # (up to 6 GiB) so dense FSDP2 budgeted GC avoids caching-allocator retry storms at 4k/16k.
-    head_and_slack = min(6 * (1024**3), local_bytes)
-    return int(full_bytes + 2 * max_unit_bytes + head_and_slack)
+    # Under SHARD_GRAD_OP, local_bytes is already included in alloc_now; account for the remaining unsharded
+    # full weights plus 2 prefetch units and up to 4 GiB head/FLCE slack.
+    head_and_slack = min(4 * (1024**3), local_bytes)
+    return int(max(0, full_bytes - local_bytes) + 2 * max_unit_bytes + head_and_slack)
 
 
 def compute_dense_direct_layer_count(
@@ -1030,7 +1030,7 @@ def _make_dense_budget_checkpoint_func(
                             num_tokens, alloc_now = _sync_fsdp_budget_max(num_tokens, alloc_now, hs.device)
                         max_override = env_int("HALO_DENSE_GC_MAX_DIRECT_LAYERS", -1)
                         effective_reserve = (
-                            env_float("HALO_DENSE_GC_FSDP_RESERVE_GIB", max(18.0, float(state.reserve_gib)))
+                            env_float("HALO_DENSE_GC_FSDP_RESERVE_GIB", max(14.0, float(state.reserve_gib)))
                             if state.is_fsdp
                             else state.reserve_gib
                         )

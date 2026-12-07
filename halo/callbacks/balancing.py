@@ -10,7 +10,7 @@ from halo.callbacks.moe_metrics import (
     compute_moe_load_metrics,
     compute_moe_load_metrics_async,
 )
-from halo.distributed.expert_parallel.eplb import eplb_enabled, rebalance_ep_layers
+from halo.distributed.expert_parallel.eplb import eplb_enabled, prewarm_eplb_comm, rebalance_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_non_negative_int
 from halo.models.introspection.config_access import (
@@ -394,6 +394,8 @@ class BalancingBiasCallback(MoELoadMetricsBase):
             # Arms recording on routers whose bias exists regardless of balancing (Zaya's native buffer).
             router.balancing_active = True
         self._record_layer_passes(model, routers)
+        if eplb_enabled():
+            prewarm_eplb_comm(model)
         # Transient only: a native slot sits in the family's own score space, where GPT-OSS logits want a larger rate.
         transient_widths = {r.balancing_biases.numel() for r in routers if is_transient_balancing_router(r)}
         if transient_widths:

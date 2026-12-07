@@ -839,7 +839,18 @@ class DistributedTrainerMixin(
 
     def _top_level_model(self) -> nn.Module:
         """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``."""
-        return unwrap_framework_wrappers(self.model)
+        model = self.model
+        state = getattr(self, "state", None)
+        in_train = state is not None and int(getattr(state, "global_step", 0)) >= 1
+        if in_train and getattr(self, "_cached_top_level_src", None) is model:
+            cached = getattr(self, "_cached_top_level_dst", None)
+            if cached is not None:
+                return cached
+        unwrapped = unwrap_framework_wrappers(model)
+        if in_train:
+            self._cached_top_level_src = model
+            self._cached_top_level_dst = unwrapped
+        return unwrapped
 
     def get_total_train_batch_size(self, args) -> int:
         """Over the toolkit's DP width: the base Trainer's divisors read state the toolkit never sets and have no PP or
@@ -933,6 +944,8 @@ class DistributedTrainerMixin(
 
     def save_model(self, output_dir: str = None, _internal_call: bool = False):
         """Restore canonical logical expert order before exporting or checkpointing EPLB-permuted EP layers."""
+        self._cached_top_level_src = None
+        self._cached_top_level_dst = None
         if self._ep_config is not None:
             try:
                 from halo.distributed.expert_parallel.eplb import restore_eplb_logical_order  # noqa: PLC0415
@@ -982,13 +995,16 @@ class DistributedTrainerMixin(
         def _overlapped_prefetch() -> None:
             if not _should_prefetch_next_step():
                 return
+            self._overlapped_prefetch_last_step = int(getattr(self.state, "global_step", -1))
             prefetch_fsdp2_root_for_next_step(
                 self._top_level_model(),
-                max_hops=env_non_negative_int("HALO_FSDP_OVERLAPPED_PREFETCH_HOPS", 16),
+                max_hops=env_non_negative_int("HALO_FSDP_OVERLAPPED_PREFETCH_HOPS", 3),
             )
 
         def _post_step_prefetch(_optimizer, _args, _kwargs) -> None:
             if not _should_prefetch_next_step():
+                return
+            if getattr(self, "_overlapped_prefetch_last_step", -2) == int(getattr(self.state, "global_step", -1)):
                 return
             prefetch_fsdp2_root_for_next_step(self._top_level_model())
 

@@ -19,11 +19,41 @@ from halo.env import env_flag
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+_PREWARMED_EP_GROUPS: set[int] = set()
 
 
 def eplb_enabled() -> bool:
     """Master switch for lossless dynamic Expert Parallelism Load Balancing."""
     return env_flag("HALO_EP_EPLB", True)
+
+
+def prewarm_eplb_comm(model: nn.Module) -> int:
+    """Pre-initialize NCCL ``ep_group`` communicators for EPLB ``all_to_all_single`` before peak activation HBM."""
+    if not eplb_enabled() or not torch.cuda.is_available() or not dist.is_initialized():
+        return 0
+    warmed = 0
+    for mod in model.modules():
+        if not getattr(mod, "_eplb_supported", False):
+            continue
+        if not _is_eligible_eplb_layer(mod):
+            continue
+        up = getattr(mod, "up_proj", None)
+        if up is None or not up.is_cuda:
+            continue
+        ep_group = getattr(mod, "ep_group", None)
+        ep_size = int(getattr(mod, "ep_size", 1))
+        if ep_group is None or ep_size <= 1:
+            continue
+        gid = id(ep_group)
+        if gid in _PREWARMED_EP_GROUPS:
+            continue
+        send = torch.zeros(ep_size, dtype=torch.bfloat16, device=up.device)
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send, group=ep_group)
+        del send, recv
+        _PREWARMED_EP_GROUPS.add(gid)
+        warmed += 1
+    return warmed
 
 
 def compute_balanced_expert_permutation(
@@ -202,6 +232,7 @@ def migrate_expert_tensor_all_to_all(
         else:
             gather_idx = torch.tensor(inv_recv, dtype=torch.long, device=tensor.device)
             tensor.data.copy_(recv_buf.index_select(0, gather_idx))
+        del send_buf, recv_buf
 
 
 def _unwrap_optimizer(optimizer: torch.optim.Optimizer | None) -> torch.optim.Optimizer | None:
@@ -387,6 +418,7 @@ def rebalance_ep_layers(
     rebalanced = 0
     old_ratios: list[float] = []
     new_ratios: list[float] = []
+    emptied_cache = False
 
     for layer_idx, layer in paired:
         ep_size = int(layer.ep_size)
@@ -413,6 +445,10 @@ def rebalance_ep_layers(
             continue
         if new_p2l == old_p2l:
             continue
+
+        if not emptied_cache and torch.cuda.is_available() and getattr(layer.up_proj, "is_cuda", False):
+            torch.cuda.empty_cache()
+            emptied_cache = True
 
         if not _migrate_layer_tensors(layer, old_p2l, new_l2p, opt):
             continue

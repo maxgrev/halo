@@ -942,11 +942,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     return out
 
                 fsdp_staged = _stage_chunks(fsdp_ready_chunks)
+                non_fsdp_staged = _stage_chunks(non_fsdp_ready_chunks)
                 for chunk, index_dev, hparams_dev, num_programs, table_size in fsdp_staged:
                     _launch_fused(chunk, index_dev, hparams_dev, num_programs, grad_scale, skip, table_size)
-                if fsdp_staged and non_fsdp_ready_chunks:
+                if fsdp_staged and non_fsdp_staged:
                     post_fsdp_hook()
-                non_fsdp_staged = _stage_chunks(non_fsdp_ready_chunks)
                 for chunk, index_dev, hparams_dev, num_programs, table_size in non_fsdp_staged:
                     _launch_fused(chunk, index_dev, hparams_dev, num_programs, grad_scale, skip, table_size)
         else:

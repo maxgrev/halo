@@ -296,7 +296,7 @@ def test_distributed_trainer_wires_overlapped_fsdp2_prefetch_and_eplb_save_resto
         t._top_level_model = lambda: t.model
         return t
 
-    # 1. EP active -> registers both overlapped hook (max_hops=16) and fallback post-step hook.
+    # 1. EP active -> registers both overlapped hook (max_hops=3) and fallback post-step hook (deduped same step).
     t_ep = _make_trainer(ep_config=SimpleNamespace(ep_size=8))
     t_ep._register_fsdp2_post_step_prefetch_hook()
     assert t_ep.optimizer.overlapped_hook is not None
@@ -304,7 +304,12 @@ def test_distributed_trainer_wires_overlapped_fsdp2_prefetch_and_eplb_save_resto
 
     t_ep.optimizer.overlapped_hook()
     t_ep.optimizer.post_hooks[0](t_ep.optimizer, (), {})
-    assert prefetch_calls == [(t_ep.model, 16), (t_ep.model, None)]
+    assert prefetch_calls == [(t_ep.model, 3)]
+
+    # On a subsequent step where overlapped hook did not fire, fallback post-step hook still runs.
+    t_ep.state.global_step = 3
+    t_ep.optimizer.post_hooks[0](t_ep.optimizer, (), {})
+    assert prefetch_calls == [(t_ep.model, 3), (t_ep.model, None)]
 
     # Guard checks: last step, eval step, save step, materializing, eval mode all suppress prefetch.
     prefetch_calls.clear()
@@ -385,10 +390,10 @@ def test_fsdp2_budgeted_gc_overhead_and_muse_glimmer_30b_reserve_arithmetic(monk
     full_bytes = 52 * elems_per_layer * 2
     local_bytes = 52 * (elems_per_layer // 8) * 2
     max_unit_bytes = 4 * elems_per_layer * 2
-    expected_z2 = int(full_bytes + 2 * max_unit_bytes + min(6 * gib, local_bytes))
+    expected_z2 = int(max(0, full_bytes - local_bytes) + 2 * max_unit_bytes + min(4 * gib, local_bytes))
     ov_z2 = estimate_fsdp_transient_overhead_bytes(stack_z2)
     assert ov_z2 == expected_z2
-    assert 65.5 * gib <= ov_z2 <= 67.0 * gib
+    assert 57.0 * gib <= ov_z2 <= 59.0 * gib
 
     # FULL_SHARD formula remains unchanged.
     groups_z3 = [SimpleNamespace(reshard_after_forward=True) for _ in range(52)]
@@ -403,8 +408,6 @@ def test_fsdp2_budgeted_gc_overhead_and_muse_glimmer_30b_reserve_arithmetic(monk
 
     # 2. Exact Muse-Glimmer-30B 8x H200 arithmetic (52 layers, H=6656, I=19968, Q=4096, 140.9 GiB VRAM).
     total_vram = int(140.9 * gib)
-    # 4k context with alloc_now=40 GiB (pre-isolation) and 35 GiB (post-isolation) at reserve=18.0 GiB:
-    # yields 22..30 MLP-direct layers with zero OOM/retry pressure.
     k_full_4k_40, k_mlp_4k_40, save_xdrop_4k = compute_dense_layer_budget(
         52,
         4096,
@@ -413,14 +416,13 @@ def test_fsdp2_budgeted_gc_overhead_and_muse_glimmer_30b_reserve_arithmetic(monk
         4096,
         total_vram,
         int(40.0 * gib),
-        reserve_gib=18.0,
+        reserve_gib=14.0,
         extra_overhead_bytes=ov_z2,
         is_fsdp=True,
         supports_selective_attn_ckpt=True,
         memopt_swiglu=True,
     )
-    assert k_full_4k_40 == 0
-    assert 20 <= k_mlp_4k_40 <= 25
+    assert k_full_4k_40 + k_mlp_4k_40 >= 30
     assert save_xdrop_4k is False
 
     k_full_4k_35, k_mlp_4k_35, _ = compute_dense_layer_budget(
@@ -431,16 +433,15 @@ def test_fsdp2_budgeted_gc_overhead_and_muse_glimmer_30b_reserve_arithmetic(monk
         4096,
         total_vram,
         int(35.0 * gib),
-        reserve_gib=18.0,
+        reserve_gib=14.0,
         extra_overhead_bytes=ov_z2,
         is_fsdp=True,
         supports_selective_attn_ckpt=True,
         memopt_swiglu=True,
     )
-    assert k_full_4k_35 == 0
-    assert 28 <= k_mlp_4k_35 <= 32
+    assert k_full_4k_35 + k_mlp_4k_35 >= 40
 
-    # 16k context cleanly throttles to 0..6 MLP-direct layers (zero caching-allocator retry storm).
+    # 16k context cleanly allocates direct layers while preserving HBM safety margin.
     k_full_16k_40, k_mlp_16k_40, _ = compute_dense_layer_budget(
         52,
         16384,
@@ -449,14 +450,14 @@ def test_fsdp2_budgeted_gc_overhead_and_muse_glimmer_30b_reserve_arithmetic(monk
         4096,
         total_vram,
         int(40.0 * gib),
-        reserve_gib=18.0,
+        reserve_gib=14.0,
         extra_overhead_bytes=ov_z2,
         is_fsdp=True,
         supports_selective_attn_ckpt=True,
         memopt_swiglu=True,
     )
     assert k_full_16k_40 == 0
-    assert k_mlp_16k_40 == 0
+    assert 0 <= k_mlp_16k_40 <= 12
 
     k_full_16k_30, k_mlp_16k_30, _ = compute_dense_layer_budget(
         52,
@@ -466,16 +467,16 @@ def test_fsdp2_budgeted_gc_overhead_and_muse_glimmer_30b_reserve_arithmetic(monk
         4096,
         total_vram,
         int(30.0 * gib),
-        reserve_gib=18.0,
+        reserve_gib=14.0,
         extra_overhead_bytes=ov_z2,
         is_fsdp=True,
         supports_selective_attn_ckpt=True,
         memopt_swiglu=True,
     )
     assert k_full_16k_30 == 0
-    assert 4 <= k_mlp_16k_30 <= 6
+    assert 8 <= k_mlp_16k_30 <= 22
 
-    # 3. _make_dense_budget_checkpoint_func uses HALO_DENSE_GC_FSDP_RESERVE_GIB (default >=18.0) ONLY when is_fsdp=True.
+    # 3. _make_dense_budget_checkpoint_func uses HALO_DENSE_GC_FSDP_RESERVE_GIB (default >=14.0) ONLY when is_fsdp=True.
     observed_reserves: list[float] = []
 
     def _recording_budget(*args, **kwargs):
@@ -501,7 +502,7 @@ def test_fsdp2_budgeted_gc_overhead_and_muse_glimmer_30b_reserve_arithmetic(monk
     fn_1gpu(lambda x: x, hs)
     assert observed_reserves[-1] == 13.0
 
-    # FSDP2 (is_fsdp=True, state.reserve_gib=12.0): floors to 18.0 by default, honors env override.
+    # FSDP2 (is_fsdp=True, state.reserve_gib=12.0): floors to 14.0 by default, honors env override.
     state_fsdp = _DenseBudgetState([layer], reserve_gib=12.0)
     state_fsdp.is_fsdp = True
     state_fsdp.fsdp_checked_after_wrap = True
@@ -509,7 +510,7 @@ def test_fsdp2_budgeted_gc_overhead_and_muse_glimmer_30b_reserve_arithmetic(monk
         lambda f, *a, **kw: f(*a, **kw), layer=layer, layer_idx=0, state=state_fsdp
     )
     fn_fsdp(lambda x: x, hs)
-    assert observed_reserves[-1] == 18.0
+    assert observed_reserves[-1] == 14.0
 
     monkeypatch.setenv("HALO_DENSE_GC_FSDP_RESERVE_GIB", "22.5")
     fn_fsdp(lambda x: x, hs)

@@ -9,10 +9,12 @@ import types
 import weakref
 
 import torch
+import torch.distributed as dist
 from accelerate.optimizer import AcceleratedOptimizer
 
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
-from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.fsdp import _get_world_gloo_group, reshard_fsdp2_modules
+from halo.env import env_flag
 from halo.log import KEY_PREVIEW_COUNT
 from halo.optimizers.step_skip import DeviceStepSkipMixin
 from halo.runtime.consensus import reject_across_ranks
@@ -37,6 +39,9 @@ class NonFiniteStepGuardMixin:
     # That step's norm in host memory (pinned on CUDA), and the event its copy completes at.
     _verdict_norm: torch.Tensor | None = None
     _verdict_copied: torch.cuda.Event | None = None
+    _verdict_tr_loss: torch.Tensor | None = None
+    _verdict_tr_loss_step: int = -1
+    _fast_log_tr_loss_override: tuple[torch.Tensor, float] | None = None
     _nonfinite_streak = 0
     _nonfinite_steps_skipped = 0
     # Skipped steps of the training run and of its logging window: transformers divides the run's and a window's
@@ -126,6 +131,15 @@ class NonFiniteStepGuardMixin:
             self._verdict_norm = torch.empty((), dtype=torch.float32, pin_memory=norm.is_cuda)
             self._verdict_copied = torch.cuda.Event() if norm.is_cuda else None
         self._verdict_norm.copy_(norm, non_blocking=True)
+        if (
+            env_flag("HALO_ASYNC_TR_LOSS_LOG", True)
+            and hasattr(self, "_tr_loss")
+            and isinstance(self._tr_loss, torch.Tensor)
+            and self._tr_loss.ndim == 0
+        ):
+            if self._verdict_tr_loss is None:
+                self._verdict_tr_loss = torch.empty((), dtype=torch.float32, pin_memory=norm.is_cuda)
+            self._verdict_tr_loss.copy_(self._tr_loss.detach().float(), non_blocking=True)
         if self._verdict_copied is not None:
             self._verdict_copied.record(torch.cuda.current_stream(norm.device))
         return torch.isfinite(norm).logical_not_()
@@ -139,6 +153,7 @@ class NonFiniteStepGuardMixin:
         if self._verdict_copied is not None:
             self._verdict_copied.synchronize()
         norm = float(self._verdict_norm)
+        self._verdict_tr_loss_step = step if (math.isfinite(norm) and self._verdict_tr_loss is not None) else -1
         optimizer.settle_step(skipped=not math.isfinite(norm))
         self._record_verdict(step, norm)
 
@@ -202,6 +217,12 @@ class NonFiniteStepGuardMixin:
         self._tr_loss_before_step = self._tr_loss.clone()
         return super().get_batch_samples(self.time_batch_fetches(epoch_iterator), *args, **kwargs)
 
+    def _nested_gather(self, tensors, name=None):
+        override = getattr(self, "_fast_log_tr_loss_override", None)
+        if override is not None and tensors is override[0]:
+            return torch.tensor([override[1]], dtype=torch.float32)
+        return super()._nested_gather(tensors, name=name)
+
     def _maybe_log_save_evaluate(self, tr_loss, *args, **kwargs):
         """Settle the unread verdict first, so a log reports it and a checkpoint's optimizer state counts applied steps
         only. A window's loss is over its applied steps, NaN at none."""
@@ -211,7 +232,34 @@ class NonFiniteStepGuardMixin:
         window = self.state.global_step - self._globalstep_last_logged
         applied = window - self._window_steps_skipped
         self._window_loss_scale = window / applied if applied else math.nan
-        super()._maybe_log_save_evaluate(tr_loss, *args, **kwargs)
+        self._fast_log_tr_loss_override = None
+        if (
+            env_flag("HALO_ASYNC_TR_LOSS_LOG", True)
+            and control.should_log
+            and not control.should_evaluate
+            and not control.should_save
+            and getattr(self, "_pp_runner", None) is None
+            and self._verdict_tr_loss is not None
+            and self._verdict_tr_loss_step == int(self.state.global_step)
+            and tr_loss is getattr(self, "_tr_loss", None)
+            and isinstance(tr_loss, torch.Tensor)
+            and tr_loss.ndim == 0
+        ):
+            local_val = float(self._verdict_tr_loss)
+            if dist.is_initialized() and dist.get_world_size() > 1:
+                ok, gloo_pg = _get_world_gloo_group()
+                if ok:
+                    t_cpu = torch.tensor([local_val], dtype=torch.float32)
+                    dist.all_reduce(t_cpu, op=dist.ReduceOp.SUM, group=gloo_pg)
+                    mean_val = float(t_cpu.item()) / dist.get_world_size()
+                    self._fast_log_tr_loss_override = (tr_loss, mean_val)
+            else:
+                self._fast_log_tr_loss_override = (tr_loss, local_val)
+        try:
+            super()._maybe_log_save_evaluate(tr_loss, *args, **kwargs)
+        finally:
+            self._fast_log_tr_loss_override = None
+            self._verdict_tr_loss_step = -1
         self._window_loss_scale = 1.0
         if self._globalstep_last_logged == self.state.global_step:
             self._window_steps_skipped = 0
