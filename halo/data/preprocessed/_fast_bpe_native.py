@@ -18,6 +18,8 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -62,13 +64,19 @@ _ASCII_PATTERNS: dict[str, int] = {
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+": 5,
 }
 
-_C_SOURCE = r"""
+_C_BPE_SRC = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <omp.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__GNUC__) && !defined(__clang__)
+#define HOT_O3 __attribute__((optimize("O3")))
+#else
+#define HOT_O3
+#endif
 
 /* ---------------- Minimal PCRE2-8 dynamic bindings (zero header deps) ---------------- */
 typedef void pcre2_code_8;
@@ -933,7 +941,7 @@ static inline size_t match_contraction_cs(const uint8_t *s, size_t len, size_t p
     return 0;
 }
 
-static inline size_t ascii_next_piece(const uint8_t *s, size_t len, size_t pos, int32_t mode) {
+static HOT_O3 inline size_t ascii_next_piece(const uint8_t *s, size_t len, size_t pos, int32_t mode) {
     uint8_t c = s[pos];
     if (mode == 1 || mode == 4) {
         if (c == '\'') {
@@ -1047,8 +1055,8 @@ static inline size_t ascii_next_piece(const uint8_t *s, size_t len, size_t pos, 
     return pos + 1;
 }
 
-/* ---------------- Per-thread 64K word cache + BPE encoder ---------------- */
-#define WC_BITS 16
+/* ---------------- Per-thread 16K L2-resident word cache + BPE encoder ---------------- */
+#define WC_BITS 14
 #define WC_SIZE (1u << WC_BITS)
 #define WC_MASK (WC_SIZE - 1u)
 
@@ -1118,7 +1126,7 @@ static inline uint64_t heap_pop(MinHeap *h) {
     return top;
 }
 
-static int encode_piece(
+static HOT_O3 int encode_piece(
     const BpeModel *m,
     WordCacheSlot *wc,
     const uint8_t *p,
@@ -1299,9 +1307,9 @@ void* bpe_encode_arrow_chunks(
     int32_t n_rows = chunk_starts[n_chunks];
     if (n_rows <= 0) { free(chunk_starts); return NULL; }
 
-    int32_t block_size = (n_rows + num_threads * 16 - 1) / (num_threads * 16);
+    int32_t block_size = (n_rows + num_threads * 32 - 1) / (num_threads * 32);
     if (block_size < 32) block_size = 32;
-    if (block_size > 512) block_size = 512;
+    if (block_size > 128) block_size = 128;
     int32_t n_blocks = (n_rows + block_size - 1) / block_size;
 
     BlockOut *blocks = (BlockOut*)calloc((size_t)n_blocks, sizeof(BlockOut));
@@ -1345,6 +1353,29 @@ void* bpe_encode_arrow_chunks(
                     else hi = mid - 1;
                 }
                 int32_t ci = lo;
+
+                size_t init_cap = (size_t)bn * 512u + 1024u;
+                if (r1 <= chunk_starts[ci + 1]) {
+                    int64_t a0 = chunk_arr_offs[ci] + (int64_t)(r0 - chunk_starts[ci]);
+                    int64_t a1 = chunk_arr_offs[ci] + (int64_t)(r1 - chunk_starts[ci]);
+                    int64_t b_span = 0;
+                    if (chunk_off_widths[ci] == 4) {
+                        const int32_t *o32 = (const int32_t*)(uintptr_t)chunk_off_ptrs[ci];
+                        b_span = (int64_t)o32[a1] - (int64_t)o32[a0];
+                    } else {
+                        const int64_t *o64 = (const int64_t*)(uintptr_t)chunk_off_ptrs[ci];
+                        b_span = o64[a1] - o64[a0];
+                    }
+                    if (b_span > 0) init_cap = (size_t)(b_span / 3) + (size_t)bn * 2u + 256u;
+                }
+                ib.data = (int32_t*)malloc(init_cap * sizeof(int32_t));
+                if (!ib.data) {
+                    free(rlens);
+                    #pragma omp atomic write
+                    fatal_err = 1;
+                    continue;
+                }
+                ib.cap = init_cap;
 
                 for (int32_t r = r0; r < r1; r++) {
                     while (r >= chunk_starts[ci + 1]) ci++;
@@ -1687,6 +1718,14 @@ void bpe_free_result(void *res_ptr) {
     free(res->blocks);
     free(res);
 }
+"""
+
+_C_PQ_SRC = r"""
+#define _GNU_SOURCE
+#include <omp.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* ---------------- Parallel 16-core Parquet PLAIN BYTE_ARRAY string reader ---------------- */
 static inline int read_uvarint(const uint8_t *s, size_t n, size_t *pos, uint64_t *out) {
@@ -2461,6 +2500,14 @@ void pq_col_free(void *col_ptr) {
     free_pq_dicts(res->dicts, res->n_rgs);
     free(res);
 }
+"""
+
+_C_BFD_SRC = r"""
+#define _GNU_SOURCE
+#include <omp.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* ---------------- Exact OpenMP BFD packer matching trl.data_utils._pack_bfd ---------------- */
 typedef struct {
@@ -2873,14 +2920,47 @@ def _get_native_lib() -> ctypes.CDLL | None:
             tmpdir = tempfile.mkdtemp(prefix="halo_native_bpe_")
             _LIB_STATE["tmpdir"] = tmpdir
             atexit.register(_cleanup_resources)
-            src_path = os.path.join(tmpdir, "fast_bpe.c")
+            units = [
+                ("bpe_engine.c", "bpe_engine.o", _C_BPE_SRC, "-O2"),
+                ("pq_reader.c", "pq_reader.o", _C_PQ_SRC, "-O2"),
+                ("bfd_pack.c", "bfd_pack.o", _C_BFD_SRC, "-O3"),
+            ]
+            procs: list[tuple[str, subprocess.Popen[str]]] = []
+            obj_paths: list[str] = []
+            for c_name, o_name, c_src, opt_flag in units:
+                c_path = os.path.join(tmpdir, c_name)
+                o_path = os.path.join(tmpdir, o_name)
+                with open(c_path, "w", encoding="utf-8") as fh:
+                    fh.write(c_src)
+                obj_paths.append(o_path)
+                procs.append(
+                    (
+                        c_name,
+                        subprocess.Popen(
+                            [cc, opt_flag, "-march=native", "-fopenmp", "-fPIC", "-c", c_path, "-o", o_path],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                        ),
+                    )
+                )
+            compile_ok = True
+            for c_name, p in procs:
+                _, err = p.communicate()
+                if p.returncode != 0:
+                    logger.debug("Native %s compile skipped (rc=%d): %s", c_name, p.returncode, err.strip())
+                    compile_ok = False
+            if not compile_ok:
+                return None
             so_path = os.path.join(tmpdir, "libfast_bpe.so")
-            with open(src_path, "w", encoding="utf-8") as fh:
-                fh.write(_C_SOURCE)
-            cmd = [cc, "-O2", "-march=native", "-fopenmp", "-shared", "-fPIC", src_path, "-o", so_path, "-ldl"]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            if proc.returncode != 0:
-                logger.debug("Native BPE/BFD compile skipped (rc=%d): %s", proc.returncode, proc.stderr.strip())
+            link_proc = subprocess.run(
+                [cc, "-shared", "-fopenmp", *obj_paths, "-o", so_path, "-ldl"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if link_proc.returncode != 0:
+                logger.debug("Native BPE/BFD link skipped (rc=%d): %s", link_proc.returncode, link_proc.stderr.strip())
                 return None
             try:
                 lib = ctypes.CDLL(so_path)
@@ -3475,6 +3555,7 @@ def _encode_arrow_chunks(
         total_rows += nr
         chunk_starts[ci + 1] = total_rows
 
+    t_enc0 = time.perf_counter()
     fb_flags = np.zeros(total_rows, dtype=np.uint8)
     res_ptr = lib.bpe_encode_arrow_chunks(
         model_ptr,
@@ -3491,6 +3572,7 @@ def _encode_arrow_chunks(
         threads,
         fb_flags.ctypes.data,
     )
+    t_enc = time.perf_counter() - t_enc0
     if not res_ptr:
         return None
 
@@ -3505,11 +3587,21 @@ def _encode_arrow_chunks(
             kept_rows = kept_rows_c.value
             if total_toks >= (1 << 31):
                 return None
+            t_cp0 = time.perf_counter()
             out_offsets = np.empty(kept_rows + 1, dtype=np.int32)
             out_tokens = np.empty(total_toks, dtype=np.int32)
             lib.bpe_copy_no_fallback(res_ptr, out_offsets.ctypes.data, out_tokens.ctypes.data, threads)
+            t_cp = time.perf_counter() - t_cp0
+            if total_rows >= 1000:
+                _LIB_STATE["last_tok_timing"] = {
+                    "t_encode": round(t_enc, 3),
+                    "n_fb": 0,
+                    "t_fb_hf": 0.0,
+                    "t_copy": round(t_cp, 3),
+                }
             return out_offsets, out_tokens, kept_rows
 
+        t_fb0 = time.perf_counter()
         fb_texts: list[str] = []
         if n_chunks == 1:
             only = non_empty[0]
@@ -3520,7 +3612,16 @@ def _encode_arrow_chunks(
                 fb_texts.append(non_empty[ci][gi - int(chunk_starts[ci])].as_py())
 
         encode_fn = getattr(hf_tok, "encode_batch_fast", hf_tok.encode_batch)
-        fb_encs = encode_fn(fb_texts, add_special_tokens=False)
+        if len(fb_texts) >= 16 and threads > 1:
+            n_w = min(threads, max(2, len(fb_texts) // 8))
+            step = (len(fb_texts) + n_w - 1) // n_w
+            slices = [fb_texts[i : i + step] for i in range(0, len(fb_texts), step)]
+            with ThreadPoolExecutor(max_workers=len(slices)) as pool:
+                parts = list(pool.map(lambda batch: encode_fn(batch, add_special_tokens=False), slices))
+            fb_encs = [enc for part in parts for enc in part]
+        else:
+            fb_encs = encode_fn(fb_texts, add_special_tokens=False)
+        t_fb = time.perf_counter() - t_fb0
         fb_tok_parts: list[np.ndarray] = []
         fb_offsets = np.empty(len(fb_idx) + 1, dtype=np.int32)
         fb_offsets[0] = 0
@@ -3546,6 +3647,7 @@ def _encode_arrow_chunks(
         if total_toks >= (1 << 31):
             return None
         max_kept = kept_rows_c.value + fb_kept_extra
+        t_cp0 = time.perf_counter()
         out_offsets = np.empty(max_kept + 1, dtype=np.int32)
         out_tokens = np.empty(total_toks, dtype=np.int32)
         actual_kept_c = ctypes.c_int32(0)
@@ -3561,6 +3663,14 @@ def _encode_arrow_chunks(
             ctypes.byref(actual_kept_c),
             threads,
         )
+        t_cp = time.perf_counter() - t_cp0
+        if total_rows >= 1000:
+            _LIB_STATE["last_tok_timing"] = {
+                "t_encode": round(t_enc, 3),
+                "n_fb": int(len(fb_idx)),
+                "t_fb_hf": round(t_fb, 3),
+                "t_copy": round(t_cp, 3),
+            }
         actual_kept = actual_kept_c.value
         return out_offsets[: actual_kept + 1], out_tokens[: out_offsets[actual_kept]], actual_kept
     finally:
