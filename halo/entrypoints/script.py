@@ -103,6 +103,9 @@ def parse_script_args(*dataclass_types: type) -> Any:
         # Rank 0's expansion: a per-rank datetime.now() can straddle a second, teeing each node's run.log elsewhere.
         values["output_dir"] = broadcast_from_rank0(expand_strftime_directives(values["output_dir"]))
     output = parser.parse_dict(values)
+    explicit_keys = frozenset(values.keys())
+    for obj in output:
+        object.__setattr__(obj, "_explicit_keys", explicit_keys)
     _reject_ddp_timeout(output)
     _enable_flash_determinism_from_args(output)
     install_log_tee(

@@ -118,10 +118,11 @@ def _register_defer_wgrad_layer_forward(layer_key: int) -> int:
 
 
 def _should_defer_wgrad_layer(layer_key: int, n_tokens: int) -> bool:
-    """Gate cross-layer deferred expert wgrads to ``<= HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS`` (default 16384) and the
-    first ``K`` MoE layers in forward order (i.e. the LAST ``K`` MoE layers executed in backward, after forward
-    activations have freed and directly overlapping tail FSDP2 ReduceScatter + DP AllReduce)."""
-    max_tokens = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", 16384)
+    """Gate cross-layer deferred expert wgrads to ``<= HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS`` (default 65536) and the
+    first ``K`` MoE layers in forward order (default 23 for both ``<= 16384`` and ``> 16384`` tokens; i.e. the LAST
+    ``K`` MoE layers executed in backward, after forward activations have freed and directly overlapping tail FSDP2
+    ReduceScatter + DP AllReduce)."""
+    max_tokens = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", 65536)
     if n_tokens > max_tokens:
         _DEFERRED_WGRAD_HITS["skip_max_tokens"] += 1
         return False
@@ -130,7 +131,7 @@ def _should_defer_wgrad_layer(layer_key: int, n_tokens: int) -> bool:
     elif n_tokens <= 16384:
         max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_SMALL", 23)
     else:
-        max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_LARGE", 15)
+        max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_LARGE", 23)
     if max_layers <= 0:
         _DEFERRED_WGRAD_HITS["skip_max_layers"] += 1
         return False
@@ -254,8 +255,9 @@ def _maybe_flush_deferred_wgrad_window(*, layer_key: int | None, n_tokens: int) 
 
     - ``<= 4096`` tokens (1k, 2k, 4k): ``0`` mid-backward flushes (all 23 layers held to end-of-backward).
     - ``4097..16384`` tokens (8k, 16k): flush every 6 layers.
-    - ``> 16384`` tokens (32k, 49k): flush every 3 layers (``rank > 0 and rank % 3 == 0`` -> ``<= 15 GiB`` queued,
-      ``0`` retries), while holding ``rank == 0`` (Layer 0) so the final 3 layers overlap tail FSDP2/DP collectives.
+    - ``> 16384`` tokens (32k, 49k): strict 1-layer cadence (``window_layers=1``, ``rank > 0 and rank % 1 == 0``),
+      holding only 1 layer per flush immediately after Window B2 while keeping ``rank == 0`` (Layer 0) queued for
+      tail FSDP2/DP overlap.
     """
     if _DEFERRED_WGRAD_QUEUED_BYTES <= 0 or layer_key is None:
         return 0
@@ -266,7 +268,7 @@ def _maybe_flush_deferred_wgrad_window(*, layer_key: int | None, n_tokens: int) 
     elif n_tokens <= 16384:
         window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_MID", 6)
     else:
-        window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_LARGE", 3)
+        window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_LARGE", 1)
     if window_layers <= 0:
         return 0
     with _DEFERRED_WGRAD_LOCK:

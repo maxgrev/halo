@@ -104,16 +104,29 @@ def should_drop_mamba_scan(
     mode: str,
     device: torch.device,
     *,
+    rank_from_top: int | None = None,
     vram_gib_override: float | None = None,
 ) -> bool:
     """Drop ``scan_3d`` (~0.375 GiB/layer = 8.63 GiB across 23 layers at 49k) in non-full Mamba memopt modes on
     <170 GiB GPUs above 32k tokens, recomputing it cheaply via ``_ssd_forward_core`` in backward (+0.61 ms/layer)
-    while reusing ``(dt_out, g_cs, h_starts, cb)`` with zero duplicate SSD state work."""
+    while reusing ``(dt_out, g_cs, h_starts, cb)`` with zero duplicate SSD state work.
+
+    On >=135 GiB GPUs (e.g. H200), keeps ``scan_3d`` in the top ``HALO_NEMOTRON_MAMBA_KEEP_SCAN_LAYERS_49K``
+    (default 10; 0 on <135 GiB GPUs) layers when ``rank_from_top`` is provided unless
+    ``HALO_NEMOTRON_MAMBA_DROP_SCAN`` is explicitly set.
+    """
     if mode == "full":
         return False
     vram_gib = _device_vram_gib(device) if vram_gib_override is None else float(vram_gib_override)
     default_drop = n_tokens > 32768 and vram_gib < 170.0
-    return env_flag("HALO_NEMOTRON_MAMBA_DROP_SCAN", default_drop)
+    raw_override = os.environ.get("HALO_NEMOTRON_MAMBA_DROP_SCAN")
+    if raw_override is not None and raw_override.strip():
+        return env_flag("HALO_NEMOTRON_MAMBA_DROP_SCAN", default_drop)
+    if default_drop and rank_from_top is not None and vram_gib >= 135.0:
+        keep_scan_layers = env_non_negative_int("HALO_NEMOTRON_MAMBA_KEEP_SCAN_LAYERS_49K", 10)
+        if rank_from_top < keep_scan_layers:
+            return False
+    return default_drop
 
 
 def resolve_mamba_memopt_mode(
@@ -133,7 +146,7 @@ def resolve_mamba_memopt_mode(
     elif n_tokens <= 32768:
         default_mode_a = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_32K", 23)
     elif vram_gib >= 135.0:
-        default_mode_a = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", 18)
+        default_mode_a = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", 23)
     else:
         default_mode_a = 0
     if os.environ.get("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS") is not None:
@@ -203,6 +216,7 @@ class _FusedMemOptMamba2(torch.autograd.Function):
         norm_eps: float,
         dt_limit: tuple[float, float],
         mode: str,
+        rank_from_top: int | None = None,
     ) -> torch.Tensor:
         conv_fwd_fn, _ = _get_causal_conv1d_funcs()
         B, S, _ = x.shape
@@ -304,7 +318,7 @@ class _FusedMemOptMamba2(torch.autograd.Function):
             w_out.dtype,
         )
 
-        drop_scan = should_drop_mamba_scan(B * S, mode, x.device)
+        drop_scan = should_drop_mamba_scan(B * S, mode, x.device, rank_from_top=rank_from_top)
         if drop_scan:
             saved_scan_3d = None
             del scan_3d
@@ -653,6 +667,7 @@ class _FusedMemOptMamba2(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -686,6 +701,7 @@ def nemotron_mamba_memopt_forward(
         float(mixer.norm.variance_epsilon),
         mixer.time_step_limit,
         resolved_mode,
+        rank_from_top,
     )
 
 
@@ -721,6 +737,7 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
         norm_eps: float,
         dt_limit: tuple[float, float],
         mode: str,
+        rank_from_top: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         conv_fwd_fn, _ = _get_causal_conv1d_funcs()
         B, S, H = delta_in.shape
@@ -894,7 +911,7 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
             w_out.dtype,
         )
 
-        drop_scan = should_drop_mamba_scan(n_rows, mode, x_device)
+        drop_scan = should_drop_mamba_scan(n_rows, mode, x_device, rank_from_top=rank_from_top)
         if drop_scan:
             saved_scan_3d = None
             del scan_3d
@@ -1319,6 +1336,7 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -1358,5 +1376,6 @@ def nemotron_add_rmsnorm_mamba_memopt_forward(
         float(mixer.norm.variance_epsilon),
         mixer.time_step_limit,
         resolved_mode,
+        rank_from_top,
     )
     return (hidden_states if prev_residual is None else res_out), delta_out

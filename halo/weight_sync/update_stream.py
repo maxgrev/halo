@@ -2,11 +2,14 @@
 buffer and the open, send and close of an update, over the engine steps a subclass supplies."""
 
 import logging
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
+from concurrent.futures import Future
 
 import torch
 
+from halo.env import env_flag
 from halo.weight_sync.chunking import declared_co_load_groups, split_co_loaded
 
 logger = logging.getLogger(__name__)
@@ -21,6 +24,10 @@ class UpdateStream(ABC):
     BACKEND_NAME: str
     # Per-module parameter suffixes the engine's loader takes only together, so they ride one chunk.
     CO_LOADED_PARAM_GROUPS: tuple[tuple[str, ...], ...] = ()
+    # Opt-in 1-chunk-in-flight background transmission for single-owner clients (Chunks 1..N-1).
+    _allow_pipelined_chunks: bool = False
+    # Test seam: allow pipelining non-CUDA chunks when True.
+    _force_pipeline_chunks: bool = False
 
     def __init__(self) -> None:
         # Set once an interrupted sync left the engine unservable; every later sync is refused with it.
@@ -68,7 +75,7 @@ class UpdateStream(ABC):
     @property
     def can_replay_sync(self) -> bool:
         """False once a chunk is on the wire: the trainer keeps no copy, so a replay would send only the tail."""
-        return self._chunks_sent == 0
+        return self._chunks_sent == 0 and self._pending_chunk_future is None
 
     def scope_co_load_groups(self, module_names: Iterable[str]) -> None:
         """Narrow the co-load groups to the members the pushed model's modules declare."""
@@ -95,10 +102,70 @@ class UpdateStream(ABC):
         if self._snapshot_event is not None:
             self._snapshot_event.synchronize()
 
+    def _should_pipeline_chunk(self, chunk: list[tuple[str, torch.Tensor]]) -> bool:
+        """Pipeline Chunks 1..N-1 on a 1-chunk-in-flight worker thread when this stream owns its stager and
+        ``HALO_WEIGHT_SYNC_PIPELINE`` is enabled. Chunk 0 stays synchronous so engine liveness, update open,
+        sticky CUDA errors and replay semantics run before any async hand-off."""
+        if not self._allow_pipelined_chunks or self._chunks_sent == 0:
+            return False
+        if not getattr(self, "_owns_stager", True):
+            return False
+        if not env_flag("HALO_WEIGHT_SYNC_PIPELINE", True):
+            return False
+        return chunk[0][1].is_cuda or self._force_pipeline_chunks
+
+    def _wait_pending_chunk(self, *, suppress: bool = False) -> None:
+        """Join the in-flight pipelined chunk (if any), re-raising its error unless ``suppress`` is set."""
+        future = self._pending_chunk_future
+        if future is None:
+            return
+        self._pending_chunk_future = None
+        try:
+            future.result()
+        except BaseException:
+            if not suppress:
+                raise
+
+    def _run_pipelined_chunk(
+        self, chunk: list[tuple[str, torch.Tensor]], snapshot_event: torch.cuda.Event | None
+    ) -> None:
+        if snapshot_event is not None and chunk and chunk[0][1].is_cuda:
+            device = chunk[0][1].device
+            torch.cuda.set_device(device)
+            # GPU-side wait so the staging/send stream sees every snapshot write without blocking the CPU thread.
+            torch.cuda.current_stream(device).wait_event(snapshot_event)
+        self._transmit_chunk(chunk)
+
+    def _submit_pipelined_chunk(
+        self, chunk: list[tuple[str, torch.Tensor]], snapshot_event: torch.cuda.Event | None
+    ) -> None:
+        future: Future[None] = Future()
+
+        def run() -> None:
+            try:
+                self._run_pipelined_chunk(chunk, snapshot_event)
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(None)
+
+        self._pending_chunk_future = future
+        threading.Thread(target=run, name="weight-sync-chunk-tx", daemon=True).start()
+
     def flush_chunk(self) -> None:
         """Send what is buffered as one chunk into the open update; an incomplete co-load group stays buffered."""
         chunk, held = split_co_loaded(self._param_buffer, self._co_load_groups)
         if not chunk:
+            return
+        self._wait_pending_chunk()
+        if self._should_pipeline_chunk(chunk):
+            self._open_update()
+            # Hand off the event so the main thread records a fresh one for the next chunk's snapshots.
+            snapshot_event, self._snapshot_event = self._snapshot_event, None
+            # Chunk 0 already landed, so this sync is past replay and the worker now owns ``chunk``.
+            self._param_buffer = held
+            self._buffered_bytes = sum(snapshot.nbytes for _, snapshot in held)
+            self._submit_pipelined_chunk(chunk, snapshot_event)
             return
         # Completed before the quiesce, so a sticky CUDA error here leaves the engine serving.
         self.complete_snapshots()
@@ -110,8 +177,9 @@ class UpdateStream(ABC):
 
     def finish_weight_update(self) -> None:
         """Send the tail chunk, close the update and resume the engine(s); no-op if nothing was buffered."""
-        if not self._param_buffer and not self._update_open:
+        if not self._param_buffer and not self._update_open and self._pending_chunk_future is None:
             return
+        self._wait_pending_chunk()
         # A group still incomplete at the tail never completes, and the engine drops a lone half silently.
         _, held = split_co_loaded(self._param_buffer, self._co_load_groups)
         if held:
@@ -134,6 +202,7 @@ class UpdateStream(ABC):
         # Non-zero means the engine is partly rewritten.
         self._chunks_sent = 0
         self._snapshot_event: torch.cuda.Event | None = None
+        self._pending_chunk_future: Future[None] | None = None
 
     def _open_update(self) -> None:
         if self._update_open:

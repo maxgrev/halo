@@ -17,6 +17,12 @@ from halo.trainers.metrics.world_metrics import world_sums
 
 logger = logging.getLogger(__name__)
 
+# Must match halo.trainers.distributed_trainer without creating a circular import.
+ALL_ONES_MASK_VERSION_ATTR = "_halo_all_ones_version"
+CPU_MASK_SUM_VERSION_ATTR = "_halo_cpu_mask_sum"
+CPU_UNMASKED_COUNT_VERSION_ATTR = "_halo_cpu_unmasked_count"
+CPU_CU_SEQLENS_VERSION_ATTR = "_halo_cpu_cu_seqlens"
+
 
 def effective_loss_mask(masks: Mapping[str, torch.Tensor | Any]) -> torch.Tensor | None:
     """``completion_mask ∧ tool_mask`` where a ``tool_mask`` exists, else ``completion_mask``, which alone still counts
@@ -42,6 +48,14 @@ def count_attended_tokens(inputs: Mapping[str, torch.Tensor | Any]) -> torch.Ten
         row_lengths = inputs.get(f"{prefix}row_lengths")
         offsets = inputs.get(f"{prefix}cu_seq_lens_q")
         if mask is not None and mask.shape == ids.shape:
+            if not mask.is_inference():
+                cpu_sum = getattr(mask, CPU_MASK_SUM_VERSION_ATTR, None)
+                if cpu_sum is not None and cpu_sum[0] == mask._version:
+                    total = total + cpu_sum[1]
+                    continue
+                if getattr(mask, ALL_ONES_MASK_VERSION_ATTR, None) == mask._version:
+                    total = total + mask.numel()
+                    continue
             total = total + mask.sum()
         elif row_lengths is not None:
             total = total + row_lengths.sum()
@@ -137,15 +151,27 @@ class TokenMetricsMixin:
             return None
         cu_seq_lens = inputs.get("cu_seq_lens_q")
         if cu_seq_lens is not None:
+            if isinstance(cu_seq_lens, torch.Tensor) and not cu_seq_lens.is_inference():
+                cpu_cu = getattr(cu_seq_lens, CPU_CU_SEQLENS_VERSION_ATTR, None)
+                if cpu_cu is not None and cpu_cu[0] == cu_seq_lens._version:
+                    cu_seq_lens = cpu_cu[1]
             return (cu_seq_lens[1:] - cu_seq_lens[:-1]).long()
         input_ids = inputs.get("input_ids")
         if input_ids is None:
             return None
         attention_mask = inputs.get("attention_mask")
-        valid = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
         position_ids = inputs.get("position_ids")
         if position_ids is None or position_ids.shape != input_ids.shape:
-            return valid.sum(dim=1)
+            if attention_mask is None:
+                return torch.full((input_ids.size(0),), input_ids.size(1), dtype=torch.long)
+            if (
+                isinstance(attention_mask, torch.Tensor)
+                and not attention_mask.is_inference()
+                and getattr(attention_mask, ALL_ONES_MASK_VERSION_ATTR, None) == attention_mask._version
+            ):
+                return torch.full((input_ids.size(0),), input_ids.size(1), dtype=torch.long)
+            return attention_mask.bool().sum(dim=1)
+        valid = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
         # A document starts where the positions reset and at every row's first valid token, so rows
         # never merge; a running count of starts over the flattened batch numbers the documents.
         starts = ((position_ids == 0) | (valid.cumsum(dim=1) == 1)) & valid
@@ -208,6 +234,10 @@ class TokenMetricsMixin:
             return None
         labels, input_ids = inputs.get("labels"), inputs.get("input_ids")
         if labels is not None and input_ids is not None and labels.shape == input_ids.shape:
+            if isinstance(labels, torch.Tensor) and not labels.is_inference():
+                cpu_unmasked = getattr(labels, CPU_UNMASKED_COUNT_VERSION_ATTR, None)
+                if cpu_unmasked is not None and cpu_unmasked[0] == labels._version:
+                    return cpu_unmasked[1]
             return (labels != LABEL_IGNORE_INDEX).sum()
         loss_mask = effective_loss_mask(inputs)
         if loss_mask is None:
@@ -218,7 +248,7 @@ class TokenMetricsMixin:
         if local_count is None:
             return
         # int64: a float accumulator would round a long window's count.
-        local = local_count.detach().long()
+        local = local_count if isinstance(local_count, int) else local_count.detach().long()
         prev = getattr(self, "_local_unmasked_token_accum", None)
         self._local_unmasked_token_accum = local if prev is None else prev + local
 

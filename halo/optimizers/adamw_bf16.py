@@ -234,7 +234,8 @@ def _adam_bf16_sr_prescale_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     """Sibling fused AdamWBF16 kernel with per-tensor ``_ROW_PRE_SCALE`` (deferred EP expert divide) and hoisted
-    ``grad_scale`` load, matching ``grad.mul_(pre_scale)`` followed by ``grad.mul_(clip_scale)`` bit for bit."""
+    ``one_minus_beta1``/``one_minus_beta2``/``grad_scale`` loads, matching ``grad.mul_(pre_scale)`` followed by
+    ``grad.mul_(clip_scale)`` bit for bit."""
     QUARTER: tl.constexpr = BLOCK_SIZE // 4
     tensor, n_elements, first_block, end_block = _program_blocks(
         index_table, num_tensors, NUMEL_DIVISIBLE, TABLE_SIZE, BLOCKS_PER_PROGRAM, BLOCK_SIZE
@@ -252,6 +253,8 @@ def _adam_bf16_sr_prescale_kernel(
     bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
     eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
     wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
+    one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
+    one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
     pre_scale = tl.load(hparam_table + _ROW_PRE_SCALE * num_tensors + tensor)
     if HAS_GRAD_SCALE:
         scale = tl.load(grad_scale_ptr).to(grad_base.dtype.element_ty).to(tl.float32)
@@ -277,8 +280,6 @@ def _adam_bf16_sr_prescale_kernel(
         ea = tl.load(ea_base + ea_off + offsets, mask=mask).to(tl.float32)
         easq = tl.load(easq_base + easq_off + offsets, mask=mask).to(tl.float32)
 
-        one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
-        one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
         ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
         easq = tl.fma(one_minus_beta2 * grad, grad, beta2 * easq)
 

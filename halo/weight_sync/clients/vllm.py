@@ -375,6 +375,11 @@ class VLLMWeightSyncClient(WeightSyncClientBase):
 
     def send_staged(self, staged: StagedChunk) -> None:
         broadcast_packed(staged.wire, group=self._transport, streams=self._packed_streams, ready=staged.ready)
+        if self._packed_streams is not None and staged.wire and staged.wire[0].is_cuda:
+            for index in range(min(len(staged.wire), len(self._packed_streams))):
+                event = torch.cuda.Event()
+                event.record(self._packed_streams[index])
+                staged.add_reader(event)
         logger.debug(f"Streamed {len(staged.wire)} packed buffers to vLLM")
 
     def _fail_chunk(self, error: Exception, declared: AsyncCall) -> NoReturn:

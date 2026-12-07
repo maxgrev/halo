@@ -7,6 +7,7 @@ from collections.abc import Iterator
 
 import torch
 
+from halo.env import env_flag
 from halo.trainers.grpo.loss_forward_seam import (
     BALANCE_TOKEN_MASS_BLOCKER,
     LOSS_FORWARD_KNOB,
@@ -56,21 +57,26 @@ class OnlineLossForwardMixin(LossForwardSeamMixin):
     The host sets ``_requests_loss_forward_weights``, calls :meth:`_configure_loss_forward_weights` once TRL's
     constructor has run, and builds each train round inside :meth:`_without_trl_old_pass`."""
 
-    _requests_loss_forward_weights = False
+    _requests_loss_forward_weights: bool | None = False
 
     def _configure_loss_forward_weights(self) -> None:
-        """Take the ratio from the loss forward when the knob is set, refusing it where something needs the round's
-        log-probs earlier."""
-        if not self._requests_loss_forward_weights:
+        """Take the ratio from the loss forward when requested, or automatically when omitted and unblocked (gated by
+        ``HALO_ONLINE_GRPO_AUTO_LOSS_FORWARD_WEIGHTS``). Explicit ``True`` raises where a consumer needs the round's
+        log-probs earlier; omitted or ``None`` silently stays off when blocked."""
+        if self._requests_loss_forward_weights is False:
             return
-        self._adopt_loss_forward_weights(
-            online_loss_forward_blocker(
-                runs_pass=self._is_correction,
-                num_iterations=self.num_iterations,
-                misaligned_accumulation=self._misaligned_accumulation,
-                balance_token_mass=self._balance_token_mass,
-            )
+        blocker = online_loss_forward_blocker(
+            runs_pass=self._is_correction,
+            num_iterations=self.num_iterations,
+            misaligned_accumulation=self._misaligned_accumulation,
+            balance_token_mass=self._balance_token_mass,
         )
+        if self._requests_loss_forward_weights is None:
+            if not env_flag("HALO_ONLINE_GRPO_AUTO_LOSS_FORWARD_WEIGHTS", True) or blocker is not None:
+                return
+            self._adopt_loss_forward_weights(None)
+            return
+        self._adopt_loss_forward_weights(blocker)
 
     @property
     def _is_correction(self) -> bool:

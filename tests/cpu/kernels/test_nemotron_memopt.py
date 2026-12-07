@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import functools
+import inspect
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -16,12 +18,28 @@ import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
 from torch.utils.checkpoint import checkpoint
+from transformers import NemotronHConfig, NemotronHForCausalLM
 from transformers.modeling_layers import GradientCheckpointingLayer
 
+from halo.callbacks.balancing import _DISCARD_SLOT_BIAS, BalancingBiasCallback
+from halo.distributed import fsdp as fsdp_mod
+from halo.distributed.expert_parallel.families import nemotron_h as nemotron_ep_mod
+from halo.distributed.expert_parallel.families.nemotron_h import _NemotronAsyncMoERoutedAndShared
+from halo.distributed.expert_parallel.moe_layer.grad_sync import _scatter_reduced_buffer
 from halo.env import env_pinned
 from halo.kernels import moe_permute
+from halo.kernels import nemotron_mamba_memopt as mm_mod
+from halo.kernels import triton_launch as tl_mod
+from halo.kernels.fused_linear_ce import _ce_triton_launch_cfg
+from halo.kernels.moe_permute import gather_reduce_rows
 from halo.kernels.moe_route_sort import sort_routing_by_expert
+from halo.kernels.nemotron_mamba_memopt import (
+    nemotron_mamba_memopt_enabled,
+    resolve_mamba_memopt_mode,
+    should_drop_mamba_scan,
+)
 from halo.kernels.nemotron_memopt import (
     _MemOptNemotronFFN,
     _MemOptNemotronFFNAndUnpermute,
@@ -36,13 +54,18 @@ from halo.kernels.nemotron_memopt import (
     should_recompute_shared_h_layer,
     should_recompute_up_layer,
 )
+from halo.kernels.nemotron_ssd import nemotron_gated_norm_bwd_v2_enabled, nemotron_ssd_bf16_states_enabled
+from halo.models.families import nemotron_h as nemotron_h_mod
 from halo.models.gradient_checkpointing import (
     enable_scoped_gradient_checkpointing,
+    get_checkpoint_scope_hits,
     install_recompute_scopes,
+    reset_checkpoint_scope_hits,
 )
 from halo.runtime import allocator as allocator_mod
 from halo.runtime.allocator import configure_cuda_allocator
 from halo.trainers.parallelism.ep_layers import _resolve_ep_high_gc_budget, _resolve_ep_high_mamba_budget
+from tests.common.models import TINY_NEMOTRON_H_CONFIG
 
 
 def _reference_grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor | None = None) -> torch.Tensor:
@@ -740,51 +763,81 @@ def test_wave5e_memopt_ffn_and_unpermute_cpu_parity_and_allow_nonlocal_sort(monk
 
 
 def test_wave5f_mamba_memopt_mode_resolution(monkeypatch):
-    """Phase 9: tiered Mamba-2 memopt selects 'full' <=16k, 18 Mode-A + 5 Mode-B on H200 @ 49k, all Mode-B on H100 @
-    49k, all Mode-A on >=170 GiB B200 @ 49k, and ``should_drop_mamba_scan`` activates only >32k on <170 GiB GPUs."""
-    from halo.kernels.nemotron_mamba_memopt import (
-        nemotron_mamba_memopt_enabled,
-        resolve_mamba_memopt_mode,
-        should_drop_mamba_scan,
-    )
-
+    """Track A / Phase 9: tiered Mamba-2 memopt selects 'full' <=16k, all 23 Mode-A on >=135 GiB H200 @ 49k,
+    all Mode-B on H100 @ 49k, all Mode-A on >=170 GiB B200 @ 49k, and ``should_drop_mamba_scan`` keeps the top 10
+    layers on H200 @ 49k while honoring explicit ``HALO_NEMOTRON_MAMBA_DROP_SCAN`` overrides."""
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_MEMOPT", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_MEMOPT_MIN_TOKENS", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_DROP_SCAN", raising=False)
+    monkeypatch.delenv("HALO_NEMOTRON_MAMBA_KEEP_SCAN_LAYERS_49K", raising=False)
     assert nemotron_mamba_memopt_enabled() is True
 
     dev = torch.device("cpu")
-    assert resolve_mamba_memopt_mode(4096, 10, dev, vram_gib_override=141.0) == "full"
-    assert resolve_mamba_memopt_mode(16384, 10, dev, vram_gib_override=141.0) == "full"
-    # H200 (141 GiB) @ 49k: 18 Mode A + 5 Mode B.
-    assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=141.0) == "recompute_conv_norm"
-    assert resolve_mamba_memopt_mode(49152, 17, dev, vram_gib_override=141.0) == "recompute_conv_norm"
-    assert resolve_mamba_memopt_mode(49152, 18, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
-    assert resolve_mamba_memopt_mode(49152, 22, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
+    assert resolve_mamba_memopt_mode(4096, 10, dev, vram_gib_override=140.0) == "full"
+    assert resolve_mamba_memopt_mode(16384, 10, dev, vram_gib_override=140.0) == "full"
+    # H200 (140 GiB) @ 49k: all 23 layers -> Mode A (recompute_conv_norm).
+    assert [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)] == [
+        "recompute_conv_norm"
+    ] * 23
+    # HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K override still splits Mode A / Mode B cleanly.
+    with env_pinned("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", "18"):
+        assert resolve_mamba_memopt_mode(49152, 17, dev, vram_gib_override=140.0) == "recompute_conv_norm"
+        assert resolve_mamba_memopt_mode(49152, 18, dev, vram_gib_override=140.0) == "recompute_proj_conv_norm"
     # H100 (80 GiB) @ 49k: all 23 Mode B.
     assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=80.0) == "recompute_proj_conv_norm"
     # B200 (180 GiB) @ 49k: all 23 layers -> Mode A (recompute_conv_norm).
     assert resolve_mamba_memopt_mode(49152, 22, dev, vram_gib_override=180.0) == "recompute_conv_norm"
     # Env override to 5 restores Mode A on last 5 layers on H200.
     monkeypatch.setenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", "5")
-    assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=141.0) == "recompute_conv_norm"
-    assert resolve_mamba_memopt_mode(49152, 4, dev, vram_gib_override=141.0) == "recompute_conv_norm"
-    assert resolve_mamba_memopt_mode(49152, 5, dev, vram_gib_override=141.0) == "recompute_proj_conv_norm"
-    # should_drop_mamba_scan: False in full or <=32k or B200; True on H200 >32k in non-full modes.
-    assert should_drop_mamba_scan(49152, "full", dev, vram_gib_override=141.0) is False
-    assert should_drop_mamba_scan(32768, "recompute_conv_norm", dev, vram_gib_override=141.0) is False
+    assert resolve_mamba_memopt_mode(49152, 0, dev, vram_gib_override=140.0) == "recompute_conv_norm"
+    assert resolve_mamba_memopt_mode(49152, 4, dev, vram_gib_override=140.0) == "recompute_conv_norm"
+    assert resolve_mamba_memopt_mode(49152, 5, dev, vram_gib_override=140.0) == "recompute_proj_conv_norm"
+
+    # should_drop_mamba_scan (rank_from_top=None backward compatibility): False in full or <=32k or B200; True on H200 >32k.
+    assert should_drop_mamba_scan(49152, "full", dev, vram_gib_override=140.0) is False
+    assert should_drop_mamba_scan(32768, "recompute_conv_norm", dev, vram_gib_override=140.0) is False
     assert should_drop_mamba_scan(49152, "recompute_conv_norm", dev, vram_gib_override=180.0) is False
-    assert should_drop_mamba_scan(49152, "recompute_conv_norm", dev, vram_gib_override=141.0) is True
-    assert should_drop_mamba_scan(49152, "recompute_proj_conv_norm", dev, vram_gib_override=141.0) is True
+    assert should_drop_mamba_scan(49152, "recompute_conv_norm", dev, vram_gib_override=140.0) is True
+    assert should_drop_mamba_scan(49152, "recompute_proj_conv_norm", dev, vram_gib_override=140.0) is True
+
+    # On 140 GiB H200 @ 49k with rank_from_top: keeps scan_3d (False) for rank_from_top < 10, drops (True) for >= 10.
+    assert [
+        should_drop_mamba_scan(49152, "recompute_conv_norm", dev, rank_from_top=r, vram_gib_override=140.0)
+        for r in range(23)
+    ] == [False] * 10 + [True] * 13
+
+    # On <135 GiB H100 @ 49k: 0 keep layers (drops all 23).
+    assert [
+        should_drop_mamba_scan(49152, "recompute_proj_conv_norm", dev, rank_from_top=r, vram_gib_override=80.0)
+        for r in range(23)
+    ] == [True] * 23
+
+    # HALO_NEMOTRON_MAMBA_KEEP_SCAN_LAYERS_49K tunes the keep count on >=135 GiB GPUs.
+    with env_pinned("HALO_NEMOTRON_MAMBA_KEEP_SCAN_LAYERS_49K", "4"):
+        assert [
+            should_drop_mamba_scan(49152, "recompute_conv_norm", dev, rank_from_top=r, vram_gib_override=140.0)
+            for r in range(23)
+        ] == [False] * 4 + [True] * 19
+
+    # Explicit HALO_NEMOTRON_MAMBA_DROP_SCAN override applies globally regardless of rank_from_top.
+    with env_pinned("HALO_NEMOTRON_MAMBA_DROP_SCAN", "1"):
+        assert should_drop_mamba_scan(49152, "recompute_conv_norm", dev, rank_from_top=0, vram_gib_override=140.0) is True
+        assert should_drop_mamba_scan(49152, "recompute_conv_norm", dev, rank_from_top=0, vram_gib_override=180.0) is True
+    with env_pinned("HALO_NEMOTRON_MAMBA_DROP_SCAN", "0"):
+        assert (
+            should_drop_mamba_scan(49152, "recompute_conv_norm", dev, rank_from_top=22, vram_gib_override=140.0) is False
+        )
+        assert (
+            should_drop_mamba_scan(49152, "recompute_proj_conv_norm", dev, rank_from_top=22, vram_gib_override=80.0)
+            is False
+        )
 
 
 def test_phase9_mamba_drop_scan_parity(monkeypatch):
     """Phase 9: Mamba ``drop_scan=True`` (Mode A-slim & Mode B-slim) matches ``drop_scan=False`` bit-for-bit on CPU
     for both ``_FusedMemOptMamba2`` and ``_FusedAddRMSNormMemOptMamba2`` with zero duplicate SSD state recomputes."""
-    from halo.kernels import nemotron_mamba_memopt as mm_mod
-
     B, S, H = 2, 8, 8
     heads, head_dim, groups, state_size = 2, 4, 1, 4
     d_inner = heads * head_dim
@@ -908,8 +961,6 @@ def test_phase9_mamba_drop_scan_parity(monkeypatch):
 
 def test_wave5f1_triton_fast_launch_cache_and_const_stripping(monkeypatch):
     """Wave 5F.1: ``fast_launch`` caches compiled handles, strips Triton ``== 1`` constants, and respects kill switch."""
-    from halo.kernels import triton_launch as tl_mod
-
     tl_mod.clear_triton_fast_launch_cache()
     tl_mod.reset_triton_fast_launch_hits()
 
@@ -986,9 +1037,6 @@ def test_wave5f1_triton_fast_launch_cache_and_const_stripping(monkeypatch):
 
 def test_wave5f1_fsdp_later_pre_forward_fast_check(monkeypatch):
     """Wave 5F.1: ``later_pre_forward`` skips ``_apply_to_tensors`` when inputs already match ``param_dtype``."""
-    from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
-
-    from halo.distributed import fsdp as fsdp_mod
 
     class _DummyGroup:
         def __init__(self):
@@ -1062,7 +1110,6 @@ def test_wave5f1_fsdp_later_pre_forward_fast_check(monkeypatch):
 @pytest.mark.parametrize("exclude_last_slot", [False, True])
 def test_wave5f1_balancing_callback_vectorized_parity(exclude_last_slot):
     """Wave 5F.1: vectorized ``BalancingBiasCallback`` matches scalar bias updates, live ``_run_counts``, and resume."""
-    from halo.callbacks.balancing import _DISCARD_SLOT_BIAS, BalancingBiasCallback
 
     class _FakeRouter(nn.Module):
         def __init__(self, width: int):
@@ -1117,18 +1164,6 @@ def test_wave5f1_balancing_callback_vectorized_parity(exclude_last_slot):
 def test_wave5f11_real_nemotron_model_fused_mamba_memopt_and_direct_gc(monkeypatch, caplog):
     """Wave 5F.1.1: real NemotronHForCausalLM strips num_items_in_batch, enters fused Add+RMSNorm+MemOptMamba2
     on both linear_attention layers, and executes direct fast-call without double-counting _GC_HITS."""
-    import logging
-
-    from transformers import NemotronHConfig, NemotronHForCausalLM
-
-    from halo.kernels import nemotron_mamba_memopt as mm_mod
-    from halo.models.families import nemotron_h as nemotron_h_mod
-    from halo.models.gradient_checkpointing import (
-        get_checkpoint_scope_hits,
-        reset_checkpoint_scope_hits,
-    )
-    from tests.common.models import TINY_NEMOTRON_H_CONFIG
-
     nemotron_h_mod.apply_nemotron_h_patches()
     torch.manual_seed(2026)
 
@@ -1237,8 +1272,6 @@ def test_wave5f11_real_nemotron_model_fused_mamba_memopt_and_direct_gc(monkeypat
 
 def test_wave5f2_ssd_bf16_states_and_gated_norm_v2_flags():
     """Wave 5F.2: verify BF16 SSD states and V2 gated norm default True with clean kill switches."""
-    from halo.kernels.nemotron_ssd import nemotron_gated_norm_bwd_v2_enabled, nemotron_ssd_bf16_states_enabled
-
     with (
         env_pinned("HALO_NEMOTRON_KERNELS", ""),
         env_pinned("HALO_NEMOTRON_SSD_BF16_STATES", ""),
@@ -1259,13 +1292,6 @@ def test_wave5f2_ssd_bf16_states_and_gated_norm_v2_flags():
 
 def test_wave5f3_defaults_and_cpu_helpers():
     """Wave 5F.3: verify defer_dw_up defaults False, sorted_inv_map CPU parity, FLCE 16-warp cfg, and direct scatter."""
-    import inspect
-
-    from halo.distributed.expert_parallel.families.nemotron_h import _NemotronAsyncMoERoutedAndShared
-    from halo.distributed.expert_parallel.moe_layer.grad_sync import _scatter_reduced_buffer
-    from halo.kernels.fused_linear_ce import _ce_triton_launch_cfg
-    from halo.kernels.moe_permute import gather_reduce_rows
-
     bwd_src = inspect.getsource(_NemotronAsyncMoERoutedAndShared.backward)
     assert 'env_flag("HALO_NEMOTRON_ASYNC_MOE_DEFER_DW_UP", False)' in bwd_src
 
@@ -1290,6 +1316,169 @@ def test_wave5f3_defaults_and_cpu_helpers():
     _scatter_reduced_buffer(None, flat.clone(), [p1, p2], divisor=1)
     torch.testing.assert_close(p1.grad, flat[: p1.numel()].view_as(p1).to(torch.bfloat16), atol=0.0, rtol=0.0)
     torch.testing.assert_close(p2.grad, flat[p1.numel() :].view_as(p2).to(torch.bfloat16), atol=0.0, rtol=0.0)
+
+
+def test_track_a_defer_wgrad_49k_window1_cadence_and_parity(monkeypatch):
+    """Track A: at 49k tokens, deferred expert wgrads allow all 23 layers (<=65536 tokens), flush every layer
+    ``rank >= 1`` immediately (``window_layers=1``), hold ``rank == 0`` until end-of-backward, and match
+    ``HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD=0`` gradients exactly."""
+    for var in (
+        "HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD",
+        "HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS",
+        "HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS",
+        "HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_SMALL",
+        "HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_LARGE",
+        "HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW",
+        "HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_SMALL",
+        "HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_MID",
+        "HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_LARGE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. Cadence & defaults: all 23 layers eligible at 49152 (and 65536), skipped at 65537; window_layers=1 at 49k.
+    nemotron_ep_mod.reset_nemotron_deferred_wgrad_hits()
+    dp_calls: list[int] = []
+    monkeypatch.setattr(nemotron_ep_mod, "launch_pending_dp_average_grads", lambda: dp_calls.append(1))
+
+    lks = [5000 + i for i in range(23)]
+    for i, lk in enumerate(lks):
+        assert nemotron_ep_mod._register_defer_wgrad_layer_forward(lk) == i
+
+    assert [nemotron_ep_mod._should_defer_wgrad_layer(lk, 49152) for lk in reversed(lks)] == [True] * 23
+    assert nemotron_ep_mod._should_defer_wgrad_layer(lks[0], 65536) is True
+    assert nemotron_ep_mod._should_defer_wgrad_layer(lks[0], 65537) is False
+
+    offs1 = torch.tensor([1], dtype=torch.int32)
+    flushed_ranks: list[int] = []
+    for rank in reversed(range(23)):
+        w_l = torch.nn.Parameter(torch.randn(1, 2, 2))
+        nemotron_ep_mod._enqueue_deferred_wgrad(
+            w_l,
+            torch.ones((1, 2), dtype=torch.float32),
+            torch.ones((1, 2), dtype=torch.float32),
+            offs1,
+            torch.float32,
+            kind="down",
+        )
+        n_flushed = nemotron_ep_mod._maybe_flush_deferred_wgrad_window(layer_key=lks[rank], n_tokens=49152)
+        if n_flushed > 0:
+            assert n_flushed == 1
+            flushed_ranks.append(rank)
+    assert flushed_ranks == list(reversed(range(1, 23)))
+    assert dp_calls == [], "mid-backward window flush must never launch DP collectives"
+    assert nemotron_ep_mod.get_nemotron_deferred_wgrad_hits()["window_flushes"] == 22
+    # Only rank 0 remains queued until end-of-backward flush.
+    assert nemotron_ep_mod.flush_deferred_expert_wgrads() == 1
+    assert dp_calls == [1]
+    assert nemotron_ep_mod._DEFERRED_WGRAD_QUEUED_BYTES == 0
+
+    # 2. End-to-end exact gradient parity: window_layers=1 deferred wgrad vs HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD=0.
+    class _NoopEvt:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def current_stream_wait(self, release_handle: bool = False):
+            pass
+
+    class _SimpleCPUBackend:
+        _is_legacy_v1 = False
+        supports_async_overlap = True
+        accepts_row_strided = False
+
+        def __init__(self, num_local: int):
+            self.num_local = num_local
+
+        def dispatch_forward_async(self, x, topk_idx, topk_weights):
+            counts = tuple(int((topk_idx == e).sum().item()) for e in range(self.num_local))
+            return x.clone(), topk_idx.clone(), topk_weights.clone(), {"n": x.shape[0]}, counts, _NoopEvt()
+
+        def combine_forward_async(self, x, topk_weights, handle):
+            return x.clone(), _NoopEvt()
+
+        def combine_backward_async(self, grad_out, handle):
+            return grad_out.clone(), _NoopEvt()
+
+        def dispatch_backward_async(self, grad_x, grad_w, handle):
+            return grad_x.clone(), (grad_w.clone() if grad_w is not None else None), _NoopEvt()
+
+    torch.manual_seed(2027)
+    n_layers, num_local, n_tok, h_dim, m_dim, top_k = 3, 2, 8, 8, 12, 2
+    x_init = torch.randn(n_tok, h_dim, dtype=torch.float32)
+    grad_out = torch.randn(n_tok, h_dim, dtype=torch.float32)
+    layer_specs = []
+    for _ in range(n_layers):
+        experts = torch.randint(0, num_local, (n_tok, top_k), dtype=torch.long)
+        raw_w = torch.sigmoid(torch.randn(n_tok, top_k, dtype=torch.float32))
+        weights = raw_w / raw_w.sum(dim=-1, keepdim=True)
+        layer_specs.append(
+            (
+                experts,
+                weights,
+                torch.randn(num_local, h_dim, m_dim, dtype=torch.float32) * 0.1,
+                torch.randn(num_local, m_dim, h_dim, dtype=torch.float32) * 0.1,
+                torch.randn(m_dim, h_dim, dtype=torch.float32) * 0.1,
+                torch.randn(h_dim, m_dim, dtype=torch.float32) * 0.1,
+            )
+        )
+
+    def _run_stack(*, defer_enabled: bool):
+        nemotron_ep_mod.reset_nemotron_deferred_wgrad_hits()
+        x = x_init.clone().requires_grad_(True)
+        params = [
+            (
+                w.clone().requires_grad_(True),
+                nn.Parameter(up.clone()),
+                nn.Parameter(dn.clone()),
+                nn.Parameter(su.clone()),
+                nn.Parameter(sd.clone()),
+            )
+            for _, w, up, dn, su, sd in layer_specs
+        ]
+        with (
+            env_pinned("HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD", "1" if defer_enabled else "0"),
+            env_pinned("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW", "1"),
+            nemotron_ep_mod.nemotron_deferred_wgrad_scope(),
+        ):
+            h = x
+            for i, (experts, *_rest) in enumerate(layer_specs):
+                w, up, dn, su, sd = params[i]
+                h = nemotron_ep_mod._NemotronAsyncMoERoutedAndShared.apply(
+                    h,
+                    experts,
+                    w,
+                    up,
+                    dn,
+                    su,
+                    sd,
+                    _SimpleCPUBackend(num_local),
+                    num_local,
+                    torch.float32,
+                    0,
+                    False,
+                    6000 + i,
+                    False,
+                    False,
+                )
+            h.backward(grad_out)
+        return h.detach(), x.grad.detach(), params, nemotron_ep_mod.get_nemotron_deferred_wgrad_hits()
+
+    out_off, dx_off, params_off, hits_off = _run_stack(defer_enabled=False)
+    out_on, dx_on, params_on, hits_on = _run_stack(defer_enabled=True)
+
+    assert hits_off["enqueued_down"] == 0 and hits_off["enqueued_up"] == 0 and hits_off["window_flushes"] == 0
+    assert hits_on["enqueued_down"] == n_layers and hits_on["enqueued_up"] == n_layers
+    assert hits_on["window_flushes"] == n_layers - 1  # ranks 2 and 1 flushed immediately; rank 0 held to tail
+    assert hits_on["flushed"] == 2 * n_layers
+
+    torch.testing.assert_close(out_on, out_off, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(dx_on, dx_off, atol=0.0, rtol=0.0)
+    for i in range(n_layers):
+        for p_on, p_off in zip(params_on[i], params_off[i], strict=True):
+            assert p_on.grad is not None and p_off.grad is not None
+            torch.testing.assert_close(p_on.grad, p_off.grad, atol=0.0, rtol=0.0)
 
 
 if __name__ == "__main__":

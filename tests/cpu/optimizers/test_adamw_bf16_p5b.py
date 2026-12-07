@@ -1,5 +1,8 @@
 """Wave 5B tests for AdamWBF16 deferred per-parameter pre-scaling and launch tuning knobs."""
 
+import ast
+import inspect
+
 import pytest
 import torch
 import torch.nn as nn
@@ -242,6 +245,43 @@ def test_launch_fused_selects_prescale_kernel_from_hparams_rows(monkeypatch):
     u9 = [_fused_update(p, "w", st, group, pre_scale=0.125)]
     _launch_fused(u9, *_launch_tables(u9), None, None, 1)
     assert seen[-1] == "prescale"
+
+
+def test_prescale_kernel_hoists_one_minus_beta_and_leaves_plain_kernel_unchanged():
+    """``_adam_bf16_sr_prescale_kernel`` hoists loop-invariant ``one_minus_beta1``/``one_minus_beta2`` loads above
+    ``for block in range(first_block, end_block):`` while ``_adam_bf16_sr_kernel`` keeps them in-loop for PTX parity."""
+
+    def _assigned_before_and_in_block_loop(jit_fn) -> tuple[set[str], set[str]]:
+        tree = ast.parse(inspect.getsource(jit_fn.fn))
+        func = tree.body[0]
+        assert isinstance(func, ast.FunctionDef)
+        before: set[str] = set()
+        in_loop: set[str] = set()
+        seen_loop = False
+        for stmt in func.body:
+            if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name) and stmt.target.id == "block":
+                seen_loop = True
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.Assign):
+                        for tgt in node.targets:
+                            if isinstance(tgt, ast.Name):
+                                in_loop.add(tgt.id)
+            elif not seen_loop:
+                for node in ast.walk(stmt):
+                    if isinstance(node, ast.Assign):
+                        for tgt in node.targets:
+                            if isinstance(tgt, ast.Name):
+                                before.add(tgt.id)
+        assert seen_loop, "expected block loop in kernel"
+        return before, in_loop
+
+    prescale_before, prescale_in_loop = _assigned_before_and_in_block_loop(adamw_bf16._adam_bf16_sr_prescale_kernel)
+    assert {"one_minus_beta1", "one_minus_beta2"} <= prescale_before
+    assert not ({"one_minus_beta1", "one_minus_beta2"} & prescale_in_loop)
+
+    plain_before, plain_in_loop = _assigned_before_and_in_block_loop(adamw_bf16._adam_bf16_sr_kernel)
+    assert not ({"one_minus_beta1", "one_minus_beta2"} & plain_before)
+    assert {"one_minus_beta1", "one_minus_beta2"} <= plain_in_loop
 
 
 if __name__ == "__main__":

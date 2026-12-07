@@ -48,7 +48,7 @@ from halo.models.introspection.module_tree import (
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR, fp32_pinned_names
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.mtp.head import find_mtp_head
-from halo.runtime.collectives import nccl_safe_broadcast
+from halo.runtime.collectives import collective_side_stream, nccl_safe_broadcast
 from halo.runtime.dtensor import to_local
 from halo.runtime.ranks import is_global_main_process
 
@@ -411,7 +411,46 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     last.register_forward_hook(last_post_forward)
 
 
-def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
+_WORLD_GLOO_GROUP_CACHE: tuple[int, dist.ProcessGroup | None] | None = None
+
+
+def _get_world_gloo_group() -> dist.ProcessGroup | None:
+    """COLLECTIVE (world). Return a cached CPU Gloo group spanning the full world when the default group is NCCL,
+    so small host-metadata all-reduces (e.g. multimodal grad-presence bitmasks) never stall or drain CUDA streams."""
+    global _WORLD_GLOO_GROUP_CACHE
+    if not env_flag("HALO_FSDP_GLOO_GRAD_AGREE", True):
+        return None
+    if not (dist.is_initialized() and dist.get_world_size() > 1):
+        return None
+    if dist.get_backend() != dist.Backend.NCCL:
+        return None
+    default_pg = dist.distributed_c10d._get_default_group()
+    pg_key = id(default_pg)
+    if _WORLD_GLOO_GROUP_CACHE is not None and _WORLD_GLOO_GROUP_CACHE[0] == pg_key:
+        return _WORLD_GLOO_GROUP_CACHE[1]
+    try:
+        gloo_pg = dist.new_group(backend="gloo")
+    except Exception:
+        gloo_pg = None
+    _WORLD_GLOO_GROUP_CACHE = (pg_key, gloo_pg)
+    return gloo_pg
+
+
+def _can_use_world_gloo_for_group(group: FSDPParamGroup) -> bool:
+    """True when ``group``'s reduce spans the entire world on 1D FSDP so a world Gloo MAX all-reduce is exact."""
+    if not (isinstance(group.mesh_info, FSDPMeshInfo) and not isinstance(group.mesh_info, DDPMeshInfo)):
+        return False
+    if not (dist.is_initialized() and dist.get_world_size() > 1):
+        return False
+    rs_pg = getattr(group, "_reduce_scatter_process_group", None)
+    return rs_pg is not None and rs_pg.size() == dist.get_world_size()
+
+
+def _agree_unsharded_grad_presence(
+    group: FSDPParamGroup,
+    *,
+    gloo_group: dist.ProcessGroup | None = None,
+) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
     gradient; what no rank reached keeps ``grad is None``, so a text-only run never writes its tower."""
@@ -422,13 +461,45 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
         fsdp_param.unsharded_param.grad is not None or fsdp_param.unsharded_accumulated_grad is not None
         for fsdp_param in trainable
     ]
-    present = torch.tensor(local, dtype=torch.uint8, device=group.device)
-    # MAX along the shard dim, then along the replicate dim, is the MAX over every rank of an HSDP mesh.
-    if isinstance(group.mesh_info, FSDPMeshInfo):
-        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
-    if isinstance(group.mesh_info, DDPMeshInfo):
-        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
-    for fsdp_param, here, anywhere in zip(trainable, local, present.tolist(), strict=True):
+    if gloo_group is not None:
+        present = torch.tensor(local, dtype=torch.uint8)
+        dist.all_reduce(present, op=dist.ReduceOp.MAX, group=gloo_group)
+        anywhere_list = present.tolist()
+    elif getattr(group.device, "type", None) == "cuda":
+        n = len(local)
+        host_buf = getattr(group, "_halo_grad_agree_pinned", None)
+        if host_buf is None or host_buf.numel() < n:
+            host_buf = torch.empty(n, dtype=torch.uint8, pin_memory=True)
+            group._halo_grad_agree_pinned = host_buf
+        host_view = host_buf[:n]
+        host_view.copy_(torch.tensor(local, dtype=torch.uint8))
+        side_stream = collective_side_stream()
+        if side_stream is not None:
+            with torch.cuda.stream(side_stream):
+                present = host_view.to(group.device, non_blocking=True)
+                if isinstance(group.mesh_info, FSDPMeshInfo):
+                    dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
+                if isinstance(group.mesh_info, DDPMeshInfo):
+                    dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
+                host_view.copy_(present, non_blocking=True)
+            side_stream.synchronize()
+            anywhere_list = host_view.tolist()
+        else:
+            present = host_view.to(group.device, non_blocking=True)
+            if isinstance(group.mesh_info, FSDPMeshInfo):
+                dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
+            if isinstance(group.mesh_info, DDPMeshInfo):
+                dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
+            anywhere_list = present.tolist()
+    else:
+        present = torch.tensor(local, dtype=torch.uint8, device=group.device)
+        # MAX along the shard dim, then along the replicate dim, is the MAX over every rank of an HSDP mesh.
+        if isinstance(group.mesh_info, FSDPMeshInfo):
+            dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
+        if isinstance(group.mesh_info, DDPMeshInfo):
+            dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
+        anywhere_list = present.tolist()
+    for fsdp_param, here, anywhere in zip(trainable, local, anywhere_list, strict=True):
         if anywhere and not here:
             fsdp_param.unsharded_param.grad = torch.zeros_like(fsdp_param.unsharded_param)
     # The reduce takes one dtype, and an earlier microstep moved its parameters' gradients to the reduce dtype.
@@ -443,13 +514,14 @@ def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     group = module._get_fsdp_state()._fsdp_param_group if isinstance(module, FSDPModule) else None
     if group is None:
         return
+    gloo_group = _get_world_gloo_group() if _can_use_world_gloo_for_group(group) else None
     post_backward = group.post_backward
 
     def agreeing_post_backward(*unused) -> None:
         # Both flags are rank-uniform, so every rank enters together: a backward leaves a group resharded or, held
         # gathered, still gathered everywhere, and an accumulating one reduces nothing yet.
         if group.reduce_grads and group.is_unsharded:
-            _agree_unsharded_grad_presence(group)
+            _agree_unsharded_grad_presence(group, gloo_group=gloo_group)
         post_backward(*unused)
 
     group.post_backward = agreeing_post_backward
@@ -1127,8 +1199,11 @@ def apply_fsdp2_per_layer(
             _install_async_reduce_scatter(group)
 
     if config_declares_multimodality(getattr(model, "config", None)):
-        for module in {embed_backbone, model}:
-            _agree_grad_presence_before_reducing(module)
+        seen_agree: set[int] = set()
+        for module in (embed_backbone, model):
+            if id(module) not in seen_agree:
+                seen_agree.add(id(module))
+                _agree_grad_presence_before_reducing(module)
     return sharded
 
 

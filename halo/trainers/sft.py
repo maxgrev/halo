@@ -23,7 +23,11 @@ from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV,
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
-from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.distributed_trainer import (
+    ALL_ONES_MASK_VERSION_ATTR,
+    CPU_MASK_SUM_VERSION_ATTR,
+    DistributedTrainerMixin,
+)
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -93,7 +97,19 @@ def _record_loss_metrics(
     # The whole batch on every rank, padding-free rows by their length: the flush divides the world sum by the ranks
     # sharing a batch. Only train advances the run's counter; eval contributes a structural zero.
     attention_mask = inputs.get("attention_mask")
-    attended = attention_mask.sum() if attention_mask is not None else inputs["input_ids"].numel()
+    if attention_mask is not None:
+        if not attention_mask.is_inference():
+            cpu_sum = getattr(attention_mask, CPU_MASK_SUM_VERSION_ATTR, None)
+            if cpu_sum is not None and cpu_sum[0] == attention_mask._version:
+                attended = cpu_sum[1]
+            elif getattr(attention_mask, ALL_ONES_MASK_VERSION_ATTR, None) == attention_mask._version:
+                attended = attention_mask.numel()
+            else:
+                attended = attention_mask.sum()
+        else:
+            attended = attention_mask.sum()
+    else:
+        attended = inputs["input_ids"].numel()
     metrics.sum("attended_tokens", attended * int(training))
 
     aux_loss = getattr(outputs, "aux_loss", None)

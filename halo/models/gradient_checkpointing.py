@@ -21,6 +21,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, ep_dispatch_capacity
 from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
+from halo.distributed.fsdp import _get_world_gloo_group
 from halo.env import env_flag, env_float, env_int
 from halo.kernels.fused_lora import (
     fused_lora_enabled,
@@ -918,6 +919,19 @@ class _DenseBudgetState:
         )
 
 
+def _sync_fsdp_budget_max(num_tokens: int, alloc_now: int, device: torch.device) -> tuple[int, int]:
+    """COLLECTIVE (world). Synchronize Layer-0 ``[num_tokens, alloc_now]`` MAX across FSDP ranks over the cached
+    CPU Gloo group on CUDA so this 2-int metadata sync never stalls the CUDA stream or blocks FSDP AllGathers."""
+    gloo_pg = _get_world_gloo_group() if device.type == "cuda" else None
+    if gloo_pg is not None:
+        sync_vec = torch.tensor([num_tokens, alloc_now], device="cpu", dtype=torch.int64)
+        dist.all_reduce(sync_vec, op=dist.ReduceOp.MAX, group=gloo_pg)
+    else:
+        sync_vec = torch.tensor([num_tokens, alloc_now], device=device, dtype=torch.int64)
+        dist.all_reduce(sync_vec, op=dist.ReduceOp.MAX)
+    return int(sync_vec[0].item()), int(sync_vec[1].item())
+
+
 def _make_dense_budget_checkpoint_func(
     inner: Callable,
     *,
@@ -951,10 +965,7 @@ def _make_dense_budget_checkpoint_func(
                         total_vram = _device_total_vram_bytes(hs.device)
                         alloc_now = int(torch.cuda.memory_allocated(hs.device))
                         if state.is_fsdp and dist.is_initialized() and dist.get_world_size() > 1:
-                            sync_vec = torch.tensor([num_tokens, alloc_now], device=hs.device, dtype=torch.int64)
-                            dist.all_reduce(sync_vec, op=dist.ReduceOp.MAX)
-                            num_tokens = int(sync_vec[0].item())
-                            alloc_now = int(sync_vec[1].item())
+                            num_tokens, alloc_now = _sync_fsdp_budget_max(num_tokens, alloc_now, hs.device)
                         max_override = env_int("HALO_DENSE_GC_MAX_DIRECT_LAYERS", -1)
                         k_full, k_mlp, save_xdrop = compute_dense_layer_budget(
                             state.num_layers,

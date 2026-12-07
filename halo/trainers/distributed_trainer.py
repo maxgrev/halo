@@ -26,6 +26,7 @@ from halo.distributed.parallelism_rules import (
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
 from halo.env import env_flag
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
     trl_reapplication_config,
@@ -117,6 +118,12 @@ logger = logging.getLogger(__name__)
 MEMORY_MARGIN_WARN_RATIO = 0.92
 # Must match halo.models.families.nemotron_h.ALL_ONES_MASK_VERSION_ATTR without eagerly importing model-family patches.
 ALL_ONES_MASK_VERSION_ATTR = "_halo_all_ones_version"
+# Version-checked CPU metadata stamped onto CUDA-transferred batch tensors to avoid per-step GPU metric kernels/syncs.
+CPU_MASK_SUM_VERSION_ATTR = "_halo_cpu_mask_sum"
+CPU_UNMASKED_COUNT_VERSION_ATTR = "_halo_cpu_unmasked_count"
+CPU_CU_SEQLENS_VERSION_ATTR = "_halo_cpu_cu_seqlens"
+_MAX_CPU_PRECOUNT_NUMEL = 1_048_576
+_MAX_CPU_CU_SEQLENS_NUMEL = 4096
 _STAMPING_LOADER_CLASSES: dict[type, type] = {}
 
 
@@ -130,26 +137,143 @@ def _is_cpu_all_ones_2d_mask(mask: Any) -> bool:
     )
 
 
-def _stamp_all_ones_mask(batch: Any, mask_shape: tuple[int, ...] | None, mask_dtype: torch.dtype | None) -> None:
+def _all_cpu_tensors_pinned(obj: Any) -> bool:
+    """True when ``obj`` contains at least one CPU tensor and every CPU tensor in it is page-locked (pinned)."""
+    found_cpu = False
+
+    def _walk(item: Any) -> bool:
+        nonlocal found_cpu
+        if isinstance(item, torch.Tensor):
+            if item.device.type == "cpu":
+                found_cpu = True
+                return item.is_pinned()
+            return True
+        if isinstance(item, Mapping):
+            return all(_walk(v) for v in item.values())
+        if isinstance(item, (list, tuple)):
+            return all(_walk(v) for v in item)
+        return True
+
+    return _walk(obj) and found_cpu
+
+
+def _extract_batch_cpu_stamps(batch: Any, *, include_metric_counts: bool) -> dict[str, Any] | None:
+    """Inspect a CPU batch before device transfer and capture version-checked metadata (all-ones mask, mask sum,
+    unmasked label count, small 1D ``cu_seq_lens_q``) so CUDA training steps avoid GPU metric kernels and D2H syncs."""
     if not isinstance(batch, Mapping):
-        return
-    gpu_mask = batch.get("attention_mask")
-    if (
-        isinstance(gpu_mask, torch.Tensor)
-        and not gpu_mask.is_inference()
-        and tuple(gpu_mask.shape) == mask_shape
-        and gpu_mask.dtype == mask_dtype
+        return None
+    stamps: dict[str, Any] = {}
+    mask = batch.get("attention_mask")
+    if isinstance(mask, torch.Tensor) and mask.device.type == "cpu" and mask.ndim == 2 and mask.numel() > 0:
+        if (
+            include_metric_counts
+            and mask.numel() <= _MAX_CPU_PRECOUNT_NUMEL
+            and not mask.is_floating_point()
+            and not mask.is_complex()
+        ):
+            mask_sum = int(mask.sum())
+            stamps["mask_sum"] = (tuple(mask.shape), mask.dtype, mask_sum)
+            if mask_sum == mask.numel() and (mask.dtype == torch.bool or bool((mask == 1).all())):
+                stamps["all_ones"] = (tuple(mask.shape), mask.dtype)
+        elif _is_cpu_all_ones_2d_mask(mask):
+            stamps["all_ones"] = (tuple(mask.shape), mask.dtype)
+    elif (
+        isinstance(mask, torch.Tensor)
+        and mask.ndim == 2
+        and mask.numel() > 0
+        and not mask.is_inference()
     ):
-        setattr(gpu_mask, ALL_ONES_MASK_VERSION_ATTR, gpu_mask._version)
+        if getattr(mask, ALL_ONES_MASK_VERSION_ATTR, None) == mask._version:
+            stamps["all_ones"] = (tuple(mask.shape), mask.dtype)
+        existing_sum = getattr(mask, CPU_MASK_SUM_VERSION_ATTR, None)
+        if existing_sum is not None and existing_sum[0] == mask._version:
+            stamps["mask_sum"] = (tuple(mask.shape), mask.dtype, existing_sum[1])
+
+    if include_metric_counts:
+        input_ids = batch.get("input_ids")
+        labels = batch.get("labels")
+        if (
+            isinstance(labels, torch.Tensor)
+            and isinstance(input_ids, torch.Tensor)
+            and labels.shape == input_ids.shape
+            and labels.numel() <= _MAX_CPU_PRECOUNT_NUMEL
+        ):
+            if labels.device.type == "cpu":
+                stamps["unmasked_count"] = (
+                    tuple(labels.shape),
+                    labels.dtype,
+                    int((labels != LABEL_IGNORE_INDEX).sum()),
+                )
+            elif not labels.is_inference():
+                existing_unmasked = getattr(labels, CPU_UNMASKED_COUNT_VERSION_ATTR, None)
+                if existing_unmasked is not None and existing_unmasked[0] == labels._version:
+                    stamps["unmasked_count"] = (tuple(labels.shape), labels.dtype, existing_unmasked[1])
+
+        cu_seq_lens = batch.get("cu_seq_lens_q")
+        if isinstance(cu_seq_lens, torch.Tensor) and cu_seq_lens.ndim == 1 and 0 < cu_seq_lens.numel() <= _MAX_CPU_CU_SEQLENS_NUMEL:
+            if cu_seq_lens.device.type == "cpu":
+                stamps["cu_seq_lens_q"] = (
+                    tuple(cu_seq_lens.shape),
+                    cu_seq_lens.dtype,
+                    cu_seq_lens.detach().clone(),
+                )
+            elif not cu_seq_lens.is_inference():
+                existing_cu = getattr(cu_seq_lens, CPU_CU_SEQLENS_VERSION_ATTR, None)
+                if existing_cu is not None and existing_cu[0] == cu_seq_lens._version:
+                    stamps["cu_seq_lens_q"] = (tuple(cu_seq_lens.shape), cu_seq_lens.dtype, existing_cu[1])
+
+    return stamps or None
+
+
+def _apply_batch_cpu_stamps(batch: Any, stamps: dict[str, Any] | None) -> None:
+    if not stamps or not isinstance(batch, Mapping):
+        return
+    all_ones = stamps.get("all_ones")
+    mask_sum = stamps.get("mask_sum")
+    if all_ones is not None or mask_sum is not None:
+        gpu_mask = batch.get("attention_mask")
+        if isinstance(gpu_mask, torch.Tensor) and not gpu_mask.is_inference():
+            if all_ones is not None and tuple(gpu_mask.shape) == all_ones[0] and gpu_mask.dtype == all_ones[1]:
+                setattr(gpu_mask, ALL_ONES_MASK_VERSION_ATTR, gpu_mask._version)
+            if mask_sum is not None and tuple(gpu_mask.shape) == mask_sum[0] and gpu_mask.dtype == mask_sum[1]:
+                setattr(gpu_mask, CPU_MASK_SUM_VERSION_ATTR, (gpu_mask._version, mask_sum[2]))
+
+    unmasked = stamps.get("unmasked_count")
+    if unmasked is not None:
+        gpu_labels = batch.get("labels")
+        if (
+            isinstance(gpu_labels, torch.Tensor)
+            and not gpu_labels.is_inference()
+            and tuple(gpu_labels.shape) == unmasked[0]
+            and gpu_labels.dtype == unmasked[1]
+        ):
+            setattr(gpu_labels, CPU_UNMASKED_COUNT_VERSION_ATTR, (gpu_labels._version, unmasked[2]))
+
+    cu_stamp = stamps.get("cu_seq_lens_q")
+    if cu_stamp is not None:
+        gpu_cu = batch.get("cu_seq_lens_q")
+        if (
+            isinstance(gpu_cu, torch.Tensor)
+            and not gpu_cu.is_inference()
+            and tuple(gpu_cu.shape) == cu_stamp[0]
+            and gpu_cu.dtype == cu_stamp[1]
+        ):
+            setattr(gpu_cu, CPU_CU_SEQLENS_VERSION_ATTR, (gpu_cu._version, cu_stamp[2]))
+
+
+def _stamp_all_ones_mask(batch: Any, mask_shape: tuple[int, ...] | None, mask_dtype: torch.dtype | None) -> None:
+    if mask_shape is None or mask_dtype is None:
+        return
+    _apply_batch_cpu_stamps(batch, {"all_ones": (mask_shape, mask_dtype)})
 
 
 def _wrap_dataloader_stamp_all_ones_mask(loader: Any) -> Any:
-    """Wrap an accelerate ``DataLoaderShard`` so 2D CPU ``attention_mask`` tensors are checked for all-ones on CPU
-    right before ``send_to_device`` and stamped with ``ALL_ONES_MASK_VERSION_ATTR`` on the transferred GPU tensor.
-
-    Accelerate's ``DataLoaderShard`` moves batches to CUDA inside ``__iter__`` before ``Trainer._prepare_inputs``
-    runs, so without this wrapper ``_prepare_inputs`` only sees already-on-CUDA masks and cannot avoid the per-step
-    GPU-to-CPU sync in ``_maybe_fast_mask``."""
+    """Wrap an accelerate ``DataLoaderShard`` so CPU batches are inspected right before ``send_to_device``:
+    - Stamps ``ALL_ONES_MASK_VERSION_ATTR`` on all-ones 2D ``attention_mask`` tensors (avoiding GPU-to-CPU sync in
+      ``_maybe_fast_mask``).
+    - On CUDA transfers, stamps version-checked CPU token counts (``attention_mask`` sum, ``labels`` unmasked count)
+      and small 1D ``cu_seq_lens_q`` copies (avoiding per-step GPU metric kernels and D2H syncs).
+    - Uses ``non_blocking=True`` when transferring page-locked (pinned) CPU tensors to CUDA."""
     if not env_flag("HALO_CPU_PRECHECK_ATTENTION_MASK", True):
         return loader
     if getattr(loader, "_halo_stamps_all_ones_mask", False):
@@ -171,22 +295,19 @@ def _wrap_dataloader_stamp_all_ones_mask(loader: Any) -> Any:
                 if target_device is None or not env_flag("HALO_CPU_PRECHECK_ATTENTION_MASK", True):
                     yield from super().__iter__()
                     return
-                non_blocking = getattr(self, "non_blocking", False)
+                target_is_cuda = isinstance(target_device, torch.device) and target_device.type == "cuda"
+                if not target_is_cuda and isinstance(target_device, str):
+                    target_is_cuda = target_device.startswith("cuda")
+                base_non_blocking = getattr(self, "non_blocking", False)
+                allow_pinned_async = target_is_cuda and env_flag("HALO_NON_BLOCKING_H2D", True)
                 self.device = None
                 try:
                     for batch in super().__iter__():
-                        all_ones = False
-                        mask_shape: tuple[int, ...] | None = None
-                        mask_dtype: torch.dtype | None = None
-                        if isinstance(batch, Mapping):
-                            mask = batch.get("attention_mask")
-                            if _is_cpu_all_ones_2d_mask(mask):
-                                all_ones = True
-                                mask_shape = tuple(mask.shape)
-                                mask_dtype = mask.dtype
+                        stamps = _extract_batch_cpu_stamps(batch, include_metric_counts=target_is_cuda)
+                        non_blocking = base_non_blocking or (allow_pinned_async and _all_cpu_tensors_pinned(batch))
                         batch = send_to_device(batch, target_device, non_blocking=non_blocking)
-                        if all_ones:
-                            _stamp_all_ones_mask(batch, mask_shape, mask_dtype)
+                        if stamps is not None:
+                            _apply_batch_cpu_stamps(batch, stamps)
                         yield batch
                 finally:
                     self.device = target_device
@@ -393,6 +514,7 @@ class DistributedTrainerMixin(
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._param_id_caches = {}
+        self._param_dicts_cache = {}
         self._window_modules = []
         self._window_end_armed = True
         self._warned_empty_labels = False
@@ -626,6 +748,9 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
+        self._param_dicts_cache.clear()
+        self._fsdp_full_group_cache = None
+        self._deferred_params_cache = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         self._install_dense_adaptive_gradient_checkpointing()
@@ -756,29 +881,16 @@ class DistributedTrainerMixin(
         return _wrap_dataloader_stamp_all_ones_mask(super().get_eval_dataloader(eval_dataset=eval_dataset))
 
     def _prepare_inputs(self, inputs):
-        """Pre-check 2D CPU ``attention_mask`` before device transfer (or preserve an existing stamp from
-        ``_wrap_dataloader_stamp_all_ones_mask``) and stamp the prepared tensor when all ones, avoiding a per-forward
-        GPU-to-CPU sync in models that check ``ALL_ONES_MASK_VERSION_ATTR``."""
-        all_ones_mask = False
-        mask_shape: tuple[int, ...] | None = None
-        mask_dtype: torch.dtype | None = None
+        """Pre-check 2D CPU ``attention_mask`` (and on CUDA transfers, token counts and small ``cu_seq_lens_q``)
+        before device transfer, preserving stamps from ``_wrap_dataloader_stamp_all_ones_mask``."""
+        stamps = None
         if env_flag("HALO_CPU_PRECHECK_ATTENTION_MASK", True) and isinstance(inputs, Mapping):
-            mask = inputs.get("attention_mask")
-            if (
-                isinstance(mask, torch.Tensor)
-                and mask.ndim == 2
-                and mask.numel() > 0
-                and (
-                    (not mask.is_inference() and getattr(mask, ALL_ONES_MASK_VERSION_ATTR, None) == mask._version)
-                    or _is_cpu_all_ones_2d_mask(mask)
-                )
-            ):
-                all_ones_mask = True
-                mask_shape = tuple(mask.shape)
-                mask_dtype = mask.dtype
+            target_dev = getattr(self.args, "device", None)
+            target_is_cuda = isinstance(target_dev, torch.device) and target_dev.type == "cuda"
+            stamps = _extract_batch_cpu_stamps(inputs, include_metric_counts=target_is_cuda)
         prepared = super()._prepare_inputs(inputs)
-        if all_ones_mask:
-            _stamp_all_ones_mask(prepared, mask_shape, mask_dtype)
+        if stamps is not None:
+            _apply_batch_cpu_stamps(prepared, stamps)
         return prepared
 
     def _prefetch_ep_capacity_scope(self, inputs: Any) -> None:
@@ -904,6 +1016,10 @@ class DistributedTrainerMixin(
 
     def prediction_step(self, model, inputs, prediction_loss_only=True, ignore_keys=None):
         """Under PP the eval step must run through the schedule (no rank holds the whole model)."""
+        if model is not None:
+            model._halo_train_mode_clean = False
+        if self.model is not None and self.model is not model:
+            self.model._halo_train_mode_clean = False
         if self._pp_runner is not None:
             return self._pp_prediction_step(inputs, prediction_loss_only)
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)
@@ -932,32 +1048,76 @@ class DistributedTrainerMixin(
         self._install_nonfinite_step_skip()
         self._register_fsdp2_post_step_prefetch_hook()
         self._install_fast_zero_grad()
+        self._install_fast_model_train()
         return self.optimizer
 
+    def _install_fast_model_train(self) -> None:
+        """Short-circuit redundant per-microbatch ``model.train(True)`` recursive module-tree walks when the model is
+        already cleanly in training mode. Any ``model.eval()`` / ``model.train(False)`` or external mutation of
+        ``model.training`` clears the flag so the next ``model.train(True)`` performs a full walk."""
+        if not env_flag("HALO_FAST_MODEL_TRAIN", True):
+            return
+        model = self.model
+        if model is None or getattr(model, "_halo_fast_model_train_installed", False):
+            return
+        orig_train = model.train
+        model._halo_train_mode_clean = False
+
+        def _fast_train(mode: bool = True):
+            if mode is True and getattr(model, "_halo_train_mode_clean", False) and model.training:
+                return model
+            res = orig_train(mode)
+            model._halo_train_mode_clean = bool(mode)
+            return res
+
+        model.train = _fast_train  # type: ignore[method-assign]
+        model._halo_fast_model_train_installed = True
+
     def _install_fast_zero_grad(self) -> None:
-        """Cache the flat parameter tuple on frozen-base / PEFT models so per-step ``model.zero_grad()`` avoids
-        recursively walking thousands of ``nn.Module`` dicts in Python."""
+        """Cache flat parameter access so per-step ``model.zero_grad()`` avoids recursively walking thousands of
+        ``nn.Module`` dicts in Python. Uses live module ``_parameters`` dicts when FSDP2 may swap parameter objects."""
         if not env_flag("HALO_FAST_ZERO_GRAD", True):
             return
         model = self.model
         if model is None or getattr(model, "_halo_fast_zero_grad_installed", False):
             return
-        all_params = tuple(model.parameters())
-        if not all_params or all(p.requires_grad for p in all_params):
-            return
+        if not self._fsdp_wrapped:
+            all_params = tuple(model.parameters())
+            if not all_params:
+                return
 
-        def _fast_zero_grad(set_to_none: bool = True) -> None:
-            for p in all_params:
-                grad = p.grad
-                if grad is not None:
-                    if set_to_none:
-                        p.grad = None
-                    else:
-                        if grad.grad_fn is not None:
-                            grad.detach_()
+            def _fast_zero_grad(set_to_none: bool = True) -> None:
+                for p in all_params:
+                    grad = p.grad
+                    if grad is not None:
+                        if set_to_none:
+                            p.grad = None
                         else:
-                            grad.requires_grad_(False)
-                        grad.zero_()
+                            if grad.grad_fn is not None:
+                                grad.detach_()
+                            else:
+                                grad.requires_grad_(False)
+                            grad.zero_()
+        else:
+            param_dicts = tuple(m._parameters for m in model.modules() if m._parameters)
+            if not param_dicts:
+                return
+
+            def _fast_zero_grad(set_to_none: bool = True) -> None:
+                for pdict in param_dicts:
+                    for p in pdict.values():
+                        if p is None:
+                            continue
+                        grad = p.grad
+                        if grad is not None:
+                            if set_to_none:
+                                p.grad = None
+                            else:
+                                if grad.grad_fn is not None:
+                                    grad.detach_()
+                                else:
+                                    grad.requires_grad_(False)
+                                grad.zero_()
 
         model.zero_grad = _fast_zero_grad  # type: ignore[method-assign]
         model._halo_fast_zero_grad_installed = True

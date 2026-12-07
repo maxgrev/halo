@@ -95,7 +95,12 @@ class DistributedOnlineGRPOTrainer(
         self._packed_microbatch_tokens = kwargs.pop("packed_microbatch_tokens", None)
         self._rollout_weight_precision = kwargs.pop("rollout_weight_precision", "bf16")
         self._balances_rank_tokens = kwargs.pop("balance_rank_tokens", False)
-        self._requests_loss_forward_weights = kwargs.pop(LOSS_FORWARD_KNOB, False)
+        _sentinel = object()
+        raw_loss_forward = kwargs.pop(LOSS_FORWARD_KNOB, _sentinel)
+        # ``None`` means omitted (auto-enable when unblocked); explicit ``False`` opts out, explicit ``True`` refuses if blocked.
+        self._requests_loss_forward_weights: bool | None = (
+            None if raw_loss_forward is _sentinel or raw_loss_forward is None else bool(raw_loss_forward)
+        )
         training_args, kwargs = self._begin_on_policy_init(args, kwargs)
         if self._packed_microbatch_tokens is not None:
             reject_trainer_refusal(type(self), self.PACKED_ROWS_REFUSAL, PACKED_KNOB)

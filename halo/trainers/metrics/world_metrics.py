@@ -9,6 +9,7 @@ from itertools import chain
 import torch
 import torch.distributed as dist
 
+from halo.env import env_flag
 from halo.runtime.collectives import collective_device
 from halo.runtime.ranks import is_multi_rank_run
 
@@ -102,6 +103,8 @@ def _column(values: Sequence[Count], device: torch.device) -> torch.Tensor:
 def _compensated_sum(rows: torch.Tensor) -> torch.Tensor:
     """Each column summed with Neumaier's compensation, bit for bit what Python's float ``sum`` returns: its
     compensation is added only when nonzero and finite."""
+    if rows.shape[0] == 1:
+        return rows[0] + 0.0
     total, compensation = torch.zeros_like(rows[0]), torch.zeros_like(rows[0])
     for row in rows:
         stepped = total + row
@@ -305,13 +308,47 @@ def _world_states(
     return world, tuple(sorted({**dict(layout), **dict(union)}.items()))
 
 
+_WORLD_GLOO_GROUP_CACHE: tuple[int, dist.ProcessGroup | None] | None = None
+
+
+def _world_gloo_group() -> dist.ProcessGroup | None:
+    """COLLECTIVE (world). Cached CPU Gloo group spanning the full world when the default group is NCCL, so
+    world-level scalar sums do not synchronize or contend with CUDA compute/NCCL streams."""
+    global _WORLD_GLOO_GROUP_CACHE
+    if not env_flag("HALO_GLOO_SCALAR_COLLECTIVES", True):
+        return None
+    if not is_multi_rank_run():
+        return None
+    if dist.get_backend() != dist.Backend.NCCL:
+        return None
+    default_pg = dist.distributed_c10d._get_default_group()
+    pg_key = id(default_pg)
+    if _WORLD_GLOO_GROUP_CACHE is not None and _WORLD_GLOO_GROUP_CACHE[0] == pg_key:
+        return _WORLD_GLOO_GROUP_CACHE[1]
+    try:
+        gloo_pg = dist.new_group(backend="gloo")
+    except Exception:
+        gloo_pg = None
+    _WORLD_GLOO_GROUP_CACHE = (pg_key, gloo_pg)
+    return gloo_pg
+
+
 def world_sums(values: Sequence[Count]) -> list[float]:
     """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report. For a
     counter kept across steps, read where TRL's ``log`` would report one rank's."""
-    local = _column(values, _home_device(values) or collective_device())
-    if is_multi_rank_run():
-        local = local.to(collective_device())
-        dist.all_reduce(local)
+    home = _home_device(values)
+    if not is_multi_rank_run():
+        local = _column(values, home or torch.device("cpu"))
+        return local.tolist()
+    if collective_device().type == "cuda":
+        gloo_pg = _world_gloo_group()
+        if gloo_pg is not None:
+            local = _column(values, torch.device("cpu"))
+            dist.all_reduce(local, group=gloo_pg)
+            return local.tolist()
+    local = _column(values, home or collective_device())
+    local = local.to(collective_device())
+    dist.all_reduce(local)
     return local.tolist()
 
 

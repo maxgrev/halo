@@ -103,6 +103,19 @@ def build_rlvr_row_fn(args: OnlineGRPOScriptArguments, tokenizer):
     return process_for_rlvr
 
 
+def _loss_forward_importance_weights_kwargs(args: OnlineGRPOScriptArguments) -> dict[str, bool]:
+    """Pass ``loss_forward_importance_weights`` only when explicitly configured (CLI/YAML) or ``True``; when omitted
+    at default ``False``, omit the kwarg so ``DistributedOnlineGRPOTrainer`` can auto-enable it when unblocked."""
+    explicit_keys = getattr(args, "_explicit_keys", None)
+    if (
+        explicit_keys is None
+        or "loss_forward_importance_weights" in explicit_keys
+        or args.loss_forward_importance_weights
+    ):
+        return {"loss_forward_importance_weights": args.loss_forward_importance_weights}
+    return {}
+
+
 def main():
     args, grpo_config, model_config, dist_args = parse_script_args(
         OnlineGRPOScriptArguments, GRPOConfig, ModelArguments, ParallelismArguments
@@ -297,7 +310,7 @@ def main():
         packed_microbatch_tokens=args.packed_microbatch_tokens,
         rollout_weight_precision=args.rollout_weight_precision,
         balance_rank_tokens=args.balance_rank_tokens,
-        loss_forward_importance_weights=args.loss_forward_importance_weights,
+        **_loss_forward_importance_weights_kwargs(args),
         save_completions=args.save_completions,
         **args.build_sdpg_kwargs(),
     )

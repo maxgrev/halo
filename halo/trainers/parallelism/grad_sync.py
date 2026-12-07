@@ -242,12 +242,17 @@ class GradientSyncMixin:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
         (``is_deferred_dp``: replica-group AVG)."""
+        top_model = self._top_level_model()
+        caches = getattr(self, "_param_id_caches", None)
+        cache_key = ("deferred_params", id(top_model), bool(ep_cfg.is_deferred_dp))
+        if isinstance(caches, dict) and cache_key in caches:
+            return caches[cache_key]
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
         expert_params: list[nn.Parameter] = []
         world_params: list[nn.Parameter] = []
         replica_params: list[nn.Parameter] = []
-        for name, param in self._top_level_model().named_parameters():
+        for name, param in top_model.named_parameters():
             if not param.requires_grad:
                 continue
             if id(param) in expert_ids:
@@ -264,7 +269,10 @@ class GradientSyncMixin:
                         f"'{name}'. This topology must not set is_deferred_dp."
                     )
                 replica_params.append(param)
-        return expert_params, world_params, replica_params
+        result = (expert_params, world_params, replica_params)
+        if isinstance(caches, dict):
+            caches[cache_key] = result
+        return result
 
     def _non_expert_params(self, params) -> list[nn.Parameter]:
         """``params`` minus the rank-owned EP/ETP expert shards; selected structurally, never by rank-local grad

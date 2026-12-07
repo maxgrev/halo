@@ -959,8 +959,8 @@ def test_phase7b_partial_grad_masks_saved_a_and_fused(
 
 
 def test_mamba_memopt_mode_32k_tiering_and_overrides(monkeypatch):
-    """Phase 9: ``resolve_mamba_memopt_mode`` uses ``full`` at ``<=16384``, all 23 Mode-A at ``32768`` on
-    140 GiB H200, 18 Mode-A + 5 Mode-B at ``49152`` on 140 GiB H200 (0 Mode-A on 80 GiB H100), and honors overrides."""
+    """Phase 9 + Track A: ``resolve_mamba_memopt_mode`` uses ``full`` at ``<=16384``, all 23 Mode-A at ``32768`` and
+    ``49152`` on 140 GiB H200 (0 Mode-A on 80 GiB H100), and honors explicit per-tier and global overrides."""
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_MEMOPT_MIN_TOKENS", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", raising=False)
     monkeypatch.delenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_32K", raising=False)
@@ -975,9 +975,9 @@ def test_mamba_memopt_mode_32k_tiering_and_overrides(monkeypatch):
     modes_32k = [resolve_mamba_memopt_mode(32768, r, dev, vram_gib_override=140.0) for r in range(23)]
     assert modes_32k == ["recompute_conv_norm"] * 23
 
-    # 49152 on 140 GiB H200 -> 18 Mode-A + 5 Mode-B
+    # 49152 on 140 GiB H200 -> all 23 Mode-A (Track A default on >=135 GiB)
     modes_49k = [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)]
-    assert modes_49k == ["recompute_conv_norm"] * 18 + ["recompute_proj_conv_norm"] * 5
+    assert modes_49k == ["recompute_conv_norm"] * 23
 
     # 49152 on 80 GiB H100 -> 0 Mode-A + 23 Mode-B
     assert [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=80.0) for r in range(23)] == [
@@ -997,6 +997,12 @@ def test_mamba_memopt_mode_32k_tiering_and_overrides(monkeypatch):
     modes_32k_custom = [resolve_mamba_memopt_mode(32768, r, dev, vram_gib_override=140.0) for r in range(23)]
     assert modes_32k_custom[:8] == ["recompute_conv_norm"] * 8
     assert modes_32k_custom[8:] == ["recompute_proj_conv_norm"] * 15
+    assert [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)] == (
+        ["recompute_conv_norm"] * 23
+    )
+
+    # HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K tunes the 49k tier independently
+    monkeypatch.setenv("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", "18")
     assert [resolve_mamba_memopt_mode(49152, r, dev, vram_gib_override=140.0) for r in range(23)] == (
         ["recompute_conv_norm"] * 18 + ["recompute_proj_conv_norm"] * 5
     )
@@ -1582,7 +1588,8 @@ def test_phase8_prefetch_fsdp2_root_for_next_step(monkeypatch):
 
 
 def test_phase10_defer_wgrad_49k_layer_order_and_allocated_hbm_guard(monkeypatch):
-    """Phase 10 Lane 1: forward-order registration, 23-layer 4k / 15-layer 49k defaults, and allocated-only HBM guard."""
+    """Phase 10 Lane 1 + Track A: forward-order registration, 23-layer 4k / 23-layer 49k defaults (max_tokens=65536),
+    explicit overrides, and allocated-only HBM guard."""
     nemotron_ep_mod.reset_nemotron_deferred_wgrad_hits()
     for var in (
         "HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS",
@@ -1601,13 +1608,20 @@ def test_phase10_defer_wgrad_49k_layer_order_and_allocated_hbm_guard(monkeypatch
     # At 4k (<=16384): all 23 layers allowed.
     assert [nemotron_ep_mod._should_defer_wgrad_layer(lk, 4096) for lk in reversed(layer_keys)] == [True] * 23
 
-    # Above 16384 default max tokens (e.g. 32k/49k): skipped by default to avoid allocator fragmentation retries.
+    # Track A defaults: max_tokens=65536 and max_layers_large=23 (all 23 layers allowed at 16385..65536; >65536 skipped).
+    assert [nemotron_ep_mod._should_defer_wgrad_layer(lk, 16385) for lk in reversed(layer_keys)] == [True] * 23
+    assert [nemotron_ep_mod._should_defer_wgrad_layer(lk, 49152) for lk in reversed(layer_keys)] == [True] * 23
+    assert nemotron_ep_mod._should_defer_wgrad_layer(layer_keys[0], 65537) is False
+
+    # Explicit HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS=16384 restores legacy <=16k cutoff.
+    monkeypatch.setenv("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", "16384")
     assert nemotron_ep_mod._should_defer_wgrad_layer(layer_keys[0], 16385) is False
     assert nemotron_ep_mod._should_defer_wgrad_layer(layer_keys[0], 49152) is False
 
-    # With explicit HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS=65536: first 15 forward layers (ranks 0..14) allowed at 49k;
+    # Explicit HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_LARGE=15 caps 49k to first 15 forward layers (ranks 0..14);
     # top 8 backward layers (ranks 22..15) skipped.
     monkeypatch.setenv("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", "65536")
+    monkeypatch.setenv("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_LARGE", "15")
     allowed_49k_bwd = [nemotron_ep_mod._should_defer_wgrad_layer(lk, 49152) for lk in reversed(layer_keys)]
     assert allowed_49k_bwd == [False] * 8 + [True] * 15
     assert nemotron_ep_mod._should_defer_wgrad_layer(layer_keys[0], 65537) is False
@@ -1677,7 +1691,8 @@ def test_phase10c_windowed_defer_wgrad_rank_uniform_and_no_mid_bwd_dp(monkeypatc
     assert dp_calls == [1]
     assert nemotron_ep_mod._DEFERRED_WGRAD_QUEUED_BYTES == 0
 
-    # At 49152 tokens: rank-uniform flush ONLY at rank in {12, 9, 6, 3}, NEVER at rank 0, and ZERO DP calls mid-bwd!
+    # At 49152 tokens: Track A default window_layers=1 flushes every rank > 0 (ranks 14..1), NEVER rank 0,
+    # and ZERO DP calls mid-bwd!
     dp_calls.clear()
     flushed_ranks: list[int] = []
     for rank in reversed(range(15)):
@@ -1686,9 +1701,27 @@ def test_phase10c_windowed_defer_wgrad_rank_uniform_and_no_mid_bwd_dp(monkeypatc
         n_flushed = nemotron_ep_mod._maybe_flush_deferred_wgrad_window(layer_key=lks[rank], n_tokens=49152)
         if n_flushed > 0:
             flushed_ranks.append(rank)
-    assert flushed_ranks == [12, 9, 6, 3]
+    assert flushed_ranks == list(range(14, 0, -1))
     assert dp_calls == [], "mid-backward window flush must never invoke collective DP launch"
-    assert nemotron_ep_mod.get_nemotron_deferred_wgrad_hits()["window_flushes"] == 4
+    assert nemotron_ep_mod.get_nemotron_deferred_wgrad_hits()["window_flushes"] == 14
+    # Remaining 1 layer (rank 0) stays queued for end-of-backward tail RS/DP overlap!
+    assert nemotron_ep_mod.flush_deferred_expert_wgrads() == 1
+    assert dp_calls == [1]
+    assert nemotron_ep_mod._DEFERRED_WGRAD_QUEUED_BYTES == 0
+
+    # Explicit HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_LARGE=3 flushes ONLY at rank in {12, 9, 6, 3}, NEVER rank 0.
+    monkeypatch.setenv("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_LARGE", "3")
+    dp_calls.clear()
+    flushed_ranks_w3: list[int] = []
+    for rank in reversed(range(15)):
+        w_l = torch.nn.Parameter(torch.randn(1, 2, 2))
+        _enqueue_one(w_l)
+        n_flushed = nemotron_ep_mod._maybe_flush_deferred_wgrad_window(layer_key=lks[rank], n_tokens=49152)
+        if n_flushed > 0:
+            flushed_ranks_w3.append(rank)
+    assert flushed_ranks_w3 == [12, 9, 6, 3]
+    assert dp_calls == [], "mid-backward window flush must never invoke collective DP launch"
+    assert nemotron_ep_mod.get_nemotron_deferred_wgrad_hits()["window_flushes"] == 18
     # Remaining 3 layers (ranks 2, 1, 0) stay queued for end-of-backward tail RS/DP overlap!
     assert nemotron_ep_mod.flush_deferred_expert_wgrads() == 3
     assert dp_calls == [1]
