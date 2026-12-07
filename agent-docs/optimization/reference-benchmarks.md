@@ -126,7 +126,8 @@ a commit that contains `scripts/benchmarks/reference`. Its other flags:
 
 - `--repeats <n>`: launches per side per point, 3 by default and never fewer. On the competition branch,
   `competition/relaxed_repeats.py` measures at 2, through `run` and `rl`, the rows that the README's
-  [Measuring an optimization](../../README.md#measuring-an-optimization) names;
+  [Measuring an optimization](../../README.md#measuring-an-optimization) names. Its `preview` runs any row at 1 or 2
+  and lists the preview as a failed check, so that result gives no block;
 - `--points`: `all` (the default), or a list such as `4096x1,4096xmax`. A point outside the row looks into one shape,
   and its result gives no result block;
 - `--out <dir>`: the result directory, by default `<root>/results/<row>`;
@@ -290,7 +291,11 @@ repeats (2 through `competition/relaxed_repeats.py`), interleaved, and the side 
 counts as exactly 1.0 when it differs from 1 by less than the point's noise margin: the larger of 1% and four times
 the typical relative deviation of the point's repeats from their side's median. A point whose repeats scatter widens
 its own margin. From 3 repeats on one slow launch moves neither median; at 2 a side's median is the mean of its two
-launches, so one slow launch moves it. `result.json` records `noise_margin` per point.
+launches, so one slow launch moves it. `result.json` records `noise_margin` per point. A preview at 1 repeat has no
+spread to set a margin by, so its `noise_margin` and `within_noise` are null and a point's speedup is the ratio of its
+two launches. The row's `gain` is then null and `loss_mean` is not computed. The preview ends with a `[preview] raw gain`
+line, the geometric mean of those ratios, which `result.json` holds as `verdict.preview_raw_gain`; no noise margin
+stands behind it.
 
 On one 8x B300 node, 10 launches per side of identical gpt-oss-20b code at EP8, 4,096 tokens and batch 1 spread
 0.54% (coefficient of variation), and one launch of the 20 ran 5.7% slow. Drawn from those rates, the rule called
@@ -663,15 +668,20 @@ It does not enforce the following, so a rerun on a clean machine sets each one u
   checkout, so a rerun mounts both read-only. A checkout that holds bytecode caches starts its launches sooner than
   the base tree, which holds none: on 4 CPUs of a busy host, a training launch's Halo imports took a median 19.8 s
   without them and 17.8 s with them, 5 runs each.
-- The kit's files checked from outside. The kit hashes its own files with code of the tree under measurement, so a
-  rerun checks with its own git that this prints nothing:
+- The kit's files checked from outside. The kit hashes its own files with code of the tree under measurement, and a
+  file the head adds can run before that code, so a rerun checks with its own git that this prints nothing. Halo
+  tracks no bytecode and no shared library, so it shows every one a head commits, anywhere:
 
   ```bash
-  git diff --stat <base> <head> -- scripts/benchmarks/reference scripts/{,benchmarks/}__init__.py tests/__init__.py \
-      tests/common
+  git diff --stat <base> <head> -- scripts/benchmarks/reference tests/common ':(glob)*.py' ':(glob)**/*.pyc' \
+      ':(glob)**/__pycache__/**' ':(glob)**/*.so' ':(glob)*/__init__.*' ':(glob)scripts/benchmarks.*' \
+      ':(glob)scripts/benchmarks/__init__.*' ':(glob)scripts/benchmarks/reference.*' ':(exclude)halo/__init__.py'
   ```
 
-  Those paths hold every file of the checkout the driver runs: it imports nothing of Halo.
+  The driver imports nothing of Halo, but its import path holds the top of the checkout ahead of the interpreter's
+  own directories, so a module or package added there under the name of one the driver imports, such as
+  `tarfile.py`, runs in the driver, and a `sitecustomize.py` there runs at its start when `PYTHONPATH` names the
+  checkout, as the image's does. The kit's own record covers neither.
 - Five repeats. At 3 repeats per side a noisy point widens its own margin
   ([How a point is judged](#how-a-point-is-judged)), so a rerun passes `--repeats 5` where the gain is under 5% or a
   point's launches scatter.

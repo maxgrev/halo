@@ -6,8 +6,8 @@ from typing import Any
 
 import datasets
 from datasets.features import Json
-from PIL import Image
 
+from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.conversation import (
     IMAGE_PART_PAYLOAD_KEY,
     IMAGE_PART_TYPE,
@@ -23,6 +23,8 @@ from halo.data.turn_markers import reject_missing_response_marker
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import (
     MESSAGE_FIELDS_KEY,
+    ConversationImage,
+    encode_conversation_images,
     extract_conversation_images,
     render_vlm_training_text,
     vlm_row_template_kwargs,
@@ -92,7 +94,7 @@ def build_vlm_history(
     *,
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
-) -> tuple[list[dict[str, Any]], list[Image.Image]]:
+) -> tuple[list[dict[str, Any]], list[ConversationImage]]:
     """Shared by the runtime row map and the offline tokenizer. An empty conversation passes through; ``None`` or a
     non-JSON string raises as a malformed column."""
     conversation = resolve_json_value(raw_conversation)
@@ -116,8 +118,8 @@ def build_vlm_row_processor(
     reasoning_effort_field: str | None = None,
     images_field: str | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Images extracted, the conversation reshaped into history. No tokenizer: the render runs later in
-    ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
+    """Images extracted and stored by :func:`encode_conversation_images`, the conversation reshaped into history. No
+    tokenizer: the render runs later in ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
 
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
         history, images = build_vlm_history(
@@ -135,7 +137,7 @@ def build_vlm_row_processor(
 
         return {
             "history": history,
-            "images": images,
+            "images": encode_conversation_images(images),
             "tools_json": tools_json,
             "reasoning_effort": resolve_row_reasoning_effort(row, reasoning_effort_field),
         }
@@ -144,8 +146,8 @@ def build_vlm_row_processor(
 
 
 def vlm_map_features() -> datasets.Features:
-    """Pinned because inference per shard or writer batch disagrees on a mixed dataset (text-only ``content`` infers
-    ``List(struct)``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
+    """Pinned because inference per shard or writer batch disagrees on a mixed dataset (string ``content`` infers
+    ``string``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
     multiprocess map's shard alignment or a later batch's cast. A message's other keys ride as JSON text
     (:data:`~halo.data.vlm_render.MESSAGE_FIELDS_KEY`), as the struct drops any key it does not name."""
     return datasets.Features(
@@ -225,6 +227,7 @@ def prepare_vlm_dataset(
         )
     # The processor's own template renders these rows, which may not be the one its tokenizer was probed on.
     reject_unrendered_reasoning_effort(processor, args.reasoning_effort_field)
+    warn_if_reply_misses_generation_prompt(processor)
     # Here, not per script: every consumer would otherwise train text-only on a mistyped column in silence.
     if args.images_field:
         reject_missing_render_column(ds, str(args.dataset), "images_field", args.images_field)
@@ -252,6 +255,7 @@ def prepare_vlm_dataset(
             desc=desc,
             cache_key_extras=cache_key_extras,
             features=datasets.Features({**passed, **vlm_map_features()}),
+            decode_images=False,
         )[name]
     return _filter_vlm_over_length(
         datasets.DatasetDict(mapped), processor, tokenizer, max_length, num_proc, measured_history, eos_token_ids

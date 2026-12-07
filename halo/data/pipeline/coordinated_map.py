@@ -2,6 +2,8 @@
 deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all ranks share."""
 
 import contextlib
+import copy
+import dataclasses
 import functools
 import inspect
 import logging
@@ -16,7 +18,8 @@ import datasets
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from datasets import Dataset, DatasetDict, load_from_disk
+from datasets import Dataset, DatasetDict, LargeList, List, load_from_disk
+from datasets import Image as ImageFeature
 from datasets import fingerprint as hf_fingerprint
 from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
@@ -28,7 +31,13 @@ from halo.data.pipeline.map_cache_key import (
     stamp_cache_key,
     transform_cache_name,
 )
-from halo.data.pipeline.map_column_types import build_typed_map_fn, has_json_columns, merge_retyped_columns
+from halo.data.pipeline.map_column_types import (
+    build_pinned_map_fn,
+    build_typed_map_fn,
+    has_json_columns,
+    has_json_leaves,
+    merge_retyped_columns,
+)
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.preprocessed._fast_bpe_native import fast_pack_bfd_arrow
 from halo.data.sources.dataset_cache import publish_cached_download
@@ -236,6 +245,27 @@ def _typed_map_work(
     return lambda **kwargs: merge_retyped_columns(run(**kwargs), operation_name)
 
 
+def _undecoded_image_feature(feature: Any) -> Any:
+    """``feature`` with each ``Image`` in it read as stored; one with a ``mode`` stays decoded, as its decode converts."""
+    if isinstance(feature, ImageFeature):
+        return ImageFeature(decode=False) if feature.decode and feature.mode is None else feature
+    if isinstance(feature, dict):
+        return type(feature)({name: _undecoded_image_feature(field) for name, field in feature.items()})
+    if isinstance(feature, List | LargeList):
+        return dataclasses.replace(feature, feature=_undecoded_image_feature(feature.feature))
+    return feature
+
+
+def _with_undecoded_images(dataset: Dataset | DatasetDict) -> Dataset | DatasetDict:
+    """``dataset`` handing a map each ``Image`` value as stored, ``{"bytes", "path"}``, its Arrow data shared."""
+    if isinstance(dataset, DatasetDict):
+        return DatasetDict({name: _with_undecoded_images(split) for name, split in dataset.items()})
+    # How Dataset.cast_column switches a decode flag; its cast of a list of images would rewrite the whole dataset.
+    view = copy.deepcopy(dataset)
+    view.info.features = _undecoded_image_feature(dataset.features)
+    return view
+
+
 def _cached_map_or_filter(
     operation: str,
     dataset: Dataset | DatasetDict,
@@ -244,10 +274,17 @@ def _cached_map_or_filter(
     num_proc: int,
     op_kwargs: dict,
     cache_key_extras: dict | None = None,
+    decode_images: bool = True,
 ) -> Dataset | DatasetDict:
     """Shared body of the map and filter seams, so they cannot drift on which kwargs they refuse, which callables they
     reject or what enters the cache name."""
     operation_name = f"{operation} operation ({desc})" if desc else f"{operation} operation"
+    if not decode_images and op_kwargs.get("features") is None:
+        raise ValueError(
+            f"{operation_name} reads images undecoded (decode_images=False) without features=: its output would type "
+            f"each image column it passes on as the undecoded input does, and every later reader would get "
+            f"{{'bytes', 'path'}} dicts. Pass features= with every output column's type."
+        )
     # Execution knobs coordinated_dataset_operation sets itself: the on-disk cache is the cross-rank transport.
     owned = sorted(set(op_kwargs) & {"keep_in_memory", "load_from_cache_file"})
     if owned:
@@ -258,19 +295,31 @@ def _cached_map_or_filter(
         )
     reject_self_capturing_fn(fn, num_proc, operation_name)
     # A map given ``features`` types every column by them.
-    json_typed = operation == "map" and op_kwargs.get("features") is None and has_json_columns(dataset)
+    pinned = op_kwargs.get("features") if operation == "map" else None
+    json_typed = operation == "map" and pinned is None and has_json_columns(dataset)
+    json_pinned = pinned is not None and has_json_leaves(pinned)
     cache_file_name = map_cache_file_name(
-        operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras, json_typed=json_typed
+        operation,
+        fn,
+        dataset,
+        desc,
+        op_kwargs,
+        cache_key_extras=cache_key_extras,
+        json_typed=json_typed or json_pinned,
+        decode_images=decode_images,
     )
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
         fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
 
+    source = dataset if decode_images else _with_undecoded_images(dataset)
     if json_typed:
-        work = _typed_map_work(dataset, fn, desc, op_kwargs, operation_name)
+        work = _typed_map_work(source, fn, desc, op_kwargs, operation_name)
     else:
-        work = _operation_work(operation, dataset, fn, desc, op_kwargs)
+        if json_pinned:
+            fn = build_pinned_map_fn(fn, pinned, batched=op_kwargs.get("batched", False))
+        work = _operation_work(operation, source, fn, desc, op_kwargs)
 
     return coordinated_dataset_operation(
         work,
@@ -287,11 +336,13 @@ def coordinated_map(
     desc: str | None = None,
     num_proc: int = DATASET_NUM_PROC,
     cache_key_extras: dict | None = None,
+    decode_images: bool = True,
     **map_kwargs,
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: a deterministically-cached ``dataset.map``; ``cache_key_extras`` keys the output-affecting tunables
-    the function's source and closure do not show."""
-    return _cached_map_or_filter("map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras)
+    the function's source and closure do not show. ``decode_images=False`` hands ``map_fn`` each ``Image`` value as
+    stored, ``{"bytes", "path"}``, so an image it passes on keeps its encoded bytes; it needs ``features`` pinned."""
+    return _cached_map_or_filter("map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras, decode_images)
 
 
 def coordinated_filter(
@@ -445,8 +496,9 @@ def coordinated_map_and_filter(
     remove_columns: list[str] | None = None,
     desc: str | None = None,
     cache_key_extras: dict | None = None,
+    **map_kwargs,
 ) -> Dataset | DatasetDict:
-    """COLLECTIVE: :func:`coordinated_map`, then a filter dropping the rejection rows."""
+    """COLLECTIVE: :func:`coordinated_map`, given ``map_kwargs`` too, then a filter dropping the rejection rows."""
     original_size = dataset_total_size(dataset)
 
     processed = coordinated_map(
@@ -456,6 +508,7 @@ def coordinated_map_and_filter(
         num_proc=num_proc,
         remove_columns=remove_columns,
         cache_key_extras=cache_key_extras,
+        **map_kwargs,
     )
 
     filtered = coordinated_filter(

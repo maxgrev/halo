@@ -13,7 +13,7 @@ import types
 from collections.abc import Callable
 from typing import Any
 
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, Features
 from transformers import ProcessorMixin
 
 from halo.data.pipeline import map_column_types
@@ -184,7 +184,8 @@ def _scalar_collection_repr(val: Any) -> str | None:
 
 
 def kwargs_fingerprint(kwargs: dict) -> str:
-    """Tokenizers by identity, scalars and JSON-able collections by content, anything else by type name."""
+    """Tokenizers by identity, scalars and JSON-able collections by content, a ``Features`` schema by its dict form
+    in column order, anything else by type name."""
     if not kwargs:
         return ""
     parts = []
@@ -197,6 +198,9 @@ def kwargs_fingerprint(kwargs: dict) -> str:
                 continue
             if isinstance(val, (str, int, float, bool)):
                 parts.append(f"{key}={val}")
+                continue
+            if isinstance(val, Features):
+                parts.append(f"{key}={json.dumps(val.to_dict())}")
                 continue
             content = _scalar_collection_repr(val)
             if content is None:
@@ -312,6 +316,19 @@ def carry_cache_key(source: Dataset, derived: Dataset, step: str) -> Dataset:
     return derived
 
 
+def keyed_by_fingerprint(dataset: Dataset) -> Dataset:
+    """``dataset`` where it carries a stamp, else a view of it stamped with its ``_fingerprint``, which ``datasets``
+    derives anew for each transform: unstamped, a coordinated map keys on its file paths and row count, which a
+    selection of one file shares with any other of its length. The caller's object stays unstamped, so a split later
+    derived from it is not keyed as it is."""
+    if getattr(dataset, CACHE_KEY_ATTR, None) is not None:
+        return dataset
+    form = dataset.format
+    view = dataset.with_format(form["type"], form["columns"], form["output_all_columns"], **form["format_kwargs"])
+    stamp_cache_key(view, dataset._fingerprint)
+    return view
+
+
 def dataset_identity_key(dataset: Dataset | DatasetDict) -> str:
     if isinstance(dataset, DatasetDict):
         parts = [
@@ -329,9 +346,10 @@ def map_cache_file_name(
     kwargs: dict,
     cache_key_extras: dict | None = None,
     json_typed: bool = False,
+    decode_images: bool = True,
 ) -> str:
-    """Function identity, closure, every kwarg, ``cache_key_extras``, the input, the library versions and, for a
-    ``json_typed`` map, the source of the column typing its rows pass through."""
+    """Function identity, closure, every kwarg, ``cache_key_extras``, the input, the library versions, for a
+    ``json_typed`` map the source of the column typing its rows pass through, and whether it reads images undecoded."""
     func_id = function_cache_id(func)
     closure_fp = _closure_fingerprint(func)
     fn_kwargs_fp = kwargs_fingerprint(kwargs.get("fn_kwargs", {}))
@@ -340,9 +358,11 @@ def map_cache_file_name(
     extras_fp = kwargs_fingerprint(cache_key_extras or {})
     ds_fingerprint = dataset_identity_key(dataset)
     typing_id = _JSON_COLUMN_TYPING_ID if json_typed else ""
+    # Absent while images decode, so no other map's key moves.
+    undecoded = "" if decode_images else "_undecoded-images"
     cache_key = (
         f"{operation}_{desc or 'default'}_{func_id}_{closure_fp}_{fn_kwargs_fp}_{op_kwargs_fp}"
-        f"_{extras_fp}_{ds_fingerprint}_{_RENDER_LIBRARY_VERSIONS}{typing_id}"
+        f"_{extras_fp}_{ds_fingerprint}_{_RENDER_LIBRARY_VERSIONS}{typing_id}{undecoded}"
     )
     return f"cache-{hashlib.md5(cache_key.encode()).hexdigest()}.arrow"
 

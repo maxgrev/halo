@@ -159,6 +159,7 @@ changes.
 | `halo/data/sources/s3_client.py`, `halo/data/sources/s3_dataset_store.py`, `halo/data/sources/dataset_cache.py`, `halo/data/sources/paths.py`, `halo/data/sources/s3_commands.py`, `scripts/before_training/s3.py` | `agent-docs/data/s3-utilities.md` |
 | `halo/data/preprocessed/`, `scripts/before_training/prepare_dataset.py` | `agent-docs/data/dataset-preparation.md`, `agent-docs/parallelism/data-loading.md` |
 | `halo/data/sources/{token_shards,token_mix}.py`, `halo/callbacks/token_mix_checkpoint.py`, the `token_sources` path of `scripts/training/sft.py` and `halo/entrypoints/data_setup.py` | `agent-docs/training-methods/pretraining.md`, `agent-docs/data/dataset-formats.md` (the folder layout), `agent-docs/reference/configuration-reference.md`, `human-docs/data.md` |
+| `halo/data/token_alignment.py`, `halo/data/collators/teacher_tokens.py` | `agent-docs/training-methods/distillation/teacher-distillation.md` (Cross-tokenizer); the collator also `agent-docs/data/collators.md` |
 | `halo/data/chat_render.py`, `halo/model_loading/tokenizer_backend.py` | `agent-docs/data/dataset-formats.md`, `agent-docs/data/dataset-preparation.md`; the final-turn close also `agent-docs/data/collators.md` |
 | `halo/data/render_columns.py` | `agent-docs/data/dataset-formats.md` |
 | `halo/data/pipeline/vlm_rows.py` | `agent-docs/data/dataset-formats.md`, `agent-docs/models/README.md` |
@@ -227,6 +228,7 @@ changes.
 | `jinja-templates/glm/glm4.7-reasoning-effort.jinja` | `agent-docs/models/glm4.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `jinja-templates/glm/glm5.3-reasoning-effort.jinja` | `agent-docs/models/glm5-next.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `jinja-templates/gemma4/gemma4-reasoning-effort.jinja` | `agent-docs/models/gemma4.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
+| `jinja-templates/gemma4/gemma4-chat.jinja` | `agent-docs/models/gemma4.md`, `agent-docs/data/dataset-formats.md` |
 | `jinja-templates/step3p7/step3.7-reasoning-effort.jinja` | `agent-docs/models/step3p7.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `jinja-templates/laguna/laguna-reasoning-effort.jinja` | `agent-docs/models/laguna.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
 | `jinja-templates/lfm2/lfm2-reasoning-effort.jinja` | `agent-docs/models/lfm2.md`, `agent-docs/training-methods/async-grpo/reasoning.md` |
