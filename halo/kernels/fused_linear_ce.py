@@ -193,6 +193,7 @@ def _can_balance_flce_across_world(
     num_items_in_batch: int | float | torch.Tensor | None,
     need_d_weight: bool,
     weight: torch.Tensor | None = None,
+    n_rows: int | None = None,
 ) -> bool:
     """Rank-uniform safety gate before consulting the CPU Gloo group for cross-rank FLCE token balancing."""
     if not flce_balance_tokens_enabled():
@@ -203,9 +204,12 @@ def _can_balance_flce_across_world(
         return False
     if not (dist.is_initialized() and dist.get_world_size() > 1):
         return False
-    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
-        return False
-    if device.type not in ("cuda", "cpu"):
+    if device.type == "cuda":
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        if n_rows is not None and n_rows < env_non_negative_int("HALO_FLCE_BALANCE_MIN_ROWS", 8192):
+            return False
+    elif device.type != "cpu":
         return False
     if _has_non_dp_world_parallelism(dist.get_world_size()):
         return False
@@ -1059,6 +1063,7 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
             num_items_in_batch=num_items_in_batch,
             need_d_weight=need_d_weight,
             weight=weight,
+            n_rows=n_rows,
         ):
             if device.type == "cuda":
                 local_ready = has_cuda_plan
@@ -1082,7 +1087,8 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
             world_flags = [int(r[1]) for r in meta_rows]
             world_bits = [int(r[2]) for r in meta_rows]
 
-            min_skew = env_non_negative_int("HALO_FLCE_BALANCE_MIN_SKEW", 256)
+            default_min_skew = 1024 if device.type == "cuda" else 256
+            min_skew = env_non_negative_int("HALO_FLCE_BALANCE_MIN_SKEW", default_min_skew)
             skew = max(world_counts) - min(world_counts)
             all_flag1_agree = all(f == 1 for f in world_flags) and len(set(world_bits)) == 1
             all_flag2_agree = device.type == "cuda" and all(f == 2 for f in world_flags)
