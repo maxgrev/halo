@@ -36,7 +36,7 @@ from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_m
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
-from halo.data.preprocessed._fast_bpe_native import try_tokenize_arrow_text_column
+from halo.data.preprocessed._fast_bpe_native import try_tokenize_arrow_text_column, wait_for_warmup_threads
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
@@ -289,6 +289,7 @@ def _fast_tokenize_text_dataset(
             cap=cap,
             workers=workers,
             include_attention_mask=include_attention_mask,
+            tokenizer_json_path=getattr(tokenizer, "_halo_tokenizer_json_path", None),
         )
         if native_result is not None:
             native_ds, filtered_len = native_result
@@ -366,6 +367,7 @@ def _fast_tokenize_text_dataset(
                 )
                 chunk_outputs[c_idx] = (id_arr, mask_arr, kept)
     else:
+        wait_for_warmup_threads()
         n_workers = min(workers, len(chunks))
         shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
         run_id = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"

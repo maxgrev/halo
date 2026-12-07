@@ -3,11 +3,11 @@ arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
 import hashlib
-import json
 import logging
 import os
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from accelerate import PartialState
@@ -15,12 +15,13 @@ from datasets import Dataset, DatasetDict
 from filelock import FileLock, Timeout
 from huggingface_hub import HfApi, upload_folder
 from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
-from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast
+from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTokenizer
 
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.preprocessed._fast_bpe_native import warmup_native_model_async
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -85,25 +86,31 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = None
-    if (
-        env_flag("HALO_FAST_TOKENIZER_LOAD", True)
-        and not config.trust_remote_code
-        and os.path.isdir(config.model_name_or_path)
-        and os.path.isfile(os.path.join(config.model_name_or_path, "tokenizer.json"))
-    ):
-        tok_cfg_path = os.path.join(config.model_name_or_path, "tokenizer_config.json")
-        tok_class = None
-        if os.path.isfile(tok_cfg_path):
-            with open(tok_cfg_path, encoding="utf-8") as f:
-                tok_class = json.load(f).get("tokenizer_class")
-        if tok_class in (None, "PreTrainedTokenizerFast", "TokenizersBackend"):
-            tokenizer = PreTrainedTokenizerFast.from_pretrained(config.model_name_or_path)
-    if tokenizer is None:
-        tokenizer = AutoTokenizer.from_pretrained(
-            config.model_name_or_path, trust_remote_code=config.trust_remote_code
-        )
+    tok_json_path = (
+        os.path.join(config.model_name_or_path, "tokenizer.json")
+        if os.path.isdir(config.model_name_or_path)
+        else None
+    )
+    if env_flag("HALO_FAST_NATIVE_BPE", True):
+        warmup_native_model_async(tok_json_path)
+    tokenizer = AutoTokenizer.from_pretrained(
+        config.model_name_or_path, trust_remote_code=config.trust_remote_code
+    )
+    backend_before = getattr(tokenizer, "backend_tokenizer", None)
+    added_before = len(backend_before.get_added_tokens_decoder()) if backend_before is not None else -1
     apply_tokenizer_overrides(tokenizer, config)
+    backend_after = getattr(tokenizer, "backend_tokenizer", None)
+    if (
+        tok_json_path is not None
+        and os.path.isfile(tok_json_path)
+        and not config.pad_token
+        and not config.eos_token
+        and not config.bos_token
+        and backend_after is not None
+        and added_before >= 0
+        and len(backend_after.get_added_tokens_decoder()) == added_before
+    ):
+        tokenizer._halo_tokenizer_json_path = tok_json_path
 
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
@@ -316,6 +323,14 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
     # Output-side classification: a bare "org/name" stays local; only an explicit hf:// uploads.
     output_type, output_bucket, output_key = parse_dataset_destination(args.output)
 
+    if not config.is_vlm and config.mode == "text" and env_flag("HALO_FAST_NATIVE_BPE", True):
+        tok_json_hint = (
+            os.path.join(config.model_name_or_path, "tokenizer.json")
+            if os.path.isdir(config.model_name_or_path)
+            else None
+        )
+        warmup_native_model_async(tok_json_hint)
+
     if args.allow_cross_document_linear_attention and not config.pack_sequences:
         raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
     if config.pack_sequences:
@@ -363,8 +378,14 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        if not config.is_vlm and env_flag("HALO_PARALLEL_LOAD", True):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                ds_future = pool.submit(load_input_dataset, args)
+                tokenizer_or_processor = load_tokenizer(config)
+                dataset = ds_future.result()
+        else:
+            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            dataset = load_input_dataset(args)
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)

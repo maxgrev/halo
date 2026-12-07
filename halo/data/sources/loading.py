@@ -12,6 +12,7 @@ from datasets.table import InMemoryTable
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
+from halo.data.preprocessed._fast_bpe_native import fast_read_parquet_table
 from halo.data.preprocessed.metadata import is_preprocessed_dataset, load_preprocessed_metadata
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE
 from halo.data.render_columns import (
@@ -64,9 +65,11 @@ _UNDECLARED = object()
 
 def _load_local_parquet_fast(key: str) -> DatasetDict:
     """Read a local Parquet file directly into an in-memory Arrow Dataset, avoiding HF's disk cache copy."""
-    if hasattr(os, "sched_getaffinity"):
-        pa.set_cpu_count(max(1, len(os.sched_getaffinity(0))))
-    table = pq.read_table(key, use_threads=True)
+    threads = max(1, len(os.sched_getaffinity(0))) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    pa.set_cpu_count(threads)
+    table = fast_read_parquet_table(key, threads=threads) if env_flag("HALO_FAST_NATIVE_PARQUET", True) else None
+    if table is None:
+        table = pq.read_table(key, use_threads=True, memory_map=True)
     st = os.stat(key)
     fp_src = f"parquet-fast:{os.path.realpath(key)}:{st.st_size}:{st.st_mtime_ns}:{table.num_rows}:{table.schema}"
     fingerprint = hashlib.sha256(fp_src.encode()).hexdigest()[:16]
