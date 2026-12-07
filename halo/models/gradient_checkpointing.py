@@ -591,7 +591,7 @@ def _device_total_vram_bytes(device: torch.device) -> int:
     return total
 
 
-def _dense_gc_reserve_gib(default: float = 11.0) -> float:
+def _dense_gc_reserve_gib(default: float = 13.0) -> float:
     """Single-GPU dense HBM-budgeted GC safety reserve (GiB), overridable via ``HALO_DENSE_GC_RESERVE_GIB``."""
     return env_float("HALO_DENSE_GC_RESERVE_GIB", default)
 
@@ -769,7 +769,7 @@ def compute_dense_layer_budget(
     total_vram_bytes: int,
     allocated_bytes: int,
     *,
-    reserve_gib: float = 11.0,
+    reserve_gib: float = 13.0,
     elem_bytes: int = 2,
     fused_lora: bool = False,
     memopt_swiglu: bool | None = None,

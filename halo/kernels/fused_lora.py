@@ -83,6 +83,11 @@ def _lora_wgrad_stream_min_m() -> int:
     return max(1, env_int("HALO_FUSED_LORA_WGRAD_STREAM_MIN_M", 2048))
 
 
+def _lora_wgrad_stream_max_m() -> int:
+    """Maximum token rows ``m`` for dual-stream LoRA overlap (default 4096 to avoid 2-stream HBM fragmentation at 8k+; 0 disables)."""
+    return max(0, env_int("HALO_FUSED_LORA_WGRAD_STREAM_MAX_M", 4096))
+
+
 def _get_or_create_lora_side_stream(device: torch.device) -> torch.cuda.Stream:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     stream = _LORA_WGRAD_STREAMS.get(idx)
@@ -107,9 +112,11 @@ def _next_lora_stream_events(device: torch.device) -> tuple[torch.cuda.Event, to
 
 
 def _get_lora_wgrad_stream(device: torch.device, m: int = 2048) -> torch.cuda.Stream | None:
+    max_m = _lora_wgrad_stream_max_m()
     if not (
         fused_lora_wgrad_stream_enabled()
         and m >= _lora_wgrad_stream_min_m()
+        and (max_m == 0 or m <= max_m)
         and device.type == "cuda"
         and torch.cuda.is_available()
     ):
@@ -120,9 +127,11 @@ def _get_lora_wgrad_stream(device: torch.device, m: int = 2048) -> torch.cuda.St
 
 
 def _get_lora_fwd_stream(device: torch.device, m: int = 2048) -> torch.cuda.Stream | None:
+    max_m = _lora_wgrad_stream_max_m()
     if not (
         fused_lora_fwd_stream_enabled()
         and m >= _lora_wgrad_stream_min_m()
+        and (max_m == 0 or m <= max_m)
         and device.type == "cuda"
         and torch.cuda.is_available()
     ):

@@ -16,6 +16,7 @@ import torch.nn as nn
 from halo.kernels.fused_lora import (
     _get_lora_fwd_stream,
     _get_lora_wgrad_stream,
+    _lora_wgrad_stream_max_m,
     _lora_wgrad_stream_min_m,
     fused_lora_fwd_stream_enabled,
     fused_lora_wgrad_stream_enabled,
@@ -33,6 +34,7 @@ from halo.models.families.muse_glimmer import (
 )
 from halo.models.gradient_checkpointing import (
     _GC_HITS,
+    _dense_gc_reserve_gib,
     _select_priority_layer_sets,
     install_dense_budgeted_gc,
     reset_checkpoint_scope_hits,
@@ -225,8 +227,32 @@ def test_fused_lora_wgrad_stream_toggle_and_cpu_noop(monkeypatch):
     assert fused_lora_wgrad_stream_enabled() is True
     assert fused_lora_fwd_stream_enabled() is True
     assert _lora_wgrad_stream_min_m() == 2048
+    assert _lora_wgrad_stream_max_m() == 4096
+    assert _dense_gc_reserve_gib() == 13.0
     assert _get_lora_wgrad_stream(torch.device("cpu")) is None
     assert _get_lora_fwd_stream(torch.device("cpu"), 4096) is None
+
+    sentinel = object()
+    cuda_dev = torch.device("cuda", 0)
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        patch("halo.kernels.fused_lora._get_or_create_lora_side_stream", return_value=sentinel),
+    ):
+        assert _get_lora_wgrad_stream(cuda_dev, 1024) is None
+        assert _get_lora_fwd_stream(cuda_dev, 1024) is None
+        assert _get_lora_wgrad_stream(cuda_dev, 2048) is sentinel
+        assert _get_lora_fwd_stream(cuda_dev, 4096) is sentinel
+        assert _get_lora_wgrad_stream(cuda_dev, 8192) is None
+        assert _get_lora_fwd_stream(cuda_dev, 8192) is None
+
+        monkeypatch.setenv("HALO_FUSED_LORA_WGRAD_STREAM_MAX_M", "0")
+        assert _lora_wgrad_stream_max_m() == 0
+        assert _get_lora_wgrad_stream(cuda_dev, 8192) is sentinel
+        assert _get_lora_fwd_stream(cuda_dev, 8192) is sentinel
+
+    monkeypatch.setenv("HALO_FUSED_LORA_WGRAD_STREAM_MAX_M", "8192")
+    assert _lora_wgrad_stream_max_m() == 8192
     monkeypatch.setenv("HALO_FUSED_LORA_WGRAD_STREAM_MIN_M", "4096")
     assert _lora_wgrad_stream_min_m() == 4096
     monkeypatch.setenv("HALO_FUSED_LORA_WGRAD_STREAM", "0")
