@@ -69,6 +69,8 @@ Gemma-4 26B-A4B (30 EP layers, `Gemma4ForConditionalGeneration`) trains text-onl
 
 `text_only_model` is refused for `gemma4`: transformers' CausalLM mapping names `Gemma4ForConditionalGeneration` itself, so no text-only sibling exists to drop the vision tower into (`resolve_auto_model_class`).
 
+The dense E2B and E4B checkpoints carry an audio tower beside the vision tower. Its class takes eager attention alone, so it builds on eager while the rest of the model takes the run's attention ([Flash Attention → Model-specific handling](../optimization/flash-attention.md#model-specific-handling)). The tower runs only on `input_features`, so text rows leave it idle.
+
 The DPO and SMPO configs (`examples/preference/gemma4/`, EP=8 at 4,096 tokens) keep gradient checkpointing and reserved 47 and 62 GiB per GPU over three steps at a full-length chosen/rejected pair; without it they reserved 98 and 111 GiB. The reward config (`examples/reward/gemma4/`) trains without it, reserved 96 GiB and so needs B200/B300; on 80 GB parts pass `--gradient_checkpointing=true`. The 32k SFT config keeps it.
 
 Online GRPO: `examples/grpo/online/gemma4/online-grpo-gemma4-26b-a4b-dapo-math.yaml`. Async GRPO with Environments: `examples/grpo/environmental/gemma4/vllm/` plus the `sglang/` ep1 siblings; both need `use_chunked_grpo_logprobs` for the 262k vocabulary, and the chunked sweep applies the head's `final_logit_softcapping` ([Memory and Throughput](../training-methods/async-grpo/performance.md#chunked-log-probs)). Either `rollout_backend` takes the weight sync ([Export](#export)).
@@ -99,6 +101,34 @@ The KV-repeat override is not what makes the global layers legal, since transfor
 
 Gemma 4 never reaches a varlen kernel, so `select_data_collator` rejects `padding_free` for it. The gate is the resolved `_attn_implementation`, and only `flash_attention_2/_3/_4` qualify. `packing: true` (what the example config uses) still isolates documents through per-document `position_ids`, at the cost of a dense mask over the flattened batch (side up to `per_device_train_batch_size * max_length`) instead of `cu_seqlens` ([Collators](../data/collators.md)).
 
+## Training chat template
+
+With thinking off, the hub's default, the generation prompt of the 26B-A4B and 31B opens every reply with a closed
+thought channel: `<|turn>model\n<|channel>thought\n<channel|>`. The released 26B-A4B writes that channel itself after a
+bare `<|turn>model\n`, on 24 of 24 UltraChat prompts at probability 1.0. Their hub template writes it in the generation
+prompt only, so a turn it renders for training follows a prefix the model never answers after. On one B300, the
+26B-A4B in bf16 scores 24 UltraChat reference answers (up to 384 tokens) at 7.73 nats a token after the bare turn,
+against 1.91 after the channel.
+
+The E2B and E4B hub templates write no channel in the generation prompt, so a turn they render for training already
+starts with it. Those checkpoints keep their stock template: `gemma4-chat.jinja` would add a channel they never write.
+
+The SFT, DPO, SMPO, self-distillation and offline GRPO recipes, all on the 26B-A4B, pin
+`jinja-templates/gemma4/gemma4-chat.jinja` with `force_chat_template: true`. With thinking on it is the hub template
+byte for byte. With thinking off, every model turn that carries no reasoning opens with the closed channel, since each
+was sampled after it. That includes past turns, where the hub writes none: one render of a multi-turn row trains its
+earlier turns too, and the checkpoint exports this template, so a server on it writes history as training did. A turn
+that a tool reply continues gets no channel, as the generation prompt after a reply writes none.
+
+SFT and preference runs pass no `enable_thinking`, so the template's default decides. Under `gemma4-chat.jinja` a turn
+carrying reasoning renders it with thinking off, a form no generation prompt opens. Rows carrying reasoning train under
+`gemma4-reasoning-effort.jinja`, which thinks by default and renders text only.
+
+A run rendering training rows through a template whose reply does not start with its generation prompt warns once
+([Dataset Formats → Chat templates](../data/dataset-formats.md#chat-templates)), and the 26B-A4B and 31B hub template
+is one. `tests/cpu/data/test_gemma4_chat_template.py` holds both shipped templates to their generation prompts on every
+row shape, and `gemma4-chat.jinja` to the hub render apart from the channel.
+
 ## Tool-call rows
 
 Gemma 4's `generation_config.json` lists `<|tool_response>` beside `<eos>` and `<turn|>`, so a served turn
@@ -113,7 +143,7 @@ its stop, then the answer and `<turn|>`, never the reply
 
 The async GRPO recipes pin `jinja-templates/gemma4/gemma4-reasoning-effort.jinja` with `force_chat_template: true`,
 and the servers run the same file (`VLLM_CHAT_TEMPLATE` / `SGLANG_CHAT_TEMPLATE` in the compose files). It
-is the hub template reduced to text-only tool use, with the media placeholders and the Gemma-native
+is the 26B-A4B and 31B hub template reduced to text-only tool use, with the media placeholders and the Gemma-native
 `tool_responses` branch dropped and an assistant turn rendering whatever reasoning it carries. It adds a
 system-turn line stating the episode's `reasoning_effort`, which the hub template has no variable for
 ([Effort templates](../training-methods/async-grpo/reasoning.md#effort-templates)).
@@ -123,8 +153,11 @@ system-turn line stating the episode's `reasoning_effort`, which the hub templat
   default keeps the two prompts identical.
 - `false` renders the hub's thinking-off form: no `<|think|>` marker, a model turn opened with an empty, closed
   `<|channel>thought\n<channel|>`, nothing after a tool response, and no system turn with nothing to say
-  ([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)).
-- A turn carrying no reasoning renders no thought channel, as in the hub template, so a history without carried
-  reasoning holds no empty block and `preserve_thinking` changes nothing.
+  ([Thinking off](../training-methods/async-grpo/reasoning.md#thinking-off)). Every past model turn opens with that
+  channel too, as in `gemma4-chat.jinja` ([Training chat template](#training-chat-template)), where the hub writes it
+  in the generation prompt only.
+- With thinking on, a turn carrying no reasoning renders no thought channel, as in the hub template, so a history
+  without carried reasoning holds no empty block and `preserve_thinking` changes nothing.
 
-`tests/cpu/config/test_gemma4_effort_template.py` holds each switch value to the hub render.
+`tests/cpu/config/test_gemma4_effort_template.py` holds each switch value to the hub render, the closed channel
+aside.

@@ -10,6 +10,7 @@ import torch.nn as nn
 from accelerate.data_loader import DataLoaderDispatcher, DataLoaderShard
 from accelerate.utils import send_to_device
 
+from halo.checkpoint.parallel.adapters import reject_adapters_over_drawn_weights
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
 from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers, free_unclaimed_ep_buffers
@@ -624,6 +625,8 @@ class DistributedTrainerMixin(
             self._top_level_model(), accelerate_manages_fsdp=self._accelerate_manages_fsdp
         )
         reject_unsaved_grown_vocabulary(self._top_level_model(), accelerate_manages_fsdp=self._accelerate_manages_fsdp)
+        # Before any step: every adapter save of such a run raises, or names the wrong base under accelerate's FSDP.
+        reject_adapters_over_drawn_weights(self._top_level_model())
         # FSDP2 needs one dtype per group; before the fp32_non_ep upcast so that mode wins.
         self._cast_peft_params_to_compute_dtype()
         # FP32 master weights before FSDP2 wrapping so it sees fp32 params and produces fp32 grads.
@@ -779,7 +782,7 @@ class DistributedTrainerMixin(
         if peft_model is not None and model_has_expert_lora(self.model):
             install_ep_aware_disable_adapter(peft_model)
         # Ahead of the merged-save gate, whose fold refusal names no export path for this mix.
-        reject_unexportable_tied_embedding_lora(self.model)
+        reject_unexportable_tied_embedding_lora(self.model, merge_expert_lora_on_save=config.merge_expert_lora_on_save)
         reject_unmergeable_expert_lora_save(
             self.model,
             merge_expert_lora_on_save=config.merge_expert_lora_on_save,
