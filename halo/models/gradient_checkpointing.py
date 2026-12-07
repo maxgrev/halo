@@ -591,7 +591,7 @@ def _device_total_vram_bytes(device: torch.device) -> int:
     return total
 
 
-def _dense_gc_reserve_gib(default: float = 13.0) -> float:
+def _dense_gc_reserve_gib(default: float = 11.0) -> float:
     """Single-GPU dense HBM-budgeted GC safety reserve (GiB), overridable via ``HALO_DENSE_GC_RESERVE_GIB``."""
     return env_float("HALO_DENSE_GC_RESERVE_GIB", default)
 
@@ -610,7 +610,7 @@ def estimate_dense_layer_activation_bytes(
     if fused_lora:
         use_memopt = muse_glimmer_memopt_swiglu_enabled() if memopt_swiglu is None else bool(memopt_swiglu)
         if use_memopt:
-            elems_per_token = 7 * hidden_size + (5 * intermediate_size) // 2 + 5 * q_dim
+            elems_per_token = 7 * hidden_size + 2 * intermediate_size + 5 * q_dim
         else:
             elems_per_token = 7 * hidden_size + (13 * intermediate_size) // 4 + 6 * q_dim
     else:
@@ -629,10 +629,12 @@ def estimate_dense_mlp_only_activation_bytes(
     elem_bytes: int = 2,
     *,
     memopt_swiglu: bool = True,
+    fused_lora: bool = False,
 ) -> int:
     """Conservative per-layer activation footprint (bytes) for MLP-direct + Attn-checkpointed execution."""
     if memopt_swiglu:
-        elems_per_token = 5 * hidden_size + (5 * intermediate_size) // 2
+        inter_elems = (17 * intermediate_size) // 8 if fused_lora else (5 * intermediate_size) // 2
+        elems_per_token = 5 * hidden_size + inter_elems
     else:
         elems_per_token = 5 * hidden_size + (7 * intermediate_size) // 2
     return max(1, int(num_tokens)) * max(1, elems_per_token) * max(2, int(elem_bytes))
@@ -767,7 +769,7 @@ def compute_dense_layer_budget(
     total_vram_bytes: int,
     allocated_bytes: int,
     *,
-    reserve_gib: float = 13.0,
+    reserve_gib: float = 11.0,
     elem_bytes: int = 2,
     fused_lora: bool = False,
     memopt_swiglu: bool | None = None,
@@ -852,6 +854,7 @@ def compute_dense_layer_budget(
                 intermediate_size,
                 elem_bytes=eb,
                 memopt_swiglu=use_memopt,
+                fused_lora=fused_lora,
             )
             delta_mlp = max(1, mlp_only_bytes - ckpt_input_bytes)
             if delta_mlp < delta_full:
@@ -901,12 +904,47 @@ def _infer_layer_dims(layer: nn.Module, hidden_size: int) -> tuple[int, int]:
     return int(inter), int(q_dim)
 
 
+def _is_full_attention_layer(layer: nn.Module) -> bool:
+    """True for layers whose self-attention uses full (non-sliding-window) quadratic attention."""
+    attn = getattr(layer, "self_attn", None)
+    return attn is not None and hasattr(attn, "sliding_window") and getattr(attn, "sliding_window", None) is None
+
+
+def _select_priority_layer_sets(
+    num_layers: int,
+    k_full: int,
+    k_mlp: int,
+    full_attn_indices: Sequence[int],
+) -> tuple[frozenset[int], frozenset[int]]:
+    """Assign ``k_full`` full-direct and ``k_mlp`` MLP-direct layer indices, prioritizing full-attention layers
+    first (eliminating O(T^2) attention recomputation) and back-loading remaining layers so highest indices free
+    first during backward."""
+    k_full = max(0, min(int(num_layers), int(k_full)))
+    k_mlp = max(0, min(int(num_layers) - k_full, int(k_mlp)))
+    if k_full >= num_layers:
+        return frozenset(range(num_layers)), frozenset()
+
+    full_attn_valid = [i for i in full_attn_indices if 0 <= i < num_layers]
+    full_attn_set = set(full_attn_valid)
+    full_order = list(reversed(full_attn_valid)) + [
+        i for i in range(num_layers - 1, -1, -1) if i not in full_attn_set
+    ]
+    full_sel = set(full_order[:k_full])
+    mlp_candidates = [i for i in range(num_layers - 1, -1, -1) if i not in full_sel]
+    mlp_sel = set(mlp_candidates[:k_mlp])
+    return frozenset(full_sel), frozenset(mlp_sel)
+
+
 class _DenseBudgetState:
     __slots__ = (
         "num_layers",
         "direct_start_idx",
         "offload_start_idx",
         "mlp_direct_start_idx",
+        "full_attn_indices",
+        "full_direct_indices",
+        "mlp_direct_indices",
+        "budget_logged_tokens",
         "reserve_gib",
         "stack",
         "is_fsdp",
@@ -923,6 +961,10 @@ class _DenseBudgetState:
         self.direct_start_idx = self.num_layers
         self.offload_start_idx = self.num_layers
         self.mlp_direct_start_idx = self.num_layers
+        self.full_attn_indices = tuple(i for i, layer in enumerate(self.stack) if _is_full_attention_layer(layer))
+        self.full_direct_indices: frozenset[int] = frozenset()
+        self.mlp_direct_indices: frozenset[int] = frozenset()
+        self.budget_logged_tokens: int = -1
         self.reserve_gib = reserve_gib
         self.is_fsdp = _stack_is_fsdp(self.stack)
         self.fsdp_checked_after_wrap = self.is_fsdp
@@ -975,6 +1017,8 @@ def _make_dense_budget_checkpoint_func(
                         state.direct_start_idx = state.num_layers
                         state.offload_start_idx = state.num_layers
                         state.mlp_direct_start_idx = state.num_layers
+                        state.full_direct_indices = frozenset()
+                        state.mlp_direct_indices = frozenset()
                         set_lora_save_xdrop_active(False)
                     else:
                         hidden_size = int(hs.shape[-1])
@@ -1017,6 +1061,9 @@ def _make_dense_budget_checkpoint_func(
                         state.direct_start_idx = state.num_layers - k_full
                         state.offload_start_idx = state.direct_start_idx
                         state.mlp_direct_start_idx = max(0, state.direct_start_idx - k_mlp)
+                        state.full_direct_indices, state.mlp_direct_indices = _select_priority_layer_sets(
+                            state.num_layers, k_full, k_mlp, state.full_attn_indices
+                        )
 
                         # When not all layers fit in HBM, stream overflow layers' large saved activations
                         # to pinned host RAM (zero GEMM recomputation) up to the safe host RAM budget.
@@ -1093,40 +1140,68 @@ def _make_dense_budget_checkpoint_func(
                                             )
                         elif state.offload_controller is not None:
                             state.offload_controller.reset_step()
-                trigger_layer = min(state.num_layers - 1, state.direct_start_idx + 1)
-                if layer_idx >= state.direct_start_idx:
-                    layer._halo_ckpt_attn_only = False
-                    _GC_HITS["direct_hits"] += 1
-                    out = function(*args, **kwargs)
-                    if (
-                        layer_idx == trigger_layer
-                        and state.offload_controller is not None
-                        and state.offload_start_idx < state.direct_start_idx
-                    ):
-                        first_t = out if isinstance(out, torch.Tensor) else (
-                            out[0] if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor) else None
-                        )
-                        if first_t is not None and first_t.requires_grad:
-                            ctrl = state.offload_controller
-                            first_t.register_hook(lambda grad, _c=ctrl: (_c.trigger_initial_prefetch(), grad)[1])
-                    return out
-                if layer_idx >= state.offload_start_idx and state.offload_controller is not None:
-                    layer._halo_ckpt_attn_only = False
-                    _GC_HITS["offload_direct_hits"] += 1
-                    with state.offload_controller.offload_layer(layer_idx):
+                        if (
+                            state.offload_start_idx >= state.direct_start_idx
+                            and num_tokens != state.budget_logged_tokens
+                        ):
+                            state.budget_logged_tokens = num_tokens
+                            full_attn_direct = sum(
+                                1 for idx in state.full_attn_indices if idx in state.full_direct_indices
+                            )
+                            logger.info(
+                                "Dense budgeted GC: num_layers=%d tokens=%d full_direct=%d (full_attn=%d) "
+                                "mlp_direct=%d ckpt=%d save_xdrop=%s",
+                                state.num_layers,
+                                num_tokens,
+                                len(state.full_direct_indices),
+                                full_attn_direct,
+                                len(state.mlp_direct_indices),
+                                state.num_layers - len(state.full_direct_indices) - len(state.mlp_direct_indices),
+                                save_xdrop,
+                            )
+                offload_active = (
+                    state.offload_start_idx < state.direct_start_idx and state.offload_controller is not None
+                )
+                if offload_active:
+                    trigger_layer = min(state.num_layers - 1, state.direct_start_idx + 1)
+                    if layer_idx >= state.direct_start_idx:
+                        layer._halo_ckpt_attn_only = False
+                        _GC_HITS["direct_hits"] += 1
                         out = function(*args, **kwargs)
-                    if layer_idx == trigger_layer:
-                        first_t = out if isinstance(out, torch.Tensor) else (
-                            out[0] if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor) else None
-                        )
-                        if first_t is not None and first_t.requires_grad:
-                            ctrl = state.offload_controller
-                            first_t.register_hook(lambda grad, _c=ctrl: (_c.trigger_initial_prefetch(), grad)[1])
-                    return out
-                if layer_idx >= state.mlp_direct_start_idx:
-                    layer._halo_ckpt_attn_only = True
-                    _GC_HITS["selective_direct_hits"] += 1
-                    return function(*args, **kwargs)
+                        if layer_idx == trigger_layer:
+                            first_t = out if isinstance(out, torch.Tensor) else (
+                                out[0] if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor) else None
+                            )
+                            if first_t is not None and first_t.requires_grad:
+                                ctrl = state.offload_controller
+                                first_t.register_hook(lambda grad, _c=ctrl: (_c.trigger_initial_prefetch(), grad)[1])
+                        return out
+                    if layer_idx >= state.offload_start_idx:
+                        layer._halo_ckpt_attn_only = False
+                        _GC_HITS["offload_direct_hits"] += 1
+                        with state.offload_controller.offload_layer(layer_idx):
+                            out = function(*args, **kwargs)
+                        if layer_idx == trigger_layer:
+                            first_t = out if isinstance(out, torch.Tensor) else (
+                                out[0] if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor) else None
+                            )
+                            if first_t is not None and first_t.requires_grad:
+                                ctrl = state.offload_controller
+                                first_t.register_hook(lambda grad, _c=ctrl: (_c.trigger_initial_prefetch(), grad)[1])
+                        return out
+                    if layer_idx >= state.mlp_direct_start_idx:
+                        layer._halo_ckpt_attn_only = True
+                        _GC_HITS["selective_direct_hits"] += 1
+                        return function(*args, **kwargs)
+                else:
+                    if layer_idx in state.full_direct_indices:
+                        layer._halo_ckpt_attn_only = False
+                        _GC_HITS["direct_hits"] += 1
+                        return function(*args, **kwargs)
+                    if layer_idx in state.mlp_direct_indices:
+                        layer._halo_ckpt_attn_only = True
+                        _GC_HITS["selective_direct_hits"] += 1
+                        return function(*args, **kwargs)
             elif layer_idx == 0:
                 set_lora_save_xdrop_active(False)
         elif layer_idx == 0 and training_forward:

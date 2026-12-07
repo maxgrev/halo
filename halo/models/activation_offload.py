@@ -54,7 +54,7 @@ def reset_activation_offload_stats() -> None:
 
 def dense_activation_offload_enabled() -> bool:
     """Master toggle for async pinned-CPU activation offload on dense decoder stacks."""
-    return env_flag("HALO_DENSE_ACTIVATION_OFFLOAD", True)
+    return env_flag("HALO_DENSE_ACTIVATION_OFFLOAD", False)
 
 
 def dense_activation_offload_fsdp_enabled() -> bool:

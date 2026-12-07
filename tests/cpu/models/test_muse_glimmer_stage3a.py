@@ -14,12 +14,16 @@ import torch
 import torch.nn as nn
 
 from halo.kernels.fused_lora import (
+    _get_lora_fwd_stream,
     _get_lora_wgrad_stream,
+    _lora_wgrad_stream_min_m,
+    fused_lora_fwd_stream_enabled,
     fused_lora_wgrad_stream_enabled,
 )
 from halo.models.activation_offload import (
     AsyncPinnedOffloadController,
     default_host_offload_budget_bytes,
+    dense_activation_offload_enabled,
     get_activation_offload_stats,
     reset_activation_offload_stats,
 )
@@ -29,6 +33,7 @@ from halo.models.families.muse_glimmer import (
 )
 from halo.models.gradient_checkpointing import (
     _GC_HITS,
+    _select_priority_layer_sets,
     install_dense_budgeted_gc,
     reset_checkpoint_scope_hits,
 )
@@ -121,7 +126,12 @@ def test_async_pinned_offload_skips_parameters_and_respects_host_budget():
     assert stats["tensors_budget_skipped"] > 0
 
 
-def test_dense_budget_gc_assigns_offload_range_when_overflowing():
+def test_dense_budget_gc_assigns_offload_range_when_overflowing(monkeypatch):
+    # Offload defaults to False on H200 (recompute beats PCIe DMA); verify opt-in env toggle enables it cleanly.
+    assert dense_activation_offload_enabled() is False
+    monkeypatch.setenv("HALO_DENSE_ACTIVATION_OFFLOAD", "1")
+    assert dense_activation_offload_enabled() is True
+
     class _FakeDecoderLayer(nn.Module):
         def __init__(self):
             super().__init__()
@@ -213,9 +223,70 @@ def test_lazy_frozen_vision_offload_and_restore(monkeypatch):
 
 def test_fused_lora_wgrad_stream_toggle_and_cpu_noop(monkeypatch):
     assert fused_lora_wgrad_stream_enabled() is True
+    assert fused_lora_fwd_stream_enabled() is True
+    assert _lora_wgrad_stream_min_m() == 2048
     assert _get_lora_wgrad_stream(torch.device("cpu")) is None
+    assert _get_lora_fwd_stream(torch.device("cpu"), 4096) is None
+    monkeypatch.setenv("HALO_FUSED_LORA_WGRAD_STREAM_MIN_M", "4096")
+    assert _lora_wgrad_stream_min_m() == 4096
     monkeypatch.setenv("HALO_FUSED_LORA_WGRAD_STREAM", "0")
+    monkeypatch.setenv("HALO_FUSED_LORA_FWD_STREAM", "0")
     assert fused_lora_wgrad_stream_enabled() is False
+    assert fused_lora_fwd_stream_enabled() is False
+
+
+def test_dense_budget_gc_prioritizes_full_attention_layers():
+    # 8 layers: indices 3 and 7 are full-attention (sliding_window=None); rest are sliding-window.
+    full_sel, mlp_sel = _select_priority_layer_sets(num_layers=8, k_full=3, k_mlp=3, full_attn_indices=(3, 7))
+    assert full_sel == frozenset({7, 3, 6})
+    assert mlp_sel == frozenset({5, 4, 2})
+    assert full_sel.isdisjoint(mlp_sel)
+
+    # Full-direct >= num_layers assigns every layer full-direct.
+    all_full, no_mlp = _select_priority_layer_sets(num_layers=8, k_full=8, k_mlp=0, full_attn_indices=(3, 7))
+    assert all_full == frozenset(range(8))
+    assert no_mlp == frozenset()
+
+    # Verify end-to-end _DenseBudgetState detection on sliding_window vs None layers.
+    class _FakeAttnLayer(nn.Module):
+        def __init__(self, sliding_window: int | None):
+            super().__init__()
+            self.mlp = nn.Module()
+            self.mlp.intermediate_size = 19968
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(6656, 4096, bias=False)
+            self.self_attn.sliding_window = sliding_window
+            self._supports_halo_ckpt_attn_only = True
+            self._gradient_checkpointing_func = lambda fn, *a, **kw: fn(*a, **kw)
+
+        def forward(self, hs):
+            return hs
+
+    class _FakeHybridModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList(
+                [_FakeAttnLayer(None if (i + 1) % 4 == 0 else 4096) for i in range(8)]
+            )
+
+    model = _FakeHybridModel()
+    assert install_dense_budgeted_gc(model, reserve_gib=11.0) == 8
+    reset_checkpoint_scope_hits()
+    hs = torch.zeros((1, 8192, 6656), dtype=torch.bfloat16)
+    with (
+        patch("halo.models.gradient_checkpointing._is_direct_eligible_tensor", return_value=True),
+        patch("halo.models.gradient_checkpointing._device_total_vram_bytes", return_value=int(139.8 * (1024**3))),
+        patch("torch.cuda.memory_allocated", return_value=int(112.0 * (1024**3))),
+        patch("halo.models.gradient_checkpointing.compute_dense_layer_budget", return_value=(2, 4, False)),
+    ):
+        for layer in model.layers:
+            hs = layer._gradient_checkpointing_func(layer.forward, hs)
+    # The 2 full-direct slots must go to full-attention layers 3 and 7 (_halo_ckpt_attn_only == False).
+    assert model.layers[3]._halo_ckpt_attn_only is False
+    assert model.layers[7]._halo_ckpt_attn_only is False
+    assert _GC_HITS["direct_hits"] == 2
+    assert _GC_HITS["selective_direct_hits"] == 4
+    assert _GC_HITS["checkpoint_hits"] == 2
 
 
 def test_host_offload_budget_divides_by_local_world_size():

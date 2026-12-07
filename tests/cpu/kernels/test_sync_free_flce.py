@@ -339,7 +339,13 @@ def test_choose_slab_rows_fixed_cap_policy(monkeypatch):
     monkeypatch.setenv("HALO_FLCE_LARGE_SLAB", "0")
     assert choose_slab_rows(24576, 131072, cuda_dev, elem_bytes=2) == (4096, 4096)
     monkeypatch.delenv("HALO_FLCE_LARGE_SLAB", raising=False)
-    # Large vocab > 160k -> 2048 cap.
+    # Large vocab 160k < V <= 220k on >= 120 GiB GPU -> 4096 cap (1.54 GiB slab); >220k or <120 GiB or flag off -> 2048.
+    assert choose_slab_rows(4095, 201088, cuda_dev, elem_bytes=2) == (4095, 4096)
+    assert choose_slab_rows(4095, 262144, cuda_dev, elem_bytes=2) == (2048, 2048)
+    monkeypatch.setenv("HALO_FLCE_LARGE_SLAB", "0")
+    assert choose_slab_rows(4095, 201088, cuda_dev, elem_bytes=2) == (2048, 2048)
+    monkeypatch.delenv("HALO_FLCE_LARGE_SLAB", raising=False)
+    monkeypatch.setattr(flce, "_device_total_vram_gib", lambda _dev: 80.0)
     assert choose_slab_rows(4095, 201088, cuda_dev, elem_bytes=2) == (2048, 2048)
     # Smaller GPU (< 75 GiB) -> 2048 cap.
     monkeypatch.setattr(flce, "_device_total_vram_gib", lambda _dev: 40.0)

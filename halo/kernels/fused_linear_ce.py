@@ -317,8 +317,12 @@ def choose_slab_rows(
     else:
         cap = 4096 if device.type == "cuda" and vocab_size <= 160_000 and elem_bytes <= 2 and vram_gib >= 75.0 else 2048
         if device.type == "cuda" and vocab_size > 160_000 and elem_bytes <= 2 and vram_gib >= 75.0:
-            cap = 2048
-            max_bytes = int(1.0 * (1024**3))
+            if vram_gib >= 120.0 and vocab_size <= 220_000 and env_flag("HALO_FLCE_LARGE_SLAB", True):
+                cap = 4096
+                max_bytes = int(1.75 * (1024**3))
+            else:
+                cap = 2048
+                max_bytes = int(1.0 * (1024**3))
         else:
             max_bytes = int(1.5 * (1024**3)) if vram_gib >= 75.0 else int(0.75 * (1024**3))
     row_bytes = max(vocab_size, 1) * max(elem_bytes, 1)

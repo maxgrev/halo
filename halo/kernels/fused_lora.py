@@ -18,7 +18,7 @@ import torch
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
-from halo.env import env_flag
+from halo.env import env_flag, env_int
 
 try:
     import triton
@@ -59,28 +59,77 @@ _COUNTS: dict[str, int] = {
     "xdrop_saved": 0,
     "swiglu_down_lora": 0,
     "wgrad_stream_overlaps": 0,
+    "fwd_stream_overlaps": 0,
 }
 
 _LORA_SAVE_XDROP_ACTIVE: bool = False
 _LORA_WGRAD_STREAMS: dict[int, torch.cuda.Stream] = {}
+_LORA_STREAM_EVENTS: dict[int, tuple[list[tuple[torch.cuda.Event, torch.cuda.Event]], int]] = {}
+_LORA_EVENT_RING_SIZE = 8
 
 
 def fused_lora_wgrad_stream_enabled() -> bool:
-    """Dynamic toggle for overlapping LoRA ``dA``/``dB`` backward GEMMs on a dedicated side stream."""
+    """Dynamic toggle for overlapping LoRA ``dA``/``dB``/``d_drop`` backward GEMMs on a dedicated side stream."""
     return env_flag("HALO_FUSED_LORA_WGRAD_STREAM", True)
 
 
-def _get_lora_wgrad_stream(device: torch.device) -> torch.cuda.Stream | None:
-    if not (fused_lora_wgrad_stream_enabled() and device.type == "cuda" and torch.cuda.is_available()):
-        return None
-    if torch.cuda.is_current_stream_capturing():
-        return None
+def fused_lora_fwd_stream_enabled() -> bool:
+    """Dynamic toggle for overlapping LoRA forward dropout + ``A`` GEMM behind frozen base GEMMs."""
+    return env_flag("HALO_FUSED_LORA_FWD_STREAM", True)
+
+
+def _lora_wgrad_stream_min_m() -> int:
+    """Minimum token rows ``m`` required to arm dual-stream LoRA overlap (default 2048 to avoid 1k launch overhead)."""
+    return max(1, env_int("HALO_FUSED_LORA_WGRAD_STREAM_MIN_M", 2048))
+
+
+def _get_or_create_lora_side_stream(device: torch.device) -> torch.cuda.Stream:
     idx = device.index if device.index is not None else torch.cuda.current_device()
     stream = _LORA_WGRAD_STREAMS.get(idx)
     if stream is None:
         stream = torch.cuda.Stream(device=device)
         _LORA_WGRAD_STREAMS[idx] = stream
     return stream
+
+
+def _next_lora_stream_events(device: torch.device) -> tuple[torch.cuda.Event, torch.cuda.Event]:
+    """Return a pre-allocated reusable ``(ready_evt, done_evt)`` pair from a per-device ring of 8."""
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    entry = _LORA_STREAM_EVENTS.get(idx)
+    if entry is None:
+        ring = [(torch.cuda.Event(), torch.cuda.Event()) for _ in range(_LORA_EVENT_RING_SIZE)]
+        _LORA_STREAM_EVENTS[idx] = (ring, 1)
+        return ring[0]
+    ring, cursor = entry
+    pair = ring[cursor]
+    _LORA_STREAM_EVENTS[idx] = (ring, (cursor + 1) & (_LORA_EVENT_RING_SIZE - 1))
+    return pair
+
+
+def _get_lora_wgrad_stream(device: torch.device, m: int = 2048) -> torch.cuda.Stream | None:
+    if not (
+        fused_lora_wgrad_stream_enabled()
+        and m >= _lora_wgrad_stream_min_m()
+        and device.type == "cuda"
+        and torch.cuda.is_available()
+    ):
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    return _get_or_create_lora_side_stream(device)
+
+
+def _get_lora_fwd_stream(device: torch.device, m: int = 2048) -> torch.cuda.Stream | None:
+    if not (
+        fused_lora_fwd_stream_enabled()
+        and m >= _lora_wgrad_stream_min_m()
+        and device.type == "cuda"
+        and torch.cuda.is_available()
+    ):
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    return _get_or_create_lora_side_stream(device)
 
 
 def fused_lora_enabled() -> bool:
@@ -2417,26 +2466,55 @@ class _FusedLoRALinearFn(torch.autograd.Function):
         if not x2d.is_contiguous():
             x2d = x2d.contiguous()
 
-        y2d = torch.mm(x2d, w.t())
         seed = _next_philox_seed() if (training and dropout_p > 0.0) else -1
         use_fused_mm = _can_use_fused_lora_matmul(x2d, (a,))
         saved_x_drop: torch.Tensor | None = None
-        if use_fused_mm:
-            h = _fused_philox_lora_a_fwd_1x(x2d, a, scaling, dropout_p, seed)
-            y2d.addmm_(h, b.t(), beta=1.0, alpha=1.0)
-            _COUNTS["fused_lora_matmul"] += 1
-        elif seed >= 0:
-            x_drop = _philox_dropout(x2d, dropout_p, seed, scale=scaling)
-            h = torch.mm(x_drop, a.t())
-            if _should_save_xdrop():
-                saved_x_drop = x_drop
-                _COUNTS["xdrop_saved"] += 1
-            else:
-                del x_drop
-            y2d.addmm_(h, b.t(), beta=1.0, alpha=1.0)
+        fwd_stream = _get_lora_fwd_stream(x2d.device, x2d.shape[0]) if not use_fused_mm else None
+        if fwd_stream is not None:
+            main_stream = torch.cuda.current_stream(x2d.device)
+            ready_evt, done_evt = _next_lora_stream_events(x2d.device)
+            ready_evt.record(main_stream)
+            y2d = torch.mm(x2d, w.t())
+            save_xdrop = _should_save_xdrop()
+            with torch.cuda.stream(fwd_stream):
+                fwd_stream.wait_event(ready_evt)
+                x2d.record_stream(fwd_stream)
+                a.record_stream(fwd_stream)
+                if seed >= 0:
+                    x_drop = _philox_dropout(x2d, dropout_p, seed, scale=scaling)
+                    h = torch.mm(x_drop, a.t())
+                    if save_xdrop:
+                        saved_x_drop = x_drop
+                        _COUNTS["xdrop_saved"] += 1
+                    else:
+                        del x_drop
+                else:
+                    h = torch.mm(x2d, a.t())
+                done_evt.record(fwd_stream)
+            main_stream.wait_event(done_evt)
+            h.record_stream(main_stream)
+            if saved_x_drop is not None:
+                saved_x_drop.record_stream(main_stream)
+            y2d.addmm_(h, b.t(), beta=1.0, alpha=1.0 if seed >= 0 else scaling)
+            _COUNTS["fwd_stream_overlaps"] += 1
         else:
-            h = torch.mm(x2d, a.t())
-            y2d.addmm_(h, b.t(), beta=1.0, alpha=scaling)
+            y2d = torch.mm(x2d, w.t())
+            if use_fused_mm:
+                h = _fused_philox_lora_a_fwd_1x(x2d, a, scaling, dropout_p, seed)
+                y2d.addmm_(h, b.t(), beta=1.0, alpha=1.0)
+                _COUNTS["fused_lora_matmul"] += 1
+            elif seed >= 0:
+                x_drop = _philox_dropout(x2d, dropout_p, seed, scale=scaling)
+                h = torch.mm(x_drop, a.t())
+                if _should_save_xdrop():
+                    saved_x_drop = x_drop
+                    _COUNTS["xdrop_saved"] += 1
+                else:
+                    del x_drop
+                y2d.addmm_(h, b.t(), beta=1.0, alpha=1.0)
+            else:
+                h = torch.mm(x2d, a.t())
+                y2d.addmm_(h, b.t(), beta=1.0, alpha=scaling)
 
         _COUNTS["single_linear"] += 1
         ctx.save_for_backward(x2d, w, a, b, h, saved_x_drop)
@@ -2467,16 +2545,18 @@ class _FusedLoRALinearFn(torch.autograd.Function):
             return dx, None, da, db, None, None, None
 
         pre_scaled = seed >= 0
-        wgrad_stream = _get_lora_wgrad_stream(dy2d.device) if (needs_x and (needs_a or needs_b)) else None
+        wgrad_stream = (
+            _get_lora_wgrad_stream(dy2d.device, dy2d.shape[0]) if (needs_x and (needs_a or needs_b)) else None
+        )
         if wgrad_stream is not None:
             main_stream = torch.cuda.current_stream(dy2d.device)
-            ready_evt = torch.cuda.Event()
+            ready_evt, done_evt = _next_lora_stream_events(dy2d.device)
             ready_evt.record(main_stream)
 
             # Critical path: launch heavy frozen-base dX GEMM on main_stream first.
             dx2d = torch.mm(dy2d, w)
 
-            # Concurrently on wgrad_stream: compute dB, dH, and dA behind base dX.
+            # Concurrently on wgrad_stream: compute dB, dH, dA, and (when dropout active) d_drop behind base dX.
             with torch.cuda.stream(wgrad_stream):
                 wgrad_stream.wait_event(ready_evt)
                 dy2d.record_stream(wgrad_stream)
@@ -2501,20 +2581,24 @@ class _FusedLoRALinearFn(torch.autograd.Function):
                     else:
                         x2d.record_stream(wgrad_stream)
                         da = torch.mm(dh.t(), x2d)
-                done_evt = torch.cuda.Event()
+                d_drop = None
+                if seed >= 0 and dh is not None:
+                    a.record_stream(wgrad_stream)
+                    d_drop = torch.mm(dh, a)
                 done_evt.record(wgrad_stream)
 
             main_stream.wait_event(done_evt)
             if db is not None:
                 db.record_stream(main_stream)
-            if dh is not None:
-                dh.record_stream(main_stream)
             if da is not None:
                 da.record_stream(main_stream)
+            if d_drop is not None:
+                d_drop.record_stream(main_stream)
+            elif dh is not None:
+                dh.record_stream(main_stream)
             _COUNTS["wgrad_stream_overlaps"] += 1
 
             if seed >= 0:
-                d_drop = torch.mm(dh, a)
                 _philox_dropout_bwd_add_inplace(dx2d, d_drop, dropout_p, seed, scale=scaling)
                 del d_drop
             else:
@@ -2587,43 +2671,84 @@ class _FusedPackedGateUpLoRAFn(torch.autograd.Function):
         if not x2d.is_contiguous():
             x2d = x2d.contiguous()
 
-        gu = torch.mm(x2d, w_packed.t())
-
         seed_g = _next_philox_seed() if (tr_g and p_g > 0.0) else -1
         seed_u = _next_philox_seed() if (tr_u and p_u > 0.0) else -1
         use_fused_mm = _can_use_fused_lora_matmul(x2d, (a_g, a_u))
         saved_xdg: torch.Tensor | None = None
         saved_xdu: torch.Tensor | None = None
-        if use_fused_mm:
-            if a_g.shape[0] == a_u.shape[0]:
-                h_g, h_u = _fused_philox_lora_a_fwd_2x(x2d, a_g, s_g, p_g, seed_g, a_u, s_u, p_u, seed_u)
-            else:
-                h_g = _fused_philox_lora_a_fwd_1x(x2d, a_g, s_g, p_g, seed_g)
-                h_u = _fused_philox_lora_a_fwd_1x(x2d, a_u, s_u, p_u, seed_u)
-            gu[:, :inter_size].addmm_(h_g, b_g.t(), beta=1.0, alpha=1.0)
-            gu[:, inter_size:].addmm_(h_u, b_u.t(), beta=1.0, alpha=1.0)
-            _COUNTS["fused_lora_matmul"] += 1
-        else:
+        fwd_stream = _get_lora_fwd_stream(x2d.device, x2d.shape[0]) if not use_fused_mm else None
+        if fwd_stream is not None:
+            main_stream = torch.cuda.current_stream(x2d.device)
+            ready_evt, done_evt = _next_lora_stream_events(x2d.device)
+            ready_evt.record(main_stream)
+            gu = torch.mm(x2d, w_packed.t())
             save_xdrop = _should_save_xdrop()
-            if seed_g >= 0 and seed_u >= 0:
-                x_dg, x_du = _philox_dropout_2x(x2d, p_g, seed_g, p_u, seed_u, s_g, s_u)
-                h_g = torch.mm(x_dg, a_g.t())
-                if save_xdrop:
-                    saved_xdg = x_dg
-                    _COUNTS["xdrop_saved"] += 1
+            with torch.cuda.stream(fwd_stream):
+                fwd_stream.wait_event(ready_evt)
+                x2d.record_stream(fwd_stream)
+                a_g.record_stream(fwd_stream)
+                a_u.record_stream(fwd_stream)
+                if seed_g >= 0 and seed_u >= 0:
+                    x_dg, x_du = _philox_dropout_2x(x2d, p_g, seed_g, p_u, seed_u, s_g, s_u)
+                    h_g = torch.mm(x_dg, a_g.t())
+                    if save_xdrop:
+                        saved_xdg = x_dg
+                        _COUNTS["xdrop_saved"] += 1
+                    else:
+                        del x_dg
+                    h_u = torch.mm(x_du, a_u.t())
+                    if save_xdrop:
+                        saved_xdu = x_du
+                        _COUNTS["xdrop_saved"] += 1
+                    else:
+                        del x_du
                 else:
-                    del x_dg
+                    if seed_g >= 0:
+                        x_dg = _philox_dropout(x2d, p_g, seed_g, scale=s_g)
+                        h_g = torch.mm(x_dg, a_g.t())
+                        if save_xdrop:
+                            saved_xdg = x_dg
+                            _COUNTS["xdrop_saved"] += 1
+                        else:
+                            del x_dg
+                    else:
+                        h_g = torch.mm(x2d, a_g.t())
+                    if seed_u >= 0:
+                        x_du = _philox_dropout(x2d, p_u, seed_u, scale=s_u)
+                        h_u = torch.mm(x_du, a_u.t())
+                        if save_xdrop:
+                            saved_xdu = x_du
+                            _COUNTS["xdrop_saved"] += 1
+                        else:
+                            del x_du
+                    else:
+                        h_u = torch.mm(x2d, a_u.t())
+                done_evt.record(fwd_stream)
+            main_stream.wait_event(done_evt)
+            h_g.record_stream(main_stream)
+            h_u.record_stream(main_stream)
+            if saved_xdg is not None:
+                saved_xdg.record_stream(main_stream)
+            if saved_xdu is not None:
+                saved_xdu.record_stream(main_stream)
+            gu[:, :inter_size].addmm_(h_g, b_g.t(), beta=1.0, alpha=1.0 if seed_g >= 0 else s_g)
+            gu[:, inter_size:].addmm_(h_u, b_u.t(), beta=1.0, alpha=1.0 if seed_u >= 0 else s_u)
+            _COUNTS["fwd_stream_overlaps"] += 1
+        else:
+            gu = torch.mm(x2d, w_packed.t())
+            if use_fused_mm:
+                if a_g.shape[0] == a_u.shape[0]:
+                    h_g, h_u = _fused_philox_lora_a_fwd_2x(x2d, a_g, s_g, p_g, seed_g, a_u, s_u, p_u, seed_u)
+                else:
+                    h_g = _fused_philox_lora_a_fwd_1x(x2d, a_g, s_g, p_g, seed_g)
+                    h_u = _fused_philox_lora_a_fwd_1x(x2d, a_u, s_u, p_u, seed_u)
                 gu[:, :inter_size].addmm_(h_g, b_g.t(), beta=1.0, alpha=1.0)
-                h_u = torch.mm(x_du, a_u.t())
-                if save_xdrop:
-                    saved_xdu = x_du
-                    _COUNTS["xdrop_saved"] += 1
-                else:
-                    del x_du
                 gu[:, inter_size:].addmm_(h_u, b_u.t(), beta=1.0, alpha=1.0)
+                _COUNTS["fused_lora_matmul"] += 1
             else:
-                if seed_g >= 0:
-                    x_dg = _philox_dropout(x2d, p_g, seed_g, scale=s_g)
+                save_xdrop = _should_save_xdrop()
+                if seed_g >= 0 and seed_u >= 0:
+                    x_dg, x_du = _philox_dropout_2x(x2d, p_g, seed_g, p_u, seed_u, s_g, s_u)
                     h_g = torch.mm(x_dg, a_g.t())
                     if save_xdrop:
                         saved_xdg = x_dg
@@ -2631,12 +2756,6 @@ class _FusedPackedGateUpLoRAFn(torch.autograd.Function):
                     else:
                         del x_dg
                     gu[:, :inter_size].addmm_(h_g, b_g.t(), beta=1.0, alpha=1.0)
-                else:
-                    h_g = torch.mm(x2d, a_g.t())
-                    gu[:, :inter_size].addmm_(h_g, b_g.t(), beta=1.0, alpha=s_g)
-
-                if seed_u >= 0:
-                    x_du = _philox_dropout(x2d, p_u, seed_u, scale=s_u)
                     h_u = torch.mm(x_du, a_u.t())
                     if save_xdrop:
                         saved_xdu = x_du
@@ -2645,8 +2764,31 @@ class _FusedPackedGateUpLoRAFn(torch.autograd.Function):
                         del x_du
                     gu[:, inter_size:].addmm_(h_u, b_u.t(), beta=1.0, alpha=1.0)
                 else:
-                    h_u = torch.mm(x2d, a_u.t())
-                    gu[:, inter_size:].addmm_(h_u, b_u.t(), beta=1.0, alpha=s_u)
+                    if seed_g >= 0:
+                        x_dg = _philox_dropout(x2d, p_g, seed_g, scale=s_g)
+                        h_g = torch.mm(x_dg, a_g.t())
+                        if save_xdrop:
+                            saved_xdg = x_dg
+                            _COUNTS["xdrop_saved"] += 1
+                        else:
+                            del x_dg
+                        gu[:, :inter_size].addmm_(h_g, b_g.t(), beta=1.0, alpha=1.0)
+                    else:
+                        h_g = torch.mm(x2d, a_g.t())
+                        gu[:, :inter_size].addmm_(h_g, b_g.t(), beta=1.0, alpha=s_g)
+
+                    if seed_u >= 0:
+                        x_du = _philox_dropout(x2d, p_u, seed_u, scale=s_u)
+                        h_u = torch.mm(x_du, a_u.t())
+                        if save_xdrop:
+                            saved_xdu = x_du
+                            _COUNTS["xdrop_saved"] += 1
+                        else:
+                            del x_du
+                        gu[:, inter_size:].addmm_(h_u, b_u.t(), beta=1.0, alpha=1.0)
+                    else:
+                        h_u = torch.mm(x2d, a_u.t())
+                        gu[:, inter_size:].addmm_(h_u, b_u.t(), beta=1.0, alpha=s_u)
 
         _COUNTS["packed_gate_up"] += 1
         ctx.save_for_backward(x2d, w_packed, a_g, b_g, h_g, a_u, b_u, h_u, saved_xdg, saved_xdu)
@@ -2707,19 +2849,19 @@ class _FusedPackedGateUpLoRAFn(torch.autograd.Function):
         pre_g = seed_g >= 0
         pre_u = seed_u >= 0
         wgrad_stream = (
-            _get_lora_wgrad_stream(dgu2d.device)
+            _get_lora_wgrad_stream(dgu2d.device, dgu2d.shape[0])
             if (needs_x and (needs_ag or needs_bg or needs_au or needs_bu))
             else None
         )
         if wgrad_stream is not None:
             main_stream = torch.cuda.current_stream(dgu2d.device)
-            ready_evt = torch.cuda.Event()
+            ready_evt, done_evt = _next_lora_stream_events(dgu2d.device)
             ready_evt.record(main_stream)
 
             # Critical path: launch packed 2*inter frozen-base dX GEMM on main_stream first.
             dx2d = torch.mm(dgu2d, w_packed)
 
-            # Concurrently on wgrad_stream: compute dB_g/u, dH_g/u, and dA_g/u behind base dX.
+            # Concurrently on wgrad_stream: compute dB_g/u, dH_g/u, dA_g/u, and d_drop_g/u behind base dX.
             with torch.cuda.stream(wgrad_stream):
                 wgrad_stream.wait_event(ready_evt)
                 dgu2d.record_stream(wgrad_stream)
@@ -2761,18 +2903,30 @@ class _FusedPackedGateUpLoRAFn(torch.autograd.Function):
                         da_u = torch.mm(d_hu.t(), x_du)
                         if seed_u >= 0:
                             del x_du
-                done_evt = torch.cuda.Event()
+                d_drop_g = None
+                d_drop_u = None
+                if seed_g >= 0 or seed_u >= 0:
+                    a_g.record_stream(wgrad_stream)
+                    a_u.record_stream(wgrad_stream)
+                    d_drop_g = torch.mm(d_hg, a_g)
+                    d_drop_u = torch.mm(d_hu, a_u)
                 done_evt.record(wgrad_stream)
 
             main_stream.wait_event(done_evt)
-            for t in (db_g, db_u, d_hg, d_hu, da_g, da_u):
+            for t in (db_g, db_u, da_g, da_u):
                 if t is not None:
                     t.record_stream(main_stream)
+            if d_drop_g is not None and d_drop_u is not None:
+                d_drop_g.record_stream(main_stream)
+                d_drop_u.record_stream(main_stream)
+            else:
+                if d_hg is not None:
+                    d_hg.record_stream(main_stream)
+                if d_hu is not None:
+                    d_hu.record_stream(main_stream)
             _COUNTS["wgrad_stream_overlaps"] += 1
 
             if seed_g >= 0 or seed_u >= 0:
-                d_drop_g = torch.mm(d_hg, a_g)
-                d_drop_u = torch.mm(d_hu, a_u)
                 _philox_dual_dropout_bwd_add_inplace(
                     dx2d, d_drop_g, p_g, seed_g, d_drop_u, p_u, seed_u, s_g, s_u
                 )
@@ -2913,8 +3067,6 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
         if not x2d.is_contiguous():
             x2d = x2d.contiguous()
 
-        qkvg = torch.mm(x2d, w_packed.t())
-
         seed_q = _next_philox_seed() if (tr_q and p_q > 0.0) else -1
         seed_k = _next_philox_seed() if (tr_k and p_k > 0.0) else -1
         seed_v = _next_philox_seed() if (tr_v and p_v > 0.0) else -1
@@ -2922,47 +3074,104 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
         saved_xdq: torch.Tensor | None = None
         saved_xdk: torch.Tensor | None = None
         saved_xdv: torch.Tensor | None = None
-        if use_fused_mm:
-            if a_q.shape[0] == a_k.shape[0] == a_v.shape[0]:
-                h_q, h_k, h_v = _fused_philox_lora_a_fwd_3x(
-                    x2d, a_q, s_q, p_q, seed_q, a_k, s_k, p_k, seed_k, a_v, s_v, p_v, seed_v
-                )
-            else:
-                h_q = _fused_philox_lora_a_fwd_1x(x2d, a_q, s_q, p_q, seed_q)
-                h_k = _fused_philox_lora_a_fwd_1x(x2d, a_k, s_k, p_k, seed_k)
-                h_v = _fused_philox_lora_a_fwd_1x(x2d, a_v, s_v, p_v, seed_v)
-            qkvg[:, :o1].addmm_(h_q, b_q.t(), beta=1.0, alpha=1.0)
-            qkvg[:, o1:o2].addmm_(h_k, b_k.t(), beta=1.0, alpha=1.0)
-            qkvg[:, o2:o3].addmm_(h_v, b_v.t(), beta=1.0, alpha=1.0)
-            _COUNTS["fused_lora_matmul"] += 1
-        else:
+        fwd_stream = _get_lora_fwd_stream(x2d.device, x2d.shape[0]) if not use_fused_mm else None
+        if fwd_stream is not None:
+            main_stream = torch.cuda.current_stream(x2d.device)
+            ready_evt, done_evt = _next_lora_stream_events(x2d.device)
+            ready_evt.record(main_stream)
+            qkvg = torch.mm(x2d, w_packed.t())
             save_xdrop = _should_save_xdrop()
-            if seed_q >= 0 and seed_k >= 0 and seed_v >= 0:
-                x_dq, x_dk, x_dv = _philox_dropout_3x(x2d, p_q, seed_q, p_k, seed_k, p_v, seed_v, s_q, s_k, s_v)
-                h_q = torch.mm(x_dq, a_q.t())
-                if save_xdrop:
-                    saved_xdq = x_dq
-                    _COUNTS["xdrop_saved"] += 1
+            with torch.cuda.stream(fwd_stream):
+                fwd_stream.wait_event(ready_evt)
+                x2d.record_stream(fwd_stream)
+                a_q.record_stream(fwd_stream)
+                a_k.record_stream(fwd_stream)
+                a_v.record_stream(fwd_stream)
+                if seed_q >= 0 and seed_k >= 0 and seed_v >= 0:
+                    x_dq, x_dk, x_dv = _philox_dropout_3x(x2d, p_q, seed_q, p_k, seed_k, p_v, seed_v, s_q, s_k, s_v)
+                    h_q = torch.mm(x_dq, a_q.t())
+                    if save_xdrop:
+                        saved_xdq = x_dq
+                        _COUNTS["xdrop_saved"] += 1
+                    else:
+                        del x_dq
+                    h_k = torch.mm(x_dk, a_k.t())
+                    if save_xdrop:
+                        saved_xdk = x_dk
+                        _COUNTS["xdrop_saved"] += 1
+                    else:
+                        del x_dk
+                    h_v = torch.mm(x_dv, a_v.t())
+                    if save_xdrop:
+                        saved_xdv = x_dv
+                        _COUNTS["xdrop_saved"] += 1
+                    else:
+                        del x_dv
                 else:
-                    del x_dq
+                    if seed_q >= 0:
+                        x_dq = _philox_dropout(x2d, p_q, seed_q, scale=s_q)
+                        h_q = torch.mm(x_dq, a_q.t())
+                        if save_xdrop:
+                            saved_xdq = x_dq
+                            _COUNTS["xdrop_saved"] += 1
+                        else:
+                            del x_dq
+                    else:
+                        h_q = torch.mm(x2d, a_q.t())
+                    if seed_k >= 0:
+                        x_dk = _philox_dropout(x2d, p_k, seed_k, scale=s_k)
+                        h_k = torch.mm(x_dk, a_k.t())
+                        if save_xdrop:
+                            saved_xdk = x_dk
+                            _COUNTS["xdrop_saved"] += 1
+                        else:
+                            del x_dk
+                    else:
+                        h_k = torch.mm(x2d, a_k.t())
+                    if seed_v >= 0:
+                        x_dv = _philox_dropout(x2d, p_v, seed_v, scale=s_v)
+                        h_v = torch.mm(x_dv, a_v.t())
+                        if save_xdrop:
+                            saved_xdv = x_dv
+                            _COUNTS["xdrop_saved"] += 1
+                        else:
+                            del x_dv
+                    else:
+                        h_v = torch.mm(x2d, a_v.t())
+                done_evt.record(fwd_stream)
+            main_stream.wait_event(done_evt)
+            h_q.record_stream(main_stream)
+            h_k.record_stream(main_stream)
+            h_v.record_stream(main_stream)
+            if saved_xdq is not None:
+                saved_xdq.record_stream(main_stream)
+            if saved_xdk is not None:
+                saved_xdk.record_stream(main_stream)
+            if saved_xdv is not None:
+                saved_xdv.record_stream(main_stream)
+            qkvg[:, :o1].addmm_(h_q, b_q.t(), beta=1.0, alpha=1.0 if seed_q >= 0 else s_q)
+            qkvg[:, o1:o2].addmm_(h_k, b_k.t(), beta=1.0, alpha=1.0 if seed_k >= 0 else s_k)
+            qkvg[:, o2:o3].addmm_(h_v, b_v.t(), beta=1.0, alpha=1.0 if seed_v >= 0 else s_v)
+            _COUNTS["fwd_stream_overlaps"] += 1
+        else:
+            qkvg = torch.mm(x2d, w_packed.t())
+            if use_fused_mm:
+                if a_q.shape[0] == a_k.shape[0] == a_v.shape[0]:
+                    h_q, h_k, h_v = _fused_philox_lora_a_fwd_3x(
+                        x2d, a_q, s_q, p_q, seed_q, a_k, s_k, p_k, seed_k, a_v, s_v, p_v, seed_v
+                    )
+                else:
+                    h_q = _fused_philox_lora_a_fwd_1x(x2d, a_q, s_q, p_q, seed_q)
+                    h_k = _fused_philox_lora_a_fwd_1x(x2d, a_k, s_k, p_k, seed_k)
+                    h_v = _fused_philox_lora_a_fwd_1x(x2d, a_v, s_v, p_v, seed_v)
                 qkvg[:, :o1].addmm_(h_q, b_q.t(), beta=1.0, alpha=1.0)
-                h_k = torch.mm(x_dk, a_k.t())
-                if save_xdrop:
-                    saved_xdk = x_dk
-                    _COUNTS["xdrop_saved"] += 1
-                else:
-                    del x_dk
                 qkvg[:, o1:o2].addmm_(h_k, b_k.t(), beta=1.0, alpha=1.0)
-                h_v = torch.mm(x_dv, a_v.t())
-                if save_xdrop:
-                    saved_xdv = x_dv
-                    _COUNTS["xdrop_saved"] += 1
-                else:
-                    del x_dv
                 qkvg[:, o2:o3].addmm_(h_v, b_v.t(), beta=1.0, alpha=1.0)
+                _COUNTS["fused_lora_matmul"] += 1
             else:
-                if seed_q >= 0:
-                    x_dq = _philox_dropout(x2d, p_q, seed_q, scale=s_q)
+                save_xdrop = _should_save_xdrop()
+                if seed_q >= 0 and seed_k >= 0 and seed_v >= 0:
+                    x_dq, x_dk, x_dv = _philox_dropout_3x(x2d, p_q, seed_q, p_k, seed_k, p_v, seed_v, s_q, s_k, s_v)
                     h_q = torch.mm(x_dq, a_q.t())
                     if save_xdrop:
                         saved_xdq = x_dq
@@ -2970,12 +3179,6 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
                     else:
                         del x_dq
                     qkvg[:, :o1].addmm_(h_q, b_q.t(), beta=1.0, alpha=1.0)
-                else:
-                    h_q = torch.mm(x2d, a_q.t())
-                    qkvg[:, :o1].addmm_(h_q, b_q.t(), beta=1.0, alpha=s_q)
-
-                if seed_k >= 0:
-                    x_dk = _philox_dropout(x2d, p_k, seed_k, scale=s_k)
                     h_k = torch.mm(x_dk, a_k.t())
                     if save_xdrop:
                         saved_xdk = x_dk
@@ -2983,12 +3186,6 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
                     else:
                         del x_dk
                     qkvg[:, o1:o2].addmm_(h_k, b_k.t(), beta=1.0, alpha=1.0)
-                else:
-                    h_k = torch.mm(x2d, a_k.t())
-                    qkvg[:, o1:o2].addmm_(h_k, b_k.t(), beta=1.0, alpha=s_k)
-
-                if seed_v >= 0:
-                    x_dv = _philox_dropout(x2d, p_v, seed_v, scale=s_v)
                     h_v = torch.mm(x_dv, a_v.t())
                     if save_xdrop:
                         saved_xdv = x_dv
@@ -2997,8 +3194,44 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
                         del x_dv
                     qkvg[:, o2:o3].addmm_(h_v, b_v.t(), beta=1.0, alpha=1.0)
                 else:
-                    h_v = torch.mm(x2d, a_v.t())
-                    qkvg[:, o2:o3].addmm_(h_v, b_v.t(), beta=1.0, alpha=s_v)
+                    if seed_q >= 0:
+                        x_dq = _philox_dropout(x2d, p_q, seed_q, scale=s_q)
+                        h_q = torch.mm(x_dq, a_q.t())
+                        if save_xdrop:
+                            saved_xdq = x_dq
+                            _COUNTS["xdrop_saved"] += 1
+                        else:
+                            del x_dq
+                        qkvg[:, :o1].addmm_(h_q, b_q.t(), beta=1.0, alpha=1.0)
+                    else:
+                        h_q = torch.mm(x2d, a_q.t())
+                        qkvg[:, :o1].addmm_(h_q, b_q.t(), beta=1.0, alpha=s_q)
+
+                    if seed_k >= 0:
+                        x_dk = _philox_dropout(x2d, p_k, seed_k, scale=s_k)
+                        h_k = torch.mm(x_dk, a_k.t())
+                        if save_xdrop:
+                            saved_xdk = x_dk
+                            _COUNTS["xdrop_saved"] += 1
+                        else:
+                            del x_dk
+                        qkvg[:, o1:o2].addmm_(h_k, b_k.t(), beta=1.0, alpha=1.0)
+                    else:
+                        h_k = torch.mm(x2d, a_k.t())
+                        qkvg[:, o1:o2].addmm_(h_k, b_k.t(), beta=1.0, alpha=s_k)
+
+                    if seed_v >= 0:
+                        x_dv = _philox_dropout(x2d, p_v, seed_v, scale=s_v)
+                        h_v = torch.mm(x_dv, a_v.t())
+                        if save_xdrop:
+                            saved_xdv = x_dv
+                            _COUNTS["xdrop_saved"] += 1
+                        else:
+                            del x_dv
+                        qkvg[:, o2:o3].addmm_(h_v, b_v.t(), beta=1.0, alpha=1.0)
+                    else:
+                        h_v = torch.mm(x2d, a_v.t())
+                        qkvg[:, o2:o3].addmm_(h_v, b_v.t(), beta=1.0, alpha=s_v)
 
         _COUNTS["packed_qkv_gate"] += 1
         ctx.save_for_backward(
@@ -3181,13 +3414,13 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
         pre_k = seed_k >= 0
         pre_v = seed_v >= 0
         wgrad_stream = (
-            _get_lora_wgrad_stream(x2d.device)
+            _get_lora_wgrad_stream(x2d.device, m)
             if (needs_x and (needs_aq or needs_bq or needs_ak or needs_bk or needs_av or needs_bv))
             else None
         )
         if wgrad_stream is not None:
             main_stream = torch.cuda.current_stream(x2d.device)
-            ready_evt = torch.cuda.Event()
+            ready_evt, done_evt = _next_lora_stream_events(x2d.device)
             ready_evt.record(main_stream)
 
             # Critical path: launch packed QKV+Gate frozen-base dX GEMM on main_stream first.
@@ -3197,7 +3430,7 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
                 else torch.mm(dqkvg, w_packed)
             )
 
-            # Concurrently on wgrad_stream: compute dB_q/k/v, dH_q/k/v, and dA_q/k/v behind base dX.
+            # Concurrently on wgrad_stream: compute dB_q/k/v, dH_q/k/v, dA_q/k/v, and d_drop_q/k/v behind base dX.
             with torch.cuda.stream(wgrad_stream):
                 wgrad_stream.wait_event(ready_evt)
                 for src_t in (dqkvg, dq_s, dk_s, dv_s, h_q, h_k, h_v, b_q, b_k, b_v):
@@ -3276,20 +3509,44 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
                         da_v = torch.mm(d_hv.t(), x_dv)
                         if seed_v >= 0:
                             del x_dv
-                done_evt = torch.cuda.Event()
-                done_evt.record(wgrad_stream)
 
-            main_stream.wait_event(done_evt)
-            for t in (db_q, db_k, db_v, d_hq, d_hk, d_hv, da_q, da_k, da_v):
-                if t is not None:
-                    t.record_stream(main_stream)
-            _COUNTS["wgrad_stream_overlaps"] += 1
-
-            if d_hq is not None and d_hk is not None and d_hv is not None:
-                if seed_q >= 0 or seed_k >= 0 or seed_v >= 0:
+                d_drop_q = None
+                d_drop_k = None
+                d_drop_v = None
+                all_three = d_hq is not None and d_hk is not None and d_hv is not None
+                if all_three and (seed_q >= 0 or seed_k >= 0 or seed_v >= 0):
+                    a_q.record_stream(wgrad_stream)
+                    a_k.record_stream(wgrad_stream)
+                    a_v.record_stream(wgrad_stream)
                     d_drop_q = torch.mm(d_hq, a_q)
                     d_drop_k = torch.mm(d_hk, a_k)
                     d_drop_v = torch.mm(d_hv, a_v)
+                elif not all_three:
+                    if d_hq is not None and seed_q >= 0:
+                        a_q.record_stream(wgrad_stream)
+                        d_drop_q = torch.mm(d_hq, a_q)
+                    if d_hk is not None and seed_k >= 0:
+                        a_k.record_stream(wgrad_stream)
+                        d_drop_k = torch.mm(d_hk, a_k)
+                    if d_hv is not None and seed_v >= 0:
+                        a_v.record_stream(wgrad_stream)
+                        d_drop_v = torch.mm(d_hv, a_v)
+                done_evt.record(wgrad_stream)
+
+            main_stream.wait_event(done_evt)
+            for t in (db_q, db_k, db_v, da_q, da_k, da_v, d_drop_q, d_drop_k, d_drop_v):
+                if t is not None:
+                    t.record_stream(main_stream)
+            if d_drop_q is None and d_hq is not None:
+                d_hq.record_stream(main_stream)
+            if d_drop_k is None and d_hk is not None:
+                d_hk.record_stream(main_stream)
+            if d_drop_v is None and d_hv is not None:
+                d_hv.record_stream(main_stream)
+            _COUNTS["wgrad_stream_overlaps"] += 1
+
+            if all_three:
+                if seed_q >= 0 or seed_k >= 0 or seed_v >= 0:
                     _philox_triple_dropout_bwd_add_inplace(
                         dx2d,
                         d_drop_q,
@@ -3311,19 +3568,18 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
                     dx2d.addmm_(d_hk, a_k, beta=1.0, alpha=1.0)
                     dx2d.addmm_(d_hv, a_v, beta=1.0, alpha=1.0)
             else:
-                for dh_b, a_b, p_b, seed_b, s_b in (
-                    (d_hq, a_q, p_q, seed_q, s_q),
-                    (d_hk, a_k, p_k, seed_k, s_k),
-                    (d_hv, a_v, p_v, seed_v, s_v),
+                for dh_b, ddrop_b, a_b, p_b, seed_b, s_b in (
+                    (d_hq, d_drop_q, a_q, p_q, seed_q, s_q),
+                    (d_hk, d_drop_k, a_k, p_k, seed_k, s_k),
+                    (d_hv, d_drop_v, a_v, p_v, seed_v, s_v),
                 ):
                     if dh_b is None:
                         continue
                     if seed_b >= 0:
-                        d_drop = torch.mm(dh_b, a_b)
-                        _philox_dropout_bwd_add_inplace(dx2d, d_drop, p_b, seed_b, scale=s_b)
-                        del d_drop
+                        _philox_dropout_bwd_add_inplace(dx2d, ddrop_b, p_b, seed_b, scale=s_b)
                     else:
                         dx2d.addmm_(dh_b, a_b, beta=1.0, alpha=1.0)
+                del d_drop_q, d_drop_k, d_drop_v
             dx = dx2d.view(orig_shape)
             return (
                 dx,
@@ -3588,15 +3844,41 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
                 WRITE_XDROP=True,
                 num_warps=_SWIGLU_NUM_WARPS,
             )
-            y2d = torch.mm(swiglu_out, w_down.t())
-            del swiglu_out
-            h = torch.mm(x_drop, a_down.t())
-            if _should_save_xdrop():
-                saved_x_drop = x_drop
-                _COUNTS["xdrop_saved"] += 1
+            fwd_stream = _get_lora_fwd_stream(gu2d.device, n_rows)
+            if fwd_stream is not None:
+                main_stream = torch.cuda.current_stream(gu2d.device)
+                ready_evt, done_evt = _next_lora_stream_events(gu2d.device)
+                ready_evt.record(main_stream)
+                y2d = torch.mm(swiglu_out, w_down.t())
+                del swiglu_out
+                save_xdrop = _should_save_xdrop()
+                with torch.cuda.stream(fwd_stream):
+                    fwd_stream.wait_event(ready_evt)
+                    x_drop.record_stream(fwd_stream)
+                    a_down.record_stream(fwd_stream)
+                    h = torch.mm(x_drop, a_down.t())
+                    if save_xdrop:
+                        saved_x_drop = x_drop
+                        _COUNTS["xdrop_saved"] += 1
+                    else:
+                        del x_drop
+                    done_evt.record(fwd_stream)
+                main_stream.wait_event(done_evt)
+                h.record_stream(main_stream)
+                if saved_x_drop is not None:
+                    saved_x_drop.record_stream(main_stream)
+                y2d.addmm_(h, b_down.t(), beta=1.0, alpha=1.0)
+                _COUNTS["fwd_stream_overlaps"] += 1
             else:
-                del x_drop
-            y2d.addmm_(h, b_down.t(), beta=1.0, alpha=1.0)
+                y2d = torch.mm(swiglu_out, w_down.t())
+                del swiglu_out
+                h = torch.mm(x_drop, a_down.t())
+                if _should_save_xdrop():
+                    saved_x_drop = x_drop
+                    _COUNTS["xdrop_saved"] += 1
+                else:
+                    del x_drop
+                y2d.addmm_(h, b_down.t(), beta=1.0, alpha=1.0)
         else:
             swiglu_out = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
             _mg_swiglu_packed_philox_fwd_kernel[
@@ -3620,10 +3902,28 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
                 WRITE_XDROP=False,
                 num_warps=_SWIGLU_NUM_WARPS,
             )
-            y2d = torch.mm(swiglu_out, w_down.t())
-            h = torch.mm(swiglu_out, a_down.t())
-            del swiglu_out
-            y2d.addmm_(h, b_down.t(), beta=1.0, alpha=scaling)
+            fwd_stream = _get_lora_fwd_stream(gu2d.device, n_rows)
+            if fwd_stream is not None:
+                main_stream = torch.cuda.current_stream(gu2d.device)
+                ready_evt, done_evt = _next_lora_stream_events(gu2d.device)
+                ready_evt.record(main_stream)
+                y2d = torch.mm(swiglu_out, w_down.t())
+                with torch.cuda.stream(fwd_stream):
+                    fwd_stream.wait_event(ready_evt)
+                    swiglu_out.record_stream(fwd_stream)
+                    a_down.record_stream(fwd_stream)
+                    h = torch.mm(swiglu_out, a_down.t())
+                    done_evt.record(fwd_stream)
+                main_stream.wait_event(done_evt)
+                del swiglu_out
+                h.record_stream(main_stream)
+                y2d.addmm_(h, b_down.t(), beta=1.0, alpha=scaling)
+                _COUNTS["fwd_stream_overlaps"] += 1
+            else:
+                y2d = torch.mm(swiglu_out, w_down.t())
+                h = torch.mm(swiglu_out, a_down.t())
+                del swiglu_out
+                y2d.addmm_(h, b_down.t(), beta=1.0, alpha=scaling)
 
         _COUNTS["swiglu_down_lora"] += 1
         ctx.save_for_backward(gu2d, w_down, a_down, b_down, h, saved_x_drop)
@@ -3645,13 +3945,13 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
 
         pre_scaled = seed >= 0
         wgrad_stream = (
-            _get_lora_wgrad_stream(dy2d.device)
+            _get_lora_wgrad_stream(dy2d.device, n_rows)
             if (needs_gu and n_rows > 0 and (needs_a or needs_b))
             else None
         )
         if wgrad_stream is not None:
             main_stream = torch.cuda.current_stream(dy2d.device)
-            ready_evt = torch.cuda.Event()
+            ready_evt, done_evt = _next_lora_stream_events(dy2d.device)
             ready_evt.record(main_stream)
 
             # Critical path: launch heavy frozen down_proj d_swiglu = dy @ W_down on main_stream first.
@@ -3659,7 +3959,7 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
             if d_swiglu.stride(1) != 1:
                 d_swiglu = d_swiglu.contiguous()
 
-            # Concurrently on wgrad_stream: compute dB, dH, and dA behind d_swiglu GEMM.
+            # Concurrently on wgrad_stream: compute dB, dH, dA, and (when dropout active) d_drop behind d_swiglu GEMM.
             with torch.cuda.stream(wgrad_stream):
                 wgrad_stream.wait_event(ready_evt)
                 dy2d.record_stream(wgrad_stream)
@@ -3729,21 +4029,27 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
                         )
                         da = torch.mm(dh.t(), swiglu_recomp)
                         del swiglu_recomp
-                done_evt = torch.cuda.Event()
+                d_drop = None
+                if seed >= 0 and dh is not None:
+                    a_down.record_stream(wgrad_stream)
+                    d_drop = torch.mm(dh, a_down)
+                    if d_drop.stride(1) != 1:
+                        d_drop = d_drop.contiguous()
                 done_evt.record(wgrad_stream)
 
             main_stream.wait_event(done_evt)
-            for t in (db, dh, da):
+            for t in (db, da):
                 if t is not None:
                     t.record_stream(main_stream)
+            if d_drop is not None:
+                d_drop.record_stream(main_stream)
+            elif dh is not None:
+                dh.record_stream(main_stream)
             _COUNTS["wgrad_stream_overlaps"] += 1
 
             dgu2d = torch.empty((n_rows, 2 * inter), device=gu2d.device, dtype=gu2d.dtype)
             grid = (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
             if seed >= 0:
-                d_drop = torch.mm(dh, a_down)
-                if d_drop.stride(1) != 1:
-                    d_drop = d_drop.contiguous()
                 inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
                 _mg_swiglu_packed_philox_bwd_kernel[grid](
                     gu2d,

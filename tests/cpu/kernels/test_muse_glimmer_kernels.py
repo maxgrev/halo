@@ -354,6 +354,7 @@ def test_layer_uses_fused_lora_and_counters(monkeypatch):
         "xdrop_saved": 0,
         "swiglu_down_lora": 0,
         "wgrad_stream_overlaps": 0,
+        "fwd_stream_overlaps": 0,
     }
     monkeypatch.delenv("HALO_FUSED_LORA_MATMUL", raising=False)
     monkeypatch.delenv("HALO_FUSED_LORA_NO_CAT_BWD", raising=False)
@@ -779,7 +780,7 @@ def test_wave3b_dense_layer_budget_selective_attn_ckpt_and_save_xdrop(monkeypatc
         fused_lora=True,
         supports_selective_attn_ckpt=True,
     )
-    assert 20 <= k_mlp_16k <= 30 and k_full_16k == 0
+    assert 20 <= k_full_16k + k_mlp_16k <= 32 and k_mlp_16k >= 20
     assert save_16k is False
 
     # 32k: calibrated ~8 layers skipping MLP recompute (1 full-direct + 7 MLP-direct, 0 allocator retries).
