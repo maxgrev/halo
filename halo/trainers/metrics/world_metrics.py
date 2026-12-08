@@ -320,13 +320,22 @@ def _world_states(
     layout: Schema,
     group: dist.ProcessGroup | None,
     key_mismatch_error: MismatchErrorFactory | None,
-    *,
-    prefolded: tuple[_RankFold, Schema] | None = None,
-    use_cpu_gloo: bool = False,
 ) -> tuple[dict[str, tuple[str, State]], Schema]:
     """COLLECTIVE over ``group``. While every rank's keys fit ``layout``, one SUM and one MAX all-reduce carry
     everything, so no width or host work grows with the world. A key outside it, a mismatch or a percentile takes one
     object gather."""
+    return _world_states_prefolded(records, layout, group, key_mismatch_error)
+
+
+def _world_states_prefolded(
+    records: Records,
+    layout: Schema,
+    group: dist.ProcessGroup | None,
+    key_mismatch_error: MismatchErrorFactory | None,
+    *,
+    prefolded: tuple[_RankFold, Schema] | None = None,
+    use_cpu_gloo: bool = False,
+) -> tuple[dict[str, tuple[str, State]], Schema]:
     if prefolded is not None:
         rank_fold, schema = prefolded
     else:
@@ -509,14 +518,22 @@ class WorldMetrics:
             rank_fold.device = torch.device("cpu")
             prefolded = (rank_fold, schema)
             use_cpu_gloo = (not is_multi_rank_run()) or (_world_gloo_group() is not None)
-        states, self._layouts[group] = _world_states(
-            records,
-            self._layouts.get(group, ()),
-            group,
-            key_mismatch_error,
-            prefolded=prefolded,
-            use_cpu_gloo=use_cpu_gloo,
-        )
+        if prefolded is not None:
+            states, self._layouts[group] = _world_states_prefolded(
+                records,
+                self._layouts.get(group, ()),
+                group,
+                key_mismatch_error,
+                prefolded=prefolded,
+                use_cpu_gloo=use_cpu_gloo,
+            )
+        else:
+            states, self._layouts[group] = _world_states(
+                records,
+                self._layouts.get(group, ()),
+                group,
+                key_mismatch_error,
+            )
         world: dict[str, float] = {}
         for key, (kind, state) in states.items():
             world.update(_KINDS[kind][1](key, *state))

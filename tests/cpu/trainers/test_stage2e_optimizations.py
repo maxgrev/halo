@@ -251,7 +251,7 @@ def test_adamw_steady_plan_bit_exact_parity_and_fallback(monkeypatch, include_fp
     assert len(fast_cap) == len(ref_cap)
     for (ft, fg, fi, fh, fn, fk), (rt, rg, ri, rh, rn, rk) in zip(fast_cap, ref_cap, strict=True):
         assert ft == rt and fg == rg and fn == rn and fk == rk
-        # Compare static rows + seed row exactly; grad offsets depend on pointer delta, check numel/first_prog/seed/p/ea/easq.
-        for row in (0, 1, 2, 3, 5, 6):
+        # Compare heap-independent rows: _ROW_FIRST_PROGRAM (0), _ROW_NUMEL (1), _ROW_SEED (2).
+        for row in (0, 1, 2):
             assert torch.equal(fi[row], ri[row]), f"index row {row} mismatch"
         assert torch.equal(fh, rh), "hparams mismatch"

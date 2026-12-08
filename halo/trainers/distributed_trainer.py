@@ -944,19 +944,6 @@ class DistributedTrainerMixin(
             generation=capacity_scope.generation + 1,
         )
 
-    def save_model(self, output_dir: str = None, _internal_call: bool = False):
-        """Restore canonical logical expert order before exporting or checkpointing EPLB-permuted EP layers."""
-        self._cached_top_level_src = None
-        self._cached_top_level_dst = None
-        if self._ep_config is not None:
-            try:
-                from halo.distributed.expert_parallel.eplb import restore_eplb_logical_order  # noqa: PLC0415
-
-                restore_eplb_logical_order(self._top_level_model(), self.optimizer)
-            except ImportError:
-                pass
-        return super().save_model(output_dir=output_dir, _internal_call=_internal_call)
-
     def _register_fsdp2_post_step_prefetch_hook(self) -> None:
         """Prefetch FSDP2 root + forward-prefetch chain right after FSDP2 AdamW chunks (overlapping EP expert AdamW)
         or right after ``optimizer.step()`` under ZeRO-2 so AllGather overlaps remaining compute, step-boundary

@@ -68,6 +68,15 @@ class CheckpointingMixin:
     def save_model(self, output_dir: str = None, _internal_call: bool = False):
         """Save under ``pristine_model_max_length``, or the run's sequence budget pinned on the tokenizer would persist
         as the exported model's served context."""
+        self._cached_top_level_src = None
+        self._cached_top_level_dst = None
+        if getattr(self, "_ep_config", None) is not None:
+            try:
+                from halo.distributed.expert_parallel.eplb import restore_eplb_logical_order  # noqa: PLC0415
+
+                restore_eplb_logical_order(self._top_level_model(), getattr(self, "optimizer", None))
+            except ImportError:
+                pass
         output_dir = output_dir or self.args.output_dir
         # A mid-training save can see the transient unsharded params of a forward, which the optimizer never stepped.
         # Every writer would read them, and the PEFT path's DTensor probe would mis-route to rank-0 save_pretrained.
