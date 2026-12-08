@@ -220,15 +220,34 @@ def _pooled_states(records: Records) -> dict[str, tuple[str, State]]:
 
 
 def _all_reduce_columns(
-    rank_fold: _RankFold, header: list[float], layout: Schema, group: dist.ProcessGroup | None
+    rank_fold: _RankFold,
+    header: list[float],
+    layout: Schema,
+    group: dist.ProcessGroup | None,
+    *,
+    use_cpu_gloo: bool = False,
 ) -> tuple[list[float], list[float], list[float]]:
     """COLLECTIVE over ``group``: ``header`` and the summed columns in one float64 SUM all-reduce, the max-folded ones
     in one MAX all-reduce, read back in one host sync."""
     sums, maxes = rank_fold.columns(layout)
     if not (header or sums or maxes):
         return [], [], []
-    columns = _column(header + sums + maxes, rank_fold.device or collective_device(group))
     summed = len(header) + len(sums)
+    if use_cpu_gloo and group is None:
+        cpu_vals = header + [float(x) for x in sums] + [float(x) for x in maxes]
+        columns = torch.tensor(cpu_vals, dtype=torch.float64)
+        if not is_multi_rank_run():
+            reduced = columns.tolist()
+            return reduced[: len(header)], reduced[len(header) : summed], reduced[summed:]
+        gloo_pg = _world_gloo_group()
+        if gloo_pg is not None:
+            if summed:
+                dist.all_reduce(columns[:summed], group=gloo_pg)
+            if maxes:
+                dist.all_reduce(columns[summed:], op=dist.ReduceOp.MAX, group=gloo_pg)
+            reduced = columns.tolist()
+            return reduced[: len(header)], reduced[len(header) : summed], reduced[summed:]
+    columns = _column(header + sums + maxes, rank_fold.device or collective_device(group))
     if is_multi_rank_run():
         columns = columns.to(collective_device(group))
         if summed:
@@ -260,12 +279,16 @@ def _reduce_over_layout(
     layout: Schema,
     group: dist.ProcessGroup | None,
     key_mismatch_error: MismatchErrorFactory | None,
+    *,
+    use_cpu_gloo: bool = False,
 ) -> dict[str, tuple[str, State]] | None:
     """COLLECTIVE over ``group``. The world states over ``layout``, or None on every rank when a rank's keys do not fit
     it or, with ``key_mismatch_error``, the ranks hold different keys."""
     held = {key for key, _ in schema}
     header = [float(not set(schema) <= set(layout)), float(bool(schema)), *(float(key in held) for key, _ in layout)]
-    (misfits, recording, *holders), sums, maxes = _all_reduce_columns(rank_fold, header, layout, group)
+    (misfits, recording, *holders), sums, maxes = _all_reduce_columns(
+        rank_fold, header, layout, group, use_cpu_gloo=use_cpu_gloo
+    )
     if misfits or (key_mismatch_error is not None and any(0 < count < recording for count in holders)):
         return None
     return _decoded(layout, sums, maxes, holders)
@@ -277,12 +300,14 @@ def _reduce_over_gathered_schemas(
     schema: Schema,
     group: dist.ProcessGroup | None,
     key_mismatch_error: MismatchErrorFactory | None,
+    *,
+    use_cpu_gloo: bool = False,
 ) -> tuple[dict[str, tuple[str, State]], Schema]:
     """COLLECTIVE over ``group``. The world states over the union of the ranks' keys, and that union;
     :func:`_union_schema` raises on every rank alike."""
     gathered = _gathered((schema, _pooled_states(records)), group)
     union = _union_schema([rank_schema for rank_schema, _ in gathered], key_mismatch_error)
-    _, sums, maxes = _all_reduce_columns(rank_fold, [], union, group)
+    _, sums, maxes = _all_reduce_columns(rank_fold, [], union, group, use_cpu_gloo=use_cpu_gloo)
     world = _decoded(union, sums, maxes)
     for key, kind in union:
         if _pooled(kind):
@@ -295,16 +320,26 @@ def _world_states(
     layout: Schema,
     group: dist.ProcessGroup | None,
     key_mismatch_error: MismatchErrorFactory | None,
+    *,
+    prefolded: tuple[_RankFold, Schema] | None = None,
+    use_cpu_gloo: bool = False,
 ) -> tuple[dict[str, tuple[str, State]], Schema]:
     """COLLECTIVE over ``group``. While every rank's keys fit ``layout``, one SUM and one MAX all-reduce carry
     everything, so no width or host work grows with the world. A key outside it, a mismatch or a percentile takes one
     object gather."""
-    rank_fold, schema = _RankFold(records), _schema(records)
+    if prefolded is not None:
+        rank_fold, schema = prefolded
+    else:
+        rank_fold, schema = _RankFold(records), _schema(records)
     if is_multi_rank_run() and not any(_pooled(kind) for _, kind in layout):
-        world = _reduce_over_layout(rank_fold, schema, layout, group, key_mismatch_error)
+        world = _reduce_over_layout(
+            rank_fold, schema, layout, group, key_mismatch_error, use_cpu_gloo=use_cpu_gloo
+        )
         if world is not None:
             return world, layout
-    world, union = _reduce_over_gathered_schemas(rank_fold, records, schema, group, key_mismatch_error)
+    world, union = _reduce_over_gathered_schemas(
+        rank_fold, records, schema, group, key_mismatch_error, use_cpu_gloo=use_cpu_gloo
+    )
     return world, tuple(sorted({**dict(layout), **dict(union)}.items()))
 
 
@@ -361,6 +396,43 @@ class WorldMetrics:
         self._records: Records = {}
         # Per group, the (key, kind) layout its ranks agreed on last, which the next flush reduces over.
         self._layouts: dict[dist.ProcessGroup | None, Schema] = {}
+        self._staged_pinned: torch.Tensor | None = None
+        self._staged_snapshot: tuple[int, Schema, _RankFold, tuple[tuple[str, int], ...]] | None = None
+        self._staged_ready: bool = False
+
+    def _clear_staged(self) -> None:
+        self._staged_snapshot = None
+        self._staged_ready = False
+
+    def stage_to_pinned_cpu(self) -> None:
+        """Non-blocking pre-stage of folded CUDA metric scalars into pinned host memory before optimizer.step()."""
+        if not env_flag("HALO_ASYNC_TR_LOSS_LOG", True) or not self._records:
+            self._clear_staged()
+            return
+        if any(_pooled(kind) for kind, _ in self._records.values()):
+            self._clear_staged()
+            return
+        rank_fold = _RankFold(self._records)
+        if rank_fold.device is None or rank_fold.device.type != "cuda":
+            self._clear_staged()
+            return
+        schema = _schema(self._records)
+        tensor_addrs = tuple(sorted(addr for addr, val in rank_fold._folded.items() if torch.is_tensor(val)))
+        if tensor_addrs:
+            stacked = torch.stack(
+                [rank_fold._folded[addr].detach().reshape(()).to(dtype=torch.float64) for addr in tensor_addrs]
+            )
+            n = len(tensor_addrs)
+            if self._staged_pinned is None or self._staged_pinned.numel() < n:
+                self._staged_pinned = torch.empty((max(n, 16),), dtype=torch.float64, pin_memory=True)
+            self._staged_pinned[:n].copy_(stacked, non_blocking=True)
+        self._staged_snapshot = (len(self._records), schema, rank_fold, tensor_addrs)
+        self._staged_ready = False
+
+    def mark_staged_ready(self) -> None:
+        """Mark the pinned host copy complete after its CUDA event has been synchronized."""
+        if self._staged_snapshot is not None:
+            self._staged_ready = True
 
     def __bool__(self) -> bool:
         return bool(self._records)
@@ -408,6 +480,7 @@ class WorldMetrics:
         self._record(key, "percentile", q, value)
 
     def _record(self, key: str, kind: str, *values: Count) -> None:
+        self._clear_staged()
         recorded, records = self._records.setdefault(key, (kind, []))
         if recorded != kind:
             raise ValueError(f"{key} was recorded as {recorded} and as {kind}")
@@ -422,8 +495,28 @@ class WorldMetrics:
     ) -> dict[str, float]:
         """COLLECTIVE over ``group`` (the world when None): every rank calls it, records or not. With
         ``key_mismatch_error`` every rank holding records must name the same keys, else every rank raises it."""
+        staged = self._staged_snapshot if (self._staged_ready and group is None) else None
+        self._clear_staged()
         records, self._records = self._records, {}
-        states, self._layouts[group] = _world_states(records, self._layouts.get(group, ()), group, key_mismatch_error)
+        prefolded: tuple[_RankFold, Schema] | None = None
+        use_cpu_gloo = False
+        if staged is not None and len(records) == staged[0]:
+            _, schema, rank_fold, tensor_addrs = staged
+            if tensor_addrs and self._staged_pinned is not None:
+                vals = self._staged_pinned[: len(tensor_addrs)].tolist()
+                for addr, val in zip(tensor_addrs, vals, strict=True):
+                    rank_fold._folded[addr] = val
+            rank_fold.device = torch.device("cpu")
+            prefolded = (rank_fold, schema)
+            use_cpu_gloo = (not is_multi_rank_run()) or (_world_gloo_group() is not None)
+        states, self._layouts[group] = _world_states(
+            records,
+            self._layouts.get(group, ()),
+            group,
+            key_mismatch_error,
+            prefolded=prefolded,
+            use_cpu_gloo=use_cpu_gloo,
+        )
         world: dict[str, float] = {}
         for key, (kind, state) in states.items():
             world.update(_KINDS[kind][1](key, *state))

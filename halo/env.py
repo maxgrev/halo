@@ -13,6 +13,9 @@ logger = logging.getLogger(__name__)
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
+_BYTES_TRUE = frozenset({b"1", b"true", b"yes", b"on", b"TRUE", b"True"})
+_BYTES_FALSE = frozenset({b"0", b"false", b"no", b"off", b"FALSE", b"False"})
+_ENCODED_ENV_KEYS: dict[str, bytes] = {}
 
 DEFAULT_NCCL_TIMEOUT_MINUTES = 30
 # Past this fraction of the NCCL watchdog, a rollout straggler leaves the cancelled rank too little margin to unwind.
@@ -45,13 +48,33 @@ def parse_flag(raw: str) -> bool | None:
 def env_flag(name: str, default: bool = False) -> bool:
     """Boolean env var, any case: ``1/true/yes/on`` → True, ``0/false/no/off`` → False, unset → ``default``. Any other
     value warns once per name and falls back to ``default``, so a typo cannot flip a default-on knob off."""
-    raw = os.environ.get(name)
-    if raw is None or not raw:
-        return default
-    if raw == "1":
-        return True
-    if raw == "0":
-        return False
+    environ = os.environ
+    data = getattr(environ, "_data", None)
+    if data is not None:
+        key = _ENCODED_ENV_KEYS.get(name)
+        if key is None:
+            key = environ.encodekey(name)
+            _ENCODED_ENV_KEYS[name] = key
+        raw_b = data.get(key)
+        if raw_b is None or not raw_b:
+            return default
+        if raw_b == b"1":
+            return True
+        if raw_b == b"0":
+            return False
+        if raw_b in _BYTES_TRUE:
+            return True
+        if raw_b in _BYTES_FALSE:
+            return False
+        raw = environ.decodevalue(raw_b)
+    else:
+        raw = environ.get(name)
+        if raw is None or not raw:
+            return default
+        if raw == "1":
+            return True
+        if raw == "0":
+            return False
     if not _is_set(raw):
         return default
     value = parse_flag(raw)

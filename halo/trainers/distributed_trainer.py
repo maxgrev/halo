@@ -1,11 +1,13 @@
 """The trainer spine every distributed trainer composes before its TRL/HF base; each concern lives in a sibling
 module."""
 
+import gc
 import logging
 from collections.abc import Mapping
 from typing import Any, ClassVar, Literal
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from accelerate.data_loader import DataLoaderDispatcher, DataLoaderShard
 from accelerate.utils import send_to_device
@@ -26,7 +28,7 @@ from halo.distributed.parallelism_rules import (
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag, env_non_negative_int, env_positive_int
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
@@ -1018,9 +1020,35 @@ class DistributedTrainerMixin(
         self.optimizer.register_step_post_hook(_post_step_prefetch)
         self._fsdp2_post_step_prefetch_registered = True
 
+    def _maybe_sync_python_gc(self) -> None:
+        """Pause unsynchronized cyclic GC on multi-rank CUDA steps so random ranks do not trigger 200ms STW pauses
+        mid-backward while peer ranks spin at DeepEP/NCCL barriers. Re-enabled cleanly in ``_finalize_training``."""
+        if not (
+            env_flag("HALO_SYNC_PYTHON_GC", True)
+            and torch.cuda.is_available()
+            and dist.is_initialized()
+            and dist.get_world_size() > 1
+        ):
+            return
+        step = int(getattr(getattr(self, "state", None), "global_step", 0))
+        if step < 1:
+            return
+        if not getattr(self, "_gc_paused_for_training", False):
+            if gc.isenabled():
+                gc.collect()
+                gc.disable()
+                self._gc_paused_for_training = True
+                self._gc_last_sync_step = step
+            return
+        interval = env_positive_int("HALO_SYNC_PYTHON_GC_INTERVAL", 50)
+        if step > getattr(self, "_gc_last_sync_step", 0) and step % interval == 0:
+            gc.collect(1)
+            self._gc_last_sync_step = step
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
+        self._maybe_sync_python_gc()
         self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
         self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:

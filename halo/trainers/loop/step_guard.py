@@ -3,6 +3,7 @@ all-reduced global gradient norm, so every rank reaches the same one. Non-finite
 everywhere."""
 
 import functools
+import gc
 import logging
 import math
 import types
@@ -41,6 +42,8 @@ class NonFiniteStepGuardMixin:
     _verdict_copied: torch.cuda.Event | None = None
     _verdict_tr_loss: torch.Tensor | None = None
     _verdict_tr_loss_step: int = -1
+    _verdict_norm_val: float = math.nan
+    _verdict_norm_step: int = -1
     _fast_log_tr_loss_override: tuple[torch.Tensor, float] | None = None
     _nonfinite_streak = 0
     _nonfinite_steps_skipped = 0
@@ -140,6 +143,12 @@ class NonFiniteStepGuardMixin:
             if self._verdict_tr_loss is None:
                 self._verdict_tr_loss = torch.empty((), dtype=torch.float32, pin_memory=norm.is_cuda)
             self._verdict_tr_loss.copy_(self._tr_loss.detach().float(), non_blocking=True)
+        if env_flag("HALO_ASYNC_TR_LOSS_LOG", True):
+            loss_metrics = getattr(self, "_loss_metrics", None)
+            if isinstance(loss_metrics, dict):
+                train_metrics = loss_metrics.get("train")
+                if train_metrics is not None and hasattr(train_metrics, "stage_to_pinned_cpu"):
+                    train_metrics.stage_to_pinned_cpu()
         if self._verdict_copied is not None:
             self._verdict_copied.record(torch.cuda.current_stream(norm.device))
         return torch.isfinite(norm).logical_not_()
@@ -153,7 +162,14 @@ class NonFiniteStepGuardMixin:
         if self._verdict_copied is not None:
             self._verdict_copied.synchronize()
         norm = float(self._verdict_norm)
+        self._verdict_norm_val = norm
+        self._verdict_norm_step = step
         self._verdict_tr_loss_step = step if (math.isfinite(norm) and self._verdict_tr_loss is not None) else -1
+        loss_metrics = getattr(self, "_loss_metrics", None)
+        if isinstance(loss_metrics, dict):
+            train_metrics = loss_metrics.get("train")
+            if train_metrics is not None and hasattr(train_metrics, "mark_staged_ready"):
+                train_metrics.mark_staged_ready()
         optimizer.settle_step(skipped=not math.isfinite(norm))
         self._record_verdict(step, norm)
 
@@ -255,11 +271,38 @@ class NonFiniteStepGuardMixin:
                     self._fast_log_tr_loss_override = (tr_loss, mean_val)
             else:
                 self._fast_log_tr_loss_override = (tr_loss, local_val)
+        patched_trainer_mod = None
+        orig_nested_gather = None
+        if self._fast_log_tr_loss_override is not None:
+            if self._verdict_norm_step == int(self.state.global_step):
+                if args and isinstance(args[0], torch.Tensor):
+                    args = (float(self._verdict_norm_val), *args[1:])
+                elif "grad_norm" in kwargs and isinstance(kwargs["grad_norm"], torch.Tensor):
+                    kwargs = dict(kwargs)
+                    kwargs["grad_norm"] = float(self._verdict_norm_val)
+            try:
+                import transformers.trainer as _hf_trainer  # noqa: PLC0415
+            except Exception:
+                _hf_trainer = None
+            if _hf_trainer is not None and hasattr(_hf_trainer, "nested_gather"):
+                orig_nested_gather = _hf_trainer.nested_gather
+                _target_loss, _mean_val = self._fast_log_tr_loss_override
+
+                def _fast_nested_gather(tensors, *ng_args, **ng_kwargs):
+                    if tensors is _target_loss:
+                        return torch.tensor([_mean_val], dtype=torch.float32)
+                    return orig_nested_gather(tensors, *ng_args, **ng_kwargs)
+
+                _hf_trainer.nested_gather = _fast_nested_gather
+                patched_trainer_mod = _hf_trainer
         try:
             super()._maybe_log_save_evaluate(tr_loss, *args, **kwargs)
         finally:
+            if patched_trainer_mod is not None and orig_nested_gather is not None:
+                patched_trainer_mod.nested_gather = orig_nested_gather
             self._fast_log_tr_loss_override = None
             self._verdict_tr_loss_step = -1
+            self._verdict_norm_step = -1
         self._window_loss_scale = 1.0
         if self._globalstep_last_logged == self.state.global_step:
             self._window_steps_skipped = 0
@@ -274,6 +317,9 @@ class NonFiniteStepGuardMixin:
     def _finalize_training(self, *args, **kwargs):
         """Read the last step's verdict, so a final non-finite step is reported; ``train_loss`` is over applied steps,
         NaN at none."""
+        if getattr(self, "_gc_paused_for_training", False):
+            gc.enable()
+            self._gc_paused_for_training = False
         self._settle_device_verdict()
         if self._run_steps_skipped:
             steps = self.state.global_step - self._initial_global_step
