@@ -29,7 +29,7 @@ from halo.distributed.expert_parallel.deepep.capacity import (
     layers_need_capacity_allreduce,
 )
 from halo.kernels import nemotron_mamba_graph as mamba_graph_mod
-from halo.trainers.distributed_trainer import DistributedTrainer
+from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 
 
@@ -209,7 +209,7 @@ def test_deepep_backend_needs_capacity_allreduce_and_prefetch_skip(monkeypatch):
     assert layers_need_capacity_allreduce([mock_layer_no_attr]) is True
     assert layers_need_capacity_allreduce([]) is False
 
-    # Verify DistributedTrainer._prefetch_ep_capacity_scope skips prefetch_async for V1-only layers and runs for V2/mock.
+    # Verify DistributedTrainerMixin._prefetch_ep_capacity_scope skips prefetch_async for V1-only layers and runs for V2/mock.
     prefetch_calls: list[tuple[Any, ...]] = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -231,13 +231,13 @@ def test_deepep_backend_needs_capacity_allreduce_and_prefetch_skip(monkeypatch):
                 _top_level_model=lambda: SimpleNamespace(config=SimpleNamespace()),
             )
 
-        DistributedTrainer._prefetch_ep_capacity_scope(_make_trainer([legacy_layer]), fake_inputs)
+        DistributedTrainerMixin._prefetch_ep_capacity_scope(_make_trainer([legacy_layer]), fake_inputs)
         assert prefetch_calls == [], "V1 legacy backend must skip redundant capacity prefetch_async"
 
-        DistributedTrainer._prefetch_ep_capacity_scope(_make_trainer([elastic_layer]), fake_inputs)
+        DistributedTrainerMixin._prefetch_ep_capacity_scope(_make_trainer([elastic_layer]), fake_inputs)
         assert len(prefetch_calls) == 1
 
-        DistributedTrainer._prefetch_ep_capacity_scope(_make_trainer([mock_layer_no_attr]), fake_inputs)
+        DistributedTrainerMixin._prefetch_ep_capacity_scope(_make_trainer([mock_layer_no_attr]), fake_inputs)
         assert len(prefetch_calls) == 2
     finally:
         capacity_scope.open_forwards = prev_open
