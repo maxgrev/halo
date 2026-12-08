@@ -337,6 +337,34 @@ class GradientClippingMixin:
             caches[cache_key] = group
         return group
 
+    def _same_process_group(
+        self, fsdp_group: dist.ProcessGroup | None, ep_group: dist.ProcessGroup | None
+    ) -> bool:
+        """True when ``fsdp_group`` and ``ep_group`` provably span the exact same process group / rank set."""
+        if fsdp_group is ep_group:
+            return True
+        world = getattr(getattr(dist, "group", None), "WORLD", None)
+        if world is not None and (
+            (fsdp_group is None and ep_group is world) or (ep_group is None and fsdp_group is world)
+        ):
+            return True
+        caches = getattr(self, "_param_id_caches", None)
+        cache_key = ("same_pg", id(fsdp_group), id(ep_group))
+        if isinstance(caches, dict) and cache_key in caches:
+            return bool(caches[cache_key])
+        same = False
+        if dist.is_initialized():
+            try:
+                world_ranks = tuple(range(dist.get_world_size()))
+                r1 = world_ranks if fsdp_group is None else tuple(dist.get_process_group_ranks(fsdp_group))
+                r2 = world_ranks if ep_group is None else tuple(dist.get_process_group_ranks(ep_group))
+                same = r1 == r2
+            except (TypeError, ValueError, RuntimeError):
+                same = False
+        if isinstance(caches, dict):
+            caches[cache_key] = same
+        return same
+
     def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
@@ -344,6 +372,8 @@ class GradientClippingMixin:
         buckets = self._bucket_grad_shards(params)
         total_norm_sq: torch.Tensor | None = local_grad_norm_sq(buckets["other"], device=device) if buckets["other"] else None
 
+        ep_cfg = self._ep_config
+        fused_fsdp_ep = False
         if self._device_mesh is not None:
             mesh_sq = self._reduce_shard_norm_buckets(
                 local_grad_norm_sq(buckets["tp1d"], device=device),
@@ -352,13 +382,28 @@ class GradientClippingMixin:
             )
             total_norm_sq = mesh_sq if total_norm_sq is None else total_norm_sq + mesh_sq
         elif self._fsdp_wrapped:
-            fsdp_sq = local_grad_norm_sq(buckets["fsdp_full"], device=device)
-            dist.all_reduce(fsdp_sq, op=dist.ReduceOp.SUM, group=self._cached_fsdp_full_group())
-            total_norm_sq = fsdp_sq if total_norm_sq is None else total_norm_sq + fsdp_sq
+            fsdp_group = self._cached_fsdp_full_group()
+            if (
+                ep_cfg is not None
+                and ep_cfg.expert_tp_size <= 1
+                and ep_cfg.dispatch_ep_group is not None
+                and self._same_process_group(fsdp_group, ep_cfg.dispatch_ep_group)
+            ):
+                fsdp_sq = local_grad_norm_sq(buckets["fsdp_full"], device=device)
+                expert_norm_sq = local_grad_norm_sq(buckets["expert"], device=device)
+                if (expert_divisor := _deferred_expert_divide_divisor(self)) is not None:
+                    expert_norm_sq = expert_norm_sq * ((1.0 / expert_divisor) ** 2)
+                combined_sq = fsdp_sq + expert_norm_sq
+                dist.all_reduce(combined_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
+                total_norm_sq = combined_sq if total_norm_sq is None else total_norm_sq + combined_sq
+                fused_fsdp_ep = True
+            else:
+                fsdp_sq = local_grad_norm_sq(buckets["fsdp_full"], device=device)
+                dist.all_reduce(fsdp_sq, op=dist.ReduceOp.SUM, group=fsdp_group)
+                total_norm_sq = fsdp_sq if total_norm_sq is None else total_norm_sq + fsdp_sq
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
-        if ep_cfg is not None:
+        if ep_cfg is not None and not fused_fsdp_ep:
             expert_norm_sq = local_grad_norm_sq(buckets["expert"], device=device)
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)

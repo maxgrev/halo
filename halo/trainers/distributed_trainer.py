@@ -16,7 +16,11 @@ from halo.checkpoint.parallel.adapters import reject_adapters_over_drawn_weights
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
 from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers, free_unclaimed_ep_buffers
-from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, register_forward_generation_hook
+from halo.distributed.expert_parallel.deepep.capacity import (
+    capacity_scope,
+    layers_need_capacity_allreduce,
+    register_forward_generation_hook,
+)
 from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
@@ -921,7 +925,7 @@ class DistributedTrainerMixin(
         ):
             return
         ep_layers = self._ep_layers()
-        if not ep_layers:
+        if not ep_layers or not layers_need_capacity_allreduce(ep_layers):
             return
         model_cfg = getattr(self._top_level_model(), "config", None)
         if config_declares_multimodality(model_cfg):

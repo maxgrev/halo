@@ -54,6 +54,97 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 _FSDP_POST_STEP_PREFETCH_HITS = 0
+_FSDP_STATIC_AG_WRAPPED_PARAMS = 0
+_FSDP_STATIC_AG_REUSE_SKIPS = 0
+_FSDP_STATIC_AG_RELEASES = 0
+
+
+def get_fsdp_static_all_gather_stats() -> dict[str, int]:
+    """Return counters for FSDP2 persistent static all-gather buffer reuse."""
+    return {
+        "wrapped_params": _FSDP_STATIC_AG_WRAPPED_PARAMS,
+        "reuse_skips": _FSDP_STATIC_AG_REUSE_SKIPS,
+        "releases": _FSDP_STATIC_AG_RELEASES,
+    }
+
+
+def reset_fsdp_static_all_gather_stats() -> None:
+    """Reset FSDP2 persistent static all-gather buffer counters."""
+    global _FSDP_STATIC_AG_WRAPPED_PARAMS, _FSDP_STATIC_AG_REUSE_SKIPS, _FSDP_STATIC_AG_RELEASES
+    _FSDP_STATIC_AG_WRAPPED_PARAMS = 0
+    _FSDP_STATIC_AG_REUSE_SKIPS = 0
+    _FSDP_STATIC_AG_RELEASES = 0
+
+
+def _install_static_all_gather_buffers(group: FSDPParamGroup) -> int:
+    """Keep per-param ``_all_gather_outputs`` storage resident across ``reshard()`` under ``SHARD_GRAD_OP``
+    (``reshard_after_forward=False``) so every unsharded weight preserves its exact ``data_ptr()`` across steps
+    (enabling CUDA-graph replay and eliminating per-step ``storage.resize_(0)/resize_(N)`` churn) with zero extra
+    peak forward/backward HBM. Freed cleanly by :func:`release_fsdp2_static_all_gather_buffers` and
+    :func:`reshard_fsdp2_modules`."""
+    global _FSDP_STATIC_AG_WRAPPED_PARAMS
+    if not env_flag("HALO_FSDP_STATIC_ALLGATHER_BUF", True):
+        return 0
+    if getattr(group, "post_forward_mesh_info", None) is not None:
+        return 0
+    fsdp_params = getattr(group, "fsdp_params", None)
+    if not fsdp_params:
+        return 0
+    if any(getattr(p, "offload_to_cpu", False) for p in fsdp_params):
+        return 0
+
+    wrapped = 0
+    for fsdp_param in fsdp_params:
+        if getattr(fsdp_param, "_halo_orig_free_unsharded_param", None) is not None:
+            fsdp_param._halo_static_ag_active = True
+            continue
+        orig_free = getattr(fsdp_param, "free_unsharded_param", None)
+        if not callable(orig_free) or not hasattr(fsdp_param, "_all_gather_outputs"):
+            continue
+        fsdp_param._halo_orig_free_unsharded_param = orig_free
+        fsdp_param._halo_static_ag_active = True
+
+        def _make_static_free(param: Any, fallback: Any):
+            def _static_free_unsharded_param() -> None:
+                global _FSDP_STATIC_AG_REUSE_SKIPS
+                if getattr(param, "_halo_static_ag_active", False) and not getattr(
+                    param, "_unsharded_inner_tensors", None
+                ):
+                    _FSDP_STATIC_AG_REUSE_SKIPS += 1
+                    return
+                fallback()
+
+            return _static_free_unsharded_param
+
+        fsdp_param.free_unsharded_param = _make_static_free(fsdp_param, orig_free)
+        wrapped += 1
+
+    _FSDP_STATIC_AG_WRAPPED_PARAMS += wrapped
+    return wrapped
+
+
+def release_fsdp2_static_all_gather_buffers(model: nn.Module, *, keep_enabled: bool = True) -> int:
+    """Free retained static ``_all_gather_outputs`` storages on every sharded FSDP2 param of ``model``.
+
+    When ``keep_enabled=False``, also disables future static retention until re-installed.
+    """
+    global _FSDP_STATIC_AG_RELEASES
+    released = 0
+    for group in fsdp2_param_groups(model):
+        group_is_unsharded = bool(getattr(group, "is_unsharded", False))
+        for fsdp_param in getattr(group, "fsdp_params", ()):
+            orig_free = getattr(fsdp_param, "_halo_orig_free_unsharded_param", None)
+            if not callable(orig_free):
+                continue
+            prev_active = bool(getattr(fsdp_param, "_halo_static_ag_active", False))
+            fsdp_param._halo_static_ag_active = False
+            if not group_is_unsharded:
+                orig_free()
+                released += 1
+            if keep_enabled and prev_active:
+                fsdp_param._halo_static_ag_active = True
+    _FSDP_STATIC_AG_RELEASES += released
+    return released
 
 
 def get_fsdp_post_step_prefetch_hits() -> int:
@@ -815,7 +906,7 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
         with record_function(group._with_fqn("FSDP::post_backward_async_reduce")), torch.no_grad():
             _drain_completed_async_rs(comm_ctx)
             pending_existing = getattr(comm_ctx, "_halo_pending_rs", None)
-            max_pending = max(1, env_non_negative_int("HALO_FSDP_MAX_PENDING_ASYNC_RS", 1))
+            max_pending = max(1, env_non_negative_int("HALO_FSDP_MAX_PENDING_ASYNC_RS", 2))
             if pending_existing:
                 while len(pending_existing) >= max_pending:
                     _finalize_async_rs_entry(pending_existing.pop(0))
@@ -1343,7 +1434,7 @@ def apply_fsdp2_per_layer(
             sharded += 1
             if explicit_prefetch and unit_roots:
                 _set_forward_prefetch(unit_roots[-1], [lm_head], async_prefetch=async_prefetch)
-            defer_lm_head_rs = not reshard_after_forward and env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", False)
+            defer_lm_head_rs = not reshard_after_forward and env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", True)
             _install_lm_head_backbone_hook(embed_backbone, lm_head, defer_post_backward=defer_lm_head_rs)
             if defer_lm_head_rs:
                 _defer_lm_head_post_backward(lm_head)
@@ -1378,6 +1469,16 @@ def apply_fsdp2_per_layer(
     if device_type == "cuda" and env_flag("HALO_FSDP_ASYNC_REDUCE_SCATTER", True):
         for group in fsdp2_param_groups(model):
             _install_async_reduce_scatter(group)
+
+    if device_type == "cuda" and not reshard_after_forward and env_flag("HALO_FSDP_STATIC_ALLGATHER_BUF", True):
+        vision_group_ids = {
+            id(vmod._get_fsdp_state()._fsdp_param_group)
+            for vmod in isolated_vision_groups
+            if isinstance(vmod, FSDPModule) and vmod._get_fsdp_state()._fsdp_param_group is not None
+        }
+        for group in fsdp2_param_groups(model):
+            if id(group) not in vision_group_ids:
+                _install_static_all_gather_buffers(group)
 
     if isolated_vision_groups:
         _install_isolated_vision_media_unshard_hook(model, isolated_vision_groups, dp_mesh)
@@ -1569,8 +1670,22 @@ def reshard_fsdp2_modules(model: nn.Module) -> None:
     """Re-register every FSDP2 module's sharded DTensor params before a state-dict API call (per-rank). An eval forward
     leaves the transient unsharded params registered: ``get_optimizer_state_dict`` maps params by identity
     (``KeyError: 0``) and ``set_model_state_dict`` would write into buffers the next unshard discards."""
-    for module in fsdp2_modules(model):
-        module.reshard()
+    groups = fsdp2_param_groups(model)
+    reactivate: list[Any] = []
+    for group in groups:
+        for fsdp_param in getattr(group, "fsdp_params", ()):
+            if getattr(fsdp_param, "_halo_static_ag_active", False):
+                fsdp_param._halo_static_ag_active = False
+                reactivate.append(fsdp_param)
+    try:
+        for module in fsdp2_modules(model):
+            module.reshard()
+        # Groups that were already sharded skip free_unsharded_param inside module.reshard(); release retained
+        # static storages explicitly so eval/checkpointing never holds extra unsharded weight buffers.
+        release_fsdp2_static_all_gather_buffers(model, keep_enabled=False)
+    finally:
+        for fsdp_param in reactivate:
+            fsdp_param._halo_static_ag_active = True
 
 
 def fsdp2_param_groups(model: nn.Module) -> list[FSDPParamGroup]:

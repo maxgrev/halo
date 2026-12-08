@@ -32,6 +32,7 @@ from halo.kernels.fused_lora import (
 from halo.kernels.muse_glimmer import muse_glimmer_memopt_swiglu_dense_enabled
 from halo.models.activation_offload import (
     AsyncPinnedOffloadController,
+    activation_offload_min_bytes,
     default_host_offload_budget_bytes,
     dense_activation_offload_enabled,
     dense_activation_offload_fsdp_enabled,
@@ -935,6 +936,47 @@ def _select_priority_layer_sets(
     return frozenset(full_sel), frozenset(mlp_sel)
 
 
+def _select_interleaved_offload_sets(
+    num_layers: int,
+    k_full_hbm: int,
+    k_mlp_hbm: int,
+    n_offload: int,
+    full_attn_indices: Sequence[int],
+) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
+    """Assign ``k_full_hbm`` full-direct, ``k_mlp_hbm`` HBM MLP-direct, and ``n_offload`` interleaved
+    offloaded-MLP layer indices so PCIe DMA overlaps evenly with HBM-resident compute layers."""
+    k_full_clamped = max(0, min(int(num_layers), int(k_full_hbm)))
+    if k_full_clamped >= num_layers:
+        return frozenset(range(num_layers)), frozenset(), frozenset()
+
+    full_attn_valid = [i for i in full_attn_indices if 0 <= i < num_layers]
+    full_attn_set = set(full_attn_valid)
+    full_order = list(reversed(full_attn_valid)) + [
+        i for i in range(num_layers - 1, -1, -1) if i not in full_attn_set
+    ]
+    full_sel = set(full_order[:k_full_clamped])
+
+    pool = [i for i in range(num_layers) if i not in full_sel]
+    n_offload_clamped = min(len(pool), max(0, int(n_offload)))
+    offload_mlp_sel: set[int] = set()
+    if n_offload_clamped > 0:
+        pool_len = len(pool)
+        for j in range(n_offload_clamped):
+            pos = min(pool_len - 1, int((j + 0.5) * pool_len / n_offload_clamped))
+            offload_mlp_sel.add(pool[pos])
+        if len(offload_mlp_sel) < n_offload_clamped:
+            for idx in pool:
+                if idx not in offload_mlp_sel:
+                    offload_mlp_sel.add(idx)
+                    if len(offload_mlp_sel) == n_offload_clamped:
+                        break
+
+    rem_pool = [i for i in pool if i not in offload_mlp_sel]
+    k_mlp_clamped = max(0, min(len(rem_pool), int(k_mlp_hbm)))
+    mlp_sel = set(list(reversed(rem_pool))[:k_mlp_clamped])
+    return frozenset(full_sel), frozenset(mlp_sel), frozenset(offload_mlp_sel)
+
+
 class _DenseBudgetState:
     __slots__ = (
         "num_layers",
@@ -944,6 +986,8 @@ class _DenseBudgetState:
         "full_attn_indices",
         "full_direct_indices",
         "mlp_direct_indices",
+        "offload_mlp_indices",
+        "offload_trigger_layer",
         "budget_logged_tokens",
         "reserve_gib",
         "stack",
@@ -964,6 +1008,8 @@ class _DenseBudgetState:
         self.full_attn_indices = tuple(i for i, layer in enumerate(self.stack) if _is_full_attention_layer(layer))
         self.full_direct_indices: frozenset[int] = frozenset()
         self.mlp_direct_indices: frozenset[int] = frozenset()
+        self.offload_mlp_indices: frozenset[int] = frozenset()
+        self.offload_trigger_layer: int = max(0, self.num_layers - 1)
         self.budget_logged_tokens: int = -1
         self.reserve_gib = reserve_gib
         self.is_fsdp = _stack_is_fsdp(self.stack)
@@ -1019,6 +1065,8 @@ def _make_dense_budget_checkpoint_func(
                         state.mlp_direct_start_idx = state.num_layers
                         state.full_direct_indices = frozenset()
                         state.mlp_direct_indices = frozenset()
+                        state.offload_mlp_indices = frozenset()
+                        state.offload_trigger_layer = max(0, state.num_layers - 1)
                         set_lora_save_xdrop_active(False)
                     else:
                         hidden_size = int(hs.shape[-1])
@@ -1064,11 +1112,21 @@ def _make_dense_budget_checkpoint_func(
                         state.full_direct_indices, state.mlp_direct_indices = _select_priority_layer_sets(
                             state.num_layers, k_full, k_mlp, state.full_attn_indices
                         )
+                        state.offload_mlp_indices = frozenset()
+                        state.offload_trigger_layer = max(0, state.num_layers - 1)
 
-                        # When not all layers fit in HBM, stream overflow layers' large saved activations
-                        # to pinned host RAM (zero GEMM recomputation) up to the safe host RAM budget.
+                        # When overflow layers would fall back to full checkpoint recomputation, stream ONLY
+                        # those overflow layers' large selective-MLP activations to pinned host RAM, interleaved
+                        # evenly with HBM-resident layers so PCIe DMA overlaps with compute across the stack.
+                        has_ckpt_overflow = (k_full + k_mlp) < state.num_layers
+                        upgrade_attn = (
+                            k_full < state.num_layers
+                            and (k_full + k_mlp) == state.num_layers
+                            and env_flag("HALO_DENSE_ACTIVATION_OFFLOAD_UPGRADE_ATTN", False)
+                        )
                         offload_allowed = (
                             k_full < state.num_layers
+                            and (has_ckpt_overflow or upgrade_attn)
                             and max_override < 0
                             and dense_activation_offload_enabled()
                             and (not state.is_fsdp or dense_activation_offload_fsdp_enabled())
@@ -1080,15 +1138,28 @@ def _make_dense_budget_checkpoint_func(
                                 local_ws = max(local_ws, dist.get_world_size())
                             host_budget = default_host_offload_budget_bytes(local_world_size=local_ws)
                             if host_budget > 0:
-                                est_layer_bytes = estimate_dense_layer_activation_bytes(
-                                    num_tokens,
-                                    hidden_size,
-                                    inter_size,
-                                    q_dim,
-                                    elem_bytes=hs.element_size(),
-                                    fused_lora=use_fused_lora,
+                                eb = hs.element_size()
+                                if state.supports_selective_attn_ckpt and use_fused_lora:
+                                    est_offload_bytes = max(1, num_tokens) * (2 * inter_size + hidden_size) * eb
+                                    min_tensor_bytes = max(
+                                        64 * 1024 * 1024,
+                                        int(0.75 * num_tokens * hidden_size * eb),
+                                    )
+                                else:
+                                    est_offload_bytes = estimate_dense_layer_activation_bytes(
+                                        num_tokens,
+                                        hidden_size,
+                                        inter_size,
+                                        q_dim,
+                                        elem_bytes=eb,
+                                        fused_lora=use_fused_lora,
+                                    )
+                                    min_tensor_bytes = activation_offload_min_bytes()
+                                prefetch_hbm_need = 2 * est_offload_bytes
+                                max_possible_offload = min(
+                                    state.num_layers, host_budget // max(1, est_offload_bytes)
                                 )
-                                prefetch_hbm_need = 2 * est_layer_bytes
+                                small_residual_bytes = max_possible_offload * 64 * 1024 * 1024
                                 avail_hbm = max(
                                     0,
                                     total_vram
@@ -1096,54 +1167,79 @@ def _make_dense_budget_checkpoint_func(
                                     - (state.fsdp_overhead_bytes if state.is_fsdp else 0)
                                     - int(effective_reserve * (1024**3)),
                                 )
-                                if avail_hbm > prefetch_hbm_need:
-                                    # Reserve 2-layer prefetch window + 32 MiB/offloaded-layer small residual tensors.
-                                    max_possible_offload = min(
-                                        state.num_layers, host_budget // max(1, est_layer_bytes)
+                                if avail_hbm > prefetch_hbm_need + small_residual_bytes:
+                                    k_full_hbm, k_mlp_hbm, _ = compute_dense_layer_budget(
+                                        state.num_layers,
+                                        num_tokens,
+                                        hidden_size,
+                                        inter_size,
+                                        q_dim,
+                                        total_vram,
+                                        alloc_now,
+                                        reserve_gib=effective_reserve
+                                        + (prefetch_hbm_need + small_residual_bytes) / (1024**3),
+                                        elem_bytes=eb,
+                                        fused_lora=use_fused_lora,
+                                        extra_overhead_bytes=state.fsdp_overhead_bytes if state.is_fsdp else 0,
+                                        is_fsdp=state.is_fsdp,
+                                        supports_selective_attn_ckpt=state.supports_selective_attn_ckpt,
                                     )
-                                    small_residual_bytes = max_possible_offload * 32 * 1024 * 1024
-                                    k_direct_safe = min(
-                                        k_full,
-                                        max(
-                                            0,
-                                            (avail_hbm - prefetch_hbm_need - small_residual_bytes)
-                                            // max(1, est_layer_bytes),
-                                        ),
-                                    )
-                                    state.direct_start_idx = state.num_layers - k_direct_safe
-                                    rem_layers = state.direct_start_idx
-                                    n_offload = min(rem_layers, host_budget // max(1, est_layer_bytes))
+                                    n_rem = max(0, state.num_layers - k_full_hbm - k_mlp_hbm)
+                                    n_offload = min(n_rem, host_budget // max(1, est_offload_bytes))
                                     if n_offload > 0:
                                         if state.offload_controller is None:
                                             state.offload_controller = AsyncPinnedOffloadController(
                                                 device=hs.device,
                                                 host_budget_bytes=host_budget,
+                                                min_tensor_bytes=min_tensor_bytes,
                                             )
                                         else:
                                             state.offload_controller.set_host_budget(host_budget)
+                                            state.offload_controller.set_min_tensor_bytes(min_tensor_bytes)
                                         state.offload_controller.reset_step()
-                                        state.offload_start_idx = state.direct_start_idx - n_offload
-                                        # Any remaining layers beyond host RAM safely standard-checkpoint (no k_mlp double-count).
-                                        state.mlp_direct_start_idx = state.offload_start_idx
-                                        if not state.offload_logged:
+                                        (
+                                            state.full_direct_indices,
+                                            state.mlp_direct_indices,
+                                            state.offload_mlp_indices,
+                                        ) = _select_interleaved_offload_sets(
+                                            state.num_layers,
+                                            k_full_hbm,
+                                            k_mlp_hbm,
+                                            n_offload,
+                                            state.full_attn_indices,
+                                        )
+                                        state.offload_trigger_layer = min(
+                                            state.num_layers - 1, max(state.offload_mlp_indices) + 2
+                                        )
+                                        state.direct_start_idx = state.num_layers - len(state.full_direct_indices)
+                                        state.offload_start_idx = max(
+                                            0, state.direct_start_idx - len(state.offload_mlp_indices)
+                                        )
+                                        state.mlp_direct_start_idx = max(
+                                            0, state.offload_start_idx - len(state.mlp_direct_indices)
+                                        )
+                                        if num_tokens != state.budget_logged_tokens:
+                                            state.budget_logged_tokens = num_tokens
                                             state.offload_logged = True
                                             logger.info(
-                                                "Dense activation_offload armed: num_layers=%d tokens=%d "
-                                                "hbm_direct=%d offload_direct=%d ckpt=%d host_budget=%.1fGiB (local_ws=%d)",
+                                                "Dense interleaved activation_offload armed: num_layers=%d tokens=%d "
+                                                "full_direct=%d mlp_direct=%d offload_mlp=%d ckpt=%d min_mb=%.0f "
+                                                "host_budget=%.1fGiB",
                                                 state.num_layers,
                                                 num_tokens,
-                                                state.num_layers - state.direct_start_idx,
-                                                state.direct_start_idx - state.offload_start_idx,
-                                                state.offload_start_idx,
+                                                len(state.full_direct_indices),
+                                                len(state.mlp_direct_indices),
+                                                len(state.offload_mlp_indices),
+                                                state.num_layers
+                                                - len(state.full_direct_indices)
+                                                - len(state.mlp_direct_indices)
+                                                - len(state.offload_mlp_indices),
+                                                min_tensor_bytes / (1024 * 1024),
                                                 host_budget / (1024**3),
-                                                local_ws,
                                             )
-                        elif state.offload_controller is not None:
+                        if not state.offload_mlp_indices and state.offload_controller is not None:
                             state.offload_controller.reset_step()
-                        if (
-                            state.offload_start_idx >= state.direct_start_idx
-                            and num_tokens != state.budget_logged_tokens
-                        ):
+                        if not state.offload_mlp_indices and num_tokens != state.budget_logged_tokens:
                             state.budget_logged_tokens = num_tokens
                             full_attn_direct = sum(
                                 1 for idx in state.full_attn_indices if idx in state.full_direct_indices
@@ -1159,40 +1255,37 @@ def _make_dense_budget_checkpoint_func(
                                 state.num_layers - len(state.full_direct_indices) - len(state.mlp_direct_indices),
                                 save_xdrop,
                             )
-                offload_active = (
-                    state.offload_start_idx < state.direct_start_idx and state.offload_controller is not None
-                )
+                offload_active = bool(state.offload_mlp_indices) and state.offload_controller is not None
                 if offload_active:
-                    trigger_layer = min(state.num_layers - 1, state.direct_start_idx + 1)
-                    if layer_idx >= state.direct_start_idx:
-                        layer._halo_ckpt_attn_only = False
-                        _GC_HITS["direct_hits"] += 1
-                        out = function(*args, **kwargs)
-                        if layer_idx == trigger_layer:
-                            first_t = out if isinstance(out, torch.Tensor) else (
-                                out[0] if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor) else None
-                            )
-                            if first_t is not None and first_t.requires_grad:
-                                ctrl = state.offload_controller
-                                first_t.register_hook(lambda grad, _c=ctrl: (_c.trigger_initial_prefetch(), grad)[1])
-                        return out
-                    if layer_idx >= state.offload_start_idx:
-                        layer._halo_ckpt_attn_only = False
+                    if layer_idx in state.offload_mlp_indices:
+                        layer._halo_ckpt_attn_only = bool(state.supports_selective_attn_ckpt)
                         _GC_HITS["offload_direct_hits"] += 1
                         with state.offload_controller.offload_layer(layer_idx):
                             out = function(*args, **kwargs)
-                        if layer_idx == trigger_layer:
-                            first_t = out if isinstance(out, torch.Tensor) else (
-                                out[0] if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor) else None
-                            )
-                            if first_t is not None and first_t.requires_grad:
-                                ctrl = state.offload_controller
-                                first_t.register_hook(lambda grad, _c=ctrl: (_c.trigger_initial_prefetch(), grad)[1])
-                        return out
-                    if layer_idx >= state.mlp_direct_start_idx:
+                    elif layer_idx in state.full_direct_indices:
+                        layer._halo_ckpt_attn_only = False
+                        _GC_HITS["direct_hits"] += 1
+                        out = function(*args, **kwargs)
+                    elif layer_idx in state.mlp_direct_indices:
                         layer._halo_ckpt_attn_only = True
                         _GC_HITS["selective_direct_hits"] += 1
-                        return function(*args, **kwargs)
+                        out = function(*args, **kwargs)
+                    else:
+                        layer._halo_ckpt_attn_only = False
+                        _GC_HITS["checkpoint_hits"] += 1
+                        out = inner(function, *args, **kwargs)
+                    if layer_idx == state.offload_trigger_layer:
+                        first_t = (
+                            out
+                            if isinstance(out, torch.Tensor)
+                            else (
+                                out[0] if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor) else None
+                            )
+                        )
+                        if first_t is not None and first_t.requires_grad:
+                            ctrl = state.offload_controller
+                            first_t.register_hook(lambda grad, _c=ctrl: (_c.trigger_initial_prefetch(), grad)[1])
+                    return out
                 else:
                     if layer_idx in state.full_direct_indices:
                         layer._halo_ckpt_attn_only = False

@@ -25,6 +25,7 @@ from halo.models.activation_offload import (
     AsyncPinnedOffloadController,
     default_host_offload_budget_bytes,
     dense_activation_offload_enabled,
+    dense_activation_offload_fsdp_enabled,
     get_activation_offload_stats,
     reset_activation_offload_stats,
 )
@@ -35,7 +36,9 @@ from halo.models.families.muse_glimmer import (
 from halo.models.gradient_checkpointing import (
     _GC_HITS,
     _dense_gc_reserve_gib,
+    _select_interleaved_offload_sets,
     _select_priority_layer_sets,
+    compute_dense_layer_budget,
     install_dense_budgeted_gc,
     reset_checkpoint_scope_hits,
 )
@@ -129,7 +132,12 @@ def test_async_pinned_offload_skips_parameters_and_respects_host_budget():
 
 
 def test_dense_budget_gc_assigns_offload_range_when_overflowing(monkeypatch):
-    # Offload defaults to False on H200 (recompute beats PCIe DMA); verify opt-in env toggle enables it cleanly.
+    # Stage 4: interleaved selective-MLP offload defaults to True on single-GPU and False on FSDP2.
+    monkeypatch.delenv("HALO_DENSE_ACTIVATION_OFFLOAD", raising=False)
+    monkeypatch.delenv("HALO_DENSE_ACTIVATION_OFFLOAD_FSDP", raising=False)
+    assert dense_activation_offload_enabled() is True
+    assert dense_activation_offload_fsdp_enabled() is False
+    monkeypatch.setenv("HALO_DENSE_ACTIVATION_OFFLOAD", "0")
     assert dense_activation_offload_enabled() is False
     monkeypatch.setenv("HALO_DENSE_ACTIVATION_OFFLOAD", "1")
     assert dense_activation_offload_enabled() is True
@@ -261,7 +269,8 @@ def test_fused_lora_wgrad_stream_toggle_and_cpu_noop(monkeypatch):
     assert fused_lora_fwd_stream_enabled() is False
 
 
-def test_dense_budget_gc_prioritizes_full_attention_layers():
+def test_dense_budget_gc_prioritizes_full_attention_layers(monkeypatch):
+    monkeypatch.setenv("HALO_DENSE_ACTIVATION_OFFLOAD", "0")
     # 8 layers: indices 3 and 7 are full-attention (sliding_window=None); rest are sliding-window.
     full_sel, mlp_sel = _select_priority_layer_sets(num_layers=8, k_full=3, k_mlp=3, full_attn_indices=(3, 7))
     assert full_sel == frozenset({7, 3, 6})
@@ -321,4 +330,211 @@ def test_host_offload_budget_divides_by_local_world_size():
         b8 = default_host_offload_budget_bytes(local_world_size=8)
         assert b1 == int(160 * (1024**3))
         assert b8 == int(20 * (1024**3))
+
+
+def test_select_interleaved_offload_sets_and_muse_glimmer_52_layer_budgets(monkeypatch):
+    monkeypatch.delenv("HALO_DENSE_ACTIVATION_OFFLOAD", raising=False)
+    monkeypatch.delenv("HALO_DENSE_ACTIVATION_OFFLOAD_UPGRADE_ATTN", raising=False)
+
+    # 1. Priority & interleaving invariants on an 8-layer hybrid stack.
+    full_attn_8 = (3, 7)
+    full_sel, mlp_sel, offload_sel = _select_interleaved_offload_sets(
+        num_layers=8, k_full_hbm=2, k_mlp_hbm=3, n_offload=3, full_attn_indices=full_attn_8
+    )
+    assert full_sel == frozenset({3, 7})
+    assert len(mlp_sel) == 3
+    assert len(offload_sel) == 3
+    assert full_sel.isdisjoint(mlp_sel)
+    assert full_sel.isdisjoint(offload_sel)
+    assert mlp_sel.isdisjoint(offload_sel)
+    assert (full_sel | mlp_sel | offload_sel) == frozenset(range(8))
+    # Offloaded layers must be interleaved, not a contiguous prefix {0, 1, 2}.
+    assert offload_sel != frozenset({0, 1, 2})
+
+    # 2. Muse-Glimmer 30B (52 layers) at 16k, 20k, and 32k tokens on 141 GiB H200 (alloc=58.5 GiB, host=120 GiB).
+    num_layers = 52
+    hidden, inter, q_dim = 6656, 19968, 4096
+    total_vram = int(141.0 * (1024**3))
+    alloc_now = int(58.5 * (1024**3))
+    host_budget = int(120.0 * (1024**3))
+    reserve_gib = 13.0
+    full_attn_52 = tuple(i for i in range(num_layers) if (i + 1) % 4 == 0)
+
+    def _max_contiguous_run(indices: frozenset[int]) -> int:
+        ordered = sorted(indices)
+        best = cur = 0
+        prev = None
+        for idx in ordered:
+            cur = cur + 1 if prev is not None and idx == prev + 1 else 1
+            best = max(best, cur)
+            prev = idx
+        return best
+
+    for n_tok, max_allowed_ckpt in ((16384, 0), (20480, 0), (32768, 4)):
+        est_offload = n_tok * (2 * inter + hidden) * 2
+        prefetch_hbm = 2 * est_offload
+        max_possible = min(num_layers, host_budget // est_offload)
+        small_res = max_possible * 64 * 1024 * 1024
+        k_full_hbm, k_mlp_hbm, _ = compute_dense_layer_budget(
+            num_layers,
+            n_tok,
+            hidden,
+            inter,
+            q_dim,
+            total_vram,
+            alloc_now,
+            reserve_gib=reserve_gib + (prefetch_hbm + small_res) / (1024**3),
+            elem_bytes=2,
+            fused_lora=True,
+            supports_selective_attn_ckpt=True,
+        )
+        n_rem = num_layers - k_full_hbm - k_mlp_hbm
+        n_offload = min(n_rem, host_budget // est_offload)
+        full_s, mlp_s, off_s = _select_interleaved_offload_sets(
+            num_layers, k_full_hbm, k_mlp_hbm, n_offload, full_attn_52
+        )
+        ckpt_count = num_layers - len(full_s) - len(mlp_s) - len(off_s)
+        assert ckpt_count <= max_allowed_ckpt
+        assert len(off_s) == n_offload and n_offload > 0
+        assert full_s.isdisjoint(mlp_s) and full_s.isdisjoint(off_s) and mlp_s.isdisjoint(off_s)
+        # Ensure offloaded layers are genuinely interleaved (never a giant 24-layer contiguous block).
+        if len(mlp_s) >= 15:
+            assert _max_contiguous_run(off_s) <= 4
+
+    # 3. End-to-end 52-layer dispatch check: 4k/8k stay untouched (0 offload), 16k/20k achieve 0 ckpt.
+    class _FakeMuseLayer(nn.Module):
+        def __init__(self, sliding_window: int | None):
+            super().__init__()
+            self.mlp = nn.Module()
+            self.mlp.intermediate_size = inter
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Module()
+            self.self_attn.q_proj.out_features = q_dim
+            self.self_attn.sliding_window = sliding_window
+            self._supports_halo_ckpt_attn_only = True
+            self._gradient_checkpointing_func = lambda fn, *a, **kw: fn(*a, **kw)
+
+        def forward(self, hs):
+            return hs
+
+    class _FakeMuseModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList(
+                [_FakeMuseLayer(None if (i + 1) % 4 == 0 else 4096) for i in range(num_layers)]
+            )
+
+    model = _FakeMuseModel()
+    assert install_dense_budgeted_gc(model, reserve_gib=reserve_gib) == num_layers
+
+    with (
+        patch("halo.models.gradient_checkpointing._is_direct_eligible_tensor", return_value=True),
+        patch("halo.models.gradient_checkpointing._layer_uses_fused_lora", return_value=True),
+        patch("halo.models.gradient_checkpointing._device_total_vram_bytes", return_value=total_vram),
+        patch("torch.cuda.memory_allocated", return_value=alloc_now),
+        patch("halo.models.gradient_checkpointing.default_host_offload_budget_bytes", return_value=host_budget),
+    ):
+        for n_tok in (4096, 8192):
+            reset_checkpoint_scope_hits()
+            hs = torch.empty((1, n_tok, hidden), dtype=torch.bfloat16)
+            for layer in model.layers:
+                hs = layer._gradient_checkpointing_func(layer.forward, hs)
+            assert _GC_HITS["offload_direct_hits"] == 0
+            assert _GC_HITS["checkpoint_hits"] == 0
+
+        for n_tok in (16384, 20480):
+            reset_checkpoint_scope_hits()
+            hs = torch.empty((1, n_tok, hidden), dtype=torch.bfloat16)
+            for layer in model.layers:
+                hs = layer._gradient_checkpointing_func(layer.forward, hs)
+            assert _GC_HITS["offload_direct_hits"] > 0
+            assert _GC_HITS["checkpoint_hits"] == 0
+            assert (
+                _GC_HITS["direct_hits"] + _GC_HITS["selective_direct_hits"] + _GC_HITS["offload_direct_hits"]
+                == num_layers
+            )
+            # Selective-MLP offload keeps attention checkpointed on all MLP-direct and offloaded layers.
+            assert (
+                sum(1 for layer in model.layers if layer._halo_ckpt_attn_only is True)
+                == _GC_HITS["selective_direct_hits"] + _GC_HITS["offload_direct_hits"]
+            )
+
+
+def test_async_pinned_offload_interleaved_lookahead_prefetch_and_exact_parity():
+    torch.manual_seed(7)
+    reset_activation_offload_stats()
+
+    layers_ref = nn.ModuleList([_ToyMLPBlock(32, 64) for _ in range(8)])
+    layers_opt = copy.deepcopy(layers_ref)
+
+    x_ref = torch.randn(4, 16, 32, requires_grad=True)
+    x_opt = x_ref.detach().clone().requires_grad_(True)
+
+    h_ref = x_ref
+    for layer in layers_ref:
+        h_ref = layer(h_ref)
+    h_ref.pow(2).mean().backward()
+
+    ctrl = AsyncPinnedOffloadController(
+        device=torch.device("cpu"),
+        host_budget_bytes=32 * 1024 * 1024,
+        min_tensor_bytes=1024,
+        prefetch_depth=2,
+        allow_cpu_for_test=True,
+    )
+    offload_layers = {0, 2, 4, 6}
+    h_opt = x_opt
+    for idx, layer in enumerate(layers_opt):
+        if idx in offload_layers:
+            with ctrl.offload_layer(idx):
+                h_opt = layer(h_opt)
+        else:
+            h_opt = layer(h_opt)
+    h_opt.register_hook(lambda g: (ctrl.trigger_initial_prefetch(), g)[1])
+    h_opt.pow(2).mean().backward()
+
+    assert torch.equal(h_ref.detach(), h_opt.detach())
+    assert (x_ref.grad - x_opt.grad).abs().max().item() == 0.0
+    for p_ref, p_opt in zip(layers_ref.parameters(), layers_opt.parameters(), strict=True):
+        assert (p_ref.grad - p_opt.grad).abs().max().item() == 0.0
+
+    stats = get_activation_offload_stats()
+    assert stats["layers_offloaded"] == 4
+    assert stats["tensors_offloaded"] >= 4
+    assert stats["tensors_sync_fallback"] == 0
+    assert stats["tensors_prefetched"] == stats["tensors_offloaded"]
+
+
+def test_async_pinned_offload_set_min_tensor_bytes_filters_small_tensors():
+    reset_activation_offload_stats()
+    ctrl = AsyncPinnedOffloadController(
+        device=torch.device("cpu"),
+        host_budget_bytes=64 * 1024 * 1024,
+        min_tensor_bytes=1024,
+        allow_cpu_for_test=True,
+    )
+    # Raise threshold so small norms/LoRA intermediates stay in HBM while large x_mlp / gu tensors offload.
+    ctrl.set_min_tensor_bytes(8 * 1024)
+    assert ctrl.min_tensor_bytes == 8 * 1024
+
+    small_lora = torch.randn(16, 32, dtype=torch.bfloat16)  # 1 KiB (< 8 KiB)
+    x_mlp = torch.randn(16, 256, dtype=torch.bfloat16)  # 8 KiB (>= 8 KiB)
+    gu = torch.randn(16, 1536, dtype=torch.bfloat16)  # 48 KiB (>= 8 KiB)
+    assert not ctrl._is_eligible_tensor(small_lora)
+    assert ctrl._is_eligible_tensor(x_mlp)
+    assert ctrl._is_eligible_tensor(gu)
+
+    # Run a forward/backward saving both small (hidden=32 -> 4 KiB) and large (inter=128 -> 16 KiB) tensors.
+    w_small = nn.Linear(32, 128, bias=False)
+    w_large = nn.Linear(128, 32, bias=False)
+    x = torch.randn(2, 16, 32, requires_grad=True)  # 4 KiB (< 8 KiB)
+    with ctrl.offload_layer(0):
+        mid = torch.nn.functional.silu(w_small(x))  # 16 KiB (>= 8 KiB)
+        out = w_large(mid)
+    out.sum().backward()
+    stats = get_activation_offload_stats()
+    assert stats["tensors_offloaded"] >= 1
+    assert ctrl.used_host_bytes >= mid.numel() * mid.element_size()
+    assert ctrl.used_host_bytes % (mid.numel() * mid.element_size()) == 0
+
 

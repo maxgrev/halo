@@ -300,15 +300,15 @@ def test_legacy_backend_hopper_sms_default_24_and_dispatch_forward_async(monkeyp
     backend = backends_mod._LegacyBackend(disp)  # type: ignore[arg-type]
     assert backend.resolved_num_sms is None
     backend.ensure(4096, 6, deterministic=False)
-    assert sms_calls == [64]
-    assert backend.resolved_num_sms == 64
+    assert sms_calls == [24]
+    assert backend.resolved_num_sms == 24
 
     # Env override still works
     monkeypatch.setattr(backends_mod._Arena, "_registry", {})
     monkeypatch.setenv("HALO_DEEPEP_HOPPER_LEGACY_SMS", "48")
     backend2 = backends_mod._LegacyBackend(disp)  # type: ignore[arg-type]
     backend2.ensure(4096, 6, deterministic=False)
-    assert sms_calls == [64, 48]
+    assert sms_calls == [24, 48]
     assert backend2.resolved_num_sms == 48
 
     # dispatch_forward_async: async when num_worst_tokens > 0, sync fallback when 0
@@ -330,25 +330,25 @@ def test_legacy_backend_hopper_sms_default_24_and_dispatch_forward_async(monkeyp
         assert dispatch_calls[-1]["previous_event"] == "captured_evt"
         assert dispatch_calls[-1]["async_finish"] is True
 
-        # Large batch (> 4096): num_worst_tokens == 0 -> sync fallback by default (returns exact counts, event=None)
+        # Large batch (> 4096): num_worst_tokens == 0 -> async large dispatch enabled by default (Stage 3)
         monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", raising=False)
         capacity_scope.bump()
         capacity_scope.store(fake_group, id(fake_group), 2, 49152)
         _, _, _, _, rc2, evt2 = backend.dispatch_forward_async(x, ti, tw)
         assert rc2 == (3, 1)
-        assert evt2 is None
+        assert isinstance(evt2, _FakeEvt)
         assert backend._allow_sync_free_counts is False
         assert "num_worst_tokens" not in dispatch_calls[-1]
-        assert "async_finish" not in dispatch_calls[-1]
-
-        # Opt-in HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH=1 enables async large dispatch returning event
-        monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", "1")
-        _, _, _, _, rc3, evt3 = backend.dispatch_forward_async(x, ti, tw)
-        assert rc3 == (3, 1)
-        assert isinstance(evt3, _FakeEvt)
-        assert backend._allow_sync_free_counts is False
         assert dispatch_calls[-1]["previous_event"] == "captured_evt"
         assert dispatch_calls[-1]["async_finish"] is True
+
+        # Opt-out HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH=0 restores sync fallback returning event=None
+        monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", "0")
+        _, _, _, _, rc3, evt3 = backend.dispatch_forward_async(x, ti, tw)
+        assert rc3 == (3, 1)
+        assert evt3 is None
+        assert backend._allow_sync_free_counts is False
+        assert "async_finish" not in dispatch_calls[-1]
     finally:
         capacity_scope.open_forwards = prev_open
         capacity_scope.clear()
@@ -1638,7 +1638,7 @@ def test_phase10_fsdp_async_rs_no_premature_flush_on_zero_grad_group():
     src = inspect.getsource(fsdp_mod._install_async_reduce_scatter)
     i_drain = src.index("_drain_completed_async_rs(comm_ctx)")
     i_no_grad = src.index("if not fsdp_params_with_grad:")
-    i_max_pend = src.index('HALO_FSDP_MAX_PENDING_ASYNC_RS", 1')
+    i_max_pend = src.index('HALO_FSDP_MAX_PENDING_ASYNC_RS", 2')
     assert i_drain < i_no_grad < i_max_pend
     # Ensure unconditional _flush_pending_async_rs is NOT before the fallback guard.
     assert "_flush_pending_async_rs(comm_ctx)" not in src[:i_drain]

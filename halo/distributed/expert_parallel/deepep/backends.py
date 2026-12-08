@@ -282,6 +282,7 @@ class DeepEPBackend(ABC):
     _is_legacy_v1: bool = False
     _allow_sync_free_counts: bool = False
     supports_async_overlap: bool = False
+    needs_capacity_allreduce: bool = True
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
@@ -522,6 +523,16 @@ class _LegacyBackend(DeepEPBackend):
     supports_async_overlap: bool = True
     _arena: _LegacyArena | None
 
+    @property
+    def needs_capacity_allreduce(self) -> bool:
+        """True only when ``_enable_async_worst_tokens`` will consult ``capacity_scope`` (prevents a
+        synchronous fallback ``all_reduce + .item()`` inside ``_resolve_async_worst_tokens``)."""
+        return bool(
+            self._enable_async_worst_tokens
+            and env_flag("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", True)
+            and self._d.ep_size > 1
+        )
+
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)
         self._enable_async_worst_tokens: bool = False
@@ -570,7 +581,7 @@ class _LegacyBackend(DeepEPBackend):
             resolved_sms = DEEPEP_NUM_SMS
             buffer_cls.set_num_sms(resolved_sms)
         elif torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0):
-            hopper_sms = env_non_negative_int("HALO_DEEPEP_HOPPER_LEGACY_SMS", 64)
+            hopper_sms = env_non_negative_int("HALO_DEEPEP_HOPPER_LEGACY_SMS", 24)
             if hopper_sms > 0 and hasattr(buffer_cls, "set_num_sms"):
                 resolved_sms = max(2, hopper_sms - (hopper_sms % 2))
                 buffer_cls.set_num_sms(resolved_sms)
@@ -672,7 +683,7 @@ class _LegacyBackend(DeepEPBackend):
             self._allow_sync_free_counts = True
             return recv_x, recv_topk_idx, recv_topk_weights, handle, None, event
         self._allow_sync_free_counts = False
-        if env_flag("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", False):
+        if env_flag("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", True):
             prev_event = deep_ep().Buffer.capture()
             recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, event = self.buffer.dispatch(
                 x,

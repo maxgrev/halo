@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
@@ -162,6 +163,19 @@ class CapacityScope:
 
 
 capacity_scope = CapacityScope()
+
+
+def layers_need_capacity_allreduce(ep_layers: Sequence[object]) -> bool:
+    """Return ``True`` when at least one active EP layer's backend needs the per-forward capacity MAX all-reduce.
+
+    DeepEP V2 (``_ElasticBackend``) sizes its grow-only arena from the group-wide max token count, so it returns
+    ``True``. DeepEP V1 (``_LegacyBackend``) uses a fixed token-count-independent CUDA-IPC pipeline and declares
+    ``needs_capacity_allreduce = False``. Backends without the attribute default to ``True`` for safety.
+    """
+    return any(
+        getattr(getattr(getattr(layer, "dispatcher", None), "backend", None), "needs_capacity_allreduce", True)
+        for layer in ep_layers
+    )
 
 
 def ep_dispatch_capacity(tokens_per_rank: int) -> int:

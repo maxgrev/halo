@@ -54,12 +54,12 @@ def reset_activation_offload_stats() -> None:
 
 def dense_activation_offload_enabled() -> bool:
     """Master toggle for async pinned-CPU activation offload on dense decoder stacks."""
-    return env_flag("HALO_DENSE_ACTIVATION_OFFLOAD", False)
+    return env_flag("HALO_DENSE_ACTIVATION_OFFLOAD", True)
 
 
 def dense_activation_offload_fsdp_enabled() -> bool:
     """Toggle for async pinned-CPU activation offload on FSDP2-wrapped dense decoder stacks."""
-    return env_flag("HALO_DENSE_ACTIVATION_OFFLOAD_FSDP", True)
+    return env_flag("HALO_DENSE_ACTIVATION_OFFLOAD_FSDP", False)
 
 
 def activation_offload_min_bytes() -> int:
@@ -146,11 +146,15 @@ class AsyncPinnedOffloadController:
         self._layer_handles: dict[int, list[_OffloadHandle]] = {}
         self._layer_d2h_done: dict[int, torch.cuda.Event] = {}
         self._offloaded_layers: list[int] = []
+        self._layer_pos: dict[int, int] = {}
         # Keyed by (dtype, numel) -> list of (cpu_buf, last_used_step)
         self._pinned_pool: dict[tuple[torch.dtype, int], list[tuple[torch.Tensor, int]]] = {}
 
     def set_host_budget(self, host_budget_bytes: int) -> None:
         self.host_budget_bytes = max(0, int(host_budget_bytes))
+
+    def set_min_tensor_bytes(self, min_tensor_bytes: int) -> None:
+        self.min_tensor_bytes = max(1, int(min_tensor_bytes))
 
     def reset_step(self) -> None:
         """Reset per-step handles while keeping recently used pinned CPU buffers warm."""
@@ -164,6 +168,7 @@ class AsyncPinnedOffloadController:
         self._layer_handles.clear()
         self._layer_d2h_done.clear()
         self._offloaded_layers.clear()
+        self._layer_pos.clear()
         self.used_host_bytes = 0
         self._step_idx += 1
 
@@ -255,8 +260,7 @@ class AsyncPinnedOffloadController:
         """Kick off prefetch for the highest offloaded layers as backward enters the decoder stack."""
         if not self._offloaded_layers:
             return
-        unique_desc = sorted(set(self._offloaded_layers), reverse=True)
-        for target_idx in unique_desc[: self.prefetch_depth]:
+        for target_idx in reversed(self._offloaded_layers[-self.prefetch_depth :]):
             self.prefetch_layer(target_idx)
 
     @contextlib.contextmanager
@@ -266,9 +270,9 @@ class AsyncPinnedOffloadController:
             yield
             return
 
-        # Bound in-flight GPU D2H buffers to at most 2 layers so a slower PCIe host cannot pile up HBM.
-        if self.is_cuda:
-            prev_evt = self._layer_d2h_done.get(layer_idx - 2)
+        # Bound in-flight GPU D2H buffers to at most 2 offloaded layers (4+ full compute layers when interleaved).
+        if self.is_cuda and len(self._offloaded_layers) >= 2:
+            prev_evt = self._layer_d2h_done.get(self._offloaded_layers[-2])
             if prev_evt is not None and not prev_evt.query():
                 prev_evt.synchronize()
 
@@ -313,7 +317,9 @@ class AsyncPinnedOffloadController:
             self._layer_handles.setdefault(layer_idx, []).append(handle)
             if not layer_offloaded_any:
                 layer_offloaded_any = True
-                self._offloaded_layers.append(layer_idx)
+                if layer_idx not in self._layer_pos:
+                    self._layer_pos[layer_idx] = len(self._offloaded_layers)
+                    self._offloaded_layers.append(layer_idx)
                 _OFFLOAD_STATS["layers_offloaded"] += 1
             _OFFLOAD_STATS["tensors_offloaded"] += 1
             return handle
@@ -322,8 +328,14 @@ class AsyncPinnedOffloadController:
             if not isinstance(packed, _OffloadHandle):
                 return packed
             # Trigger lookahead H2D prefetch for preceding offloaded layers behind current backward GEMMs.
-            for offset in range(1, self.prefetch_depth + 1):
-                self.prefetch_layer(packed.layer_idx - offset)
+            pos = self._layer_pos.get(packed.layer_idx)
+            if pos is not None:
+                for offset in range(1, self.prefetch_depth + 1):
+                    if pos - offset >= 0:
+                        self.prefetch_layer(self._offloaded_layers[pos - offset])
+            else:
+                for offset in range(1, self.prefetch_depth + 1):
+                    self.prefetch_layer(packed.layer_idx - offset)
 
             if self.is_cuda:
                 compute_stream = torch.cuda.current_stream(self.device)

@@ -148,21 +148,21 @@ def test_legacy_backend_sets_hopper_sms_default_and_override(monkeypatch):
     monkeypatch.delenv("HALO_DEEPEP_HOPPER_LEGACY_SMS", raising=False)
     b1 = backends_mod._LegacyBackend(_FakeDispatcher(ep_size=8))
     b1.ensure(4096, 6, deterministic=False)
-    assert _FakeLegacyBuffer.sms_calls == [64]
+    assert _FakeLegacyBuffer.sms_calls == [24]
 
     # Odd override rounds down to even >= 2.
     monkeypatch.setattr(backends_mod._Arena, "_registry", {})
     monkeypatch.setenv("HALO_DEEPEP_HOPPER_LEGACY_SMS", "35")
     b2 = backends_mod._LegacyBackend(_FakeDispatcher(ep_size=8))
     b2.ensure(4096, 6, deterministic=False)
-    assert _FakeLegacyBuffer.sms_calls == [64, 34]
+    assert _FakeLegacyBuffer.sms_calls == [24, 34]
 
     # Zero disables the Hopper SM pin.
     monkeypatch.setattr(backends_mod._Arena, "_registry", {})
     monkeypatch.setenv("HALO_DEEPEP_HOPPER_LEGACY_SMS", "0")
     b3 = backends_mod._LegacyBackend(_FakeDispatcher(ep_size=8))
     b3.ensure(4096, 6, deterministic=False)
-    assert _FakeLegacyBuffer.sms_calls == [64, 34]
+    assert _FakeLegacyBuffer.sms_calls == [24, 34]
 
 
 def test_elastic_backend_hopper_wide_sms_default_and_kill_switch(monkeypatch):
@@ -433,9 +433,8 @@ def test_async_reduce_scatter_defers_wait_keeps_input_alive_and_matches_grads(si
             for p in g.fsdp_params:
                 p.unsharded_param.grad = torch.ones_like(p.unsharded_param)
 
-        # Phase 10B default keeps max_pending=1 (saving ~4.8 GiB FP32 rs_input at 49k) while draining completed RS
-        # non-blockingly and never flushing pending RS on a zero-grad group.
-        monkeypatch.delenv("HALO_FSDP_MAX_PENDING_ASYNC_RS", raising=False)
+        # Explicitly test max_pending=1 flush behavior (Stage 3 defaults max_pending=2 for deeper RS pipelining).
+        monkeypatch.setenv("HALO_FSDP_MAX_PENDING_ASYNC_RS", "1")
         g0.post_backward()
         assert len(rs_records) == 1
         _async0, work0, input_ref0 = rs_records[0]
@@ -1436,11 +1435,11 @@ def test_stage1_flag_defaults_byte_capped_fsdp_units_and_transient_overhead(monk
     monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", raising=False)
     monkeypatch.delenv("HALO_FSDP_MAX_UNIT_BYTES", raising=False)
 
-    # 1. Verify HALO_FSDP_DEFER_LM_HEAD_RS defaults to False in fsdp.py.
-    assert env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", False) is False
-    assert 'env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", False)' in Path(fsdp_mod.__file__).read_text()
+    # 1. Verify HALO_FSDP_DEFER_LM_HEAD_RS defaults to True in fsdp.py (Stage 3).
+    assert env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", True) is True
+    assert 'env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", True)' in Path(fsdp_mod.__file__).read_text()
 
-    # 2. Verify HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH defaults to False in _LegacyBackend.dispatch_forward_async.
+    # 2. Verify HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH defaults to True in _LegacyBackend.dispatch_forward_async.
     seen_dispatch_kwargs: list[dict[str, Any]] = []
 
     class _FakeLargeBuf:
@@ -1459,14 +1458,14 @@ def test_stage1_flag_defaults_byte_capped_fsdp_units_and_transient_overhead(monk
     ti = torch.zeros(4, 6, dtype=torch.long)
     tw = torch.ones(4, 6, dtype=torch.float32)
 
-    _, _, _, _, rc_sync, evt_sync = backend.dispatch_forward_async(x, ti, tw)
-    assert rc_sync == (2, 2) and evt_sync is None
-    assert "async_finish" not in seen_dispatch_kwargs[-1]
-
-    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", "1")
     _, _, _, _, rc_async, evt_async = backend.dispatch_forward_async(x, ti, tw)
     assert rc_async == (2, 2) and evt_async == "fake_evt"
     assert seen_dispatch_kwargs[-1].get("async_finish") is True
+
+    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", "0")
+    _, _, _, _, rc_sync, evt_sync = backend.dispatch_forward_async(x, ti, tw)
+    assert rc_sync == (2, 2) and evt_sync is None
+    assert "async_finish" not in seen_dispatch_kwargs[-1]
 
     # 3. Byte-capped _layer_units with meta tensors (zero RAM allocated).
     four_gib = 4 * (1024**3)
