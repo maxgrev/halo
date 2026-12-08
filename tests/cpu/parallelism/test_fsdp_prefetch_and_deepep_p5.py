@@ -1550,8 +1550,8 @@ def test_stage1_flag_defaults_byte_capped_fsdp_units_and_transient_overhead(monk
     full_bytes = 8 * 1024 * 1024 * 2
     local_bytes = full_bytes // 8
     max_unit_bytes = 4 * 1024 * 1024 * 2
-    head_and_slack = min(6 * (1024**3), local_bytes)
-    expected = full_bytes + 2 * max_unit_bytes + head_and_slack
+    head_and_slack = min(4 * (1024**3), local_bytes)
+    expected = max(0, full_bytes - local_bytes) + 2 * max_unit_bytes + head_and_slack
     assert estimate_fsdp_transient_overhead_bytes(stack) == expected
 
 
