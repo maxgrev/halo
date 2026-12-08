@@ -132,13 +132,11 @@ def test_async_pinned_offload_skips_parameters_and_respects_host_budget():
 
 
 def test_dense_budget_gc_assigns_offload_range_when_overflowing(monkeypatch):
-    # Stage 4: interleaved selective-MLP offload defaults to True on single-GPU and False on FSDP2.
+    # Async pinned-CPU activation offload is opt-in (defaults to False on single-GPU and FSDP2).
     monkeypatch.delenv("HALO_DENSE_ACTIVATION_OFFLOAD", raising=False)
     monkeypatch.delenv("HALO_DENSE_ACTIVATION_OFFLOAD_FSDP", raising=False)
-    assert dense_activation_offload_enabled() is True
-    assert dense_activation_offload_fsdp_enabled() is False
-    monkeypatch.setenv("HALO_DENSE_ACTIVATION_OFFLOAD", "0")
     assert dense_activation_offload_enabled() is False
+    assert dense_activation_offload_fsdp_enabled() is False
     monkeypatch.setenv("HALO_DENSE_ACTIVATION_OFFLOAD", "1")
     assert dense_activation_offload_enabled() is True
 
@@ -333,7 +331,7 @@ def test_host_offload_budget_divides_by_local_world_size():
 
 
 def test_select_interleaved_offload_sets_and_muse_glimmer_52_layer_budgets(monkeypatch):
-    monkeypatch.delenv("HALO_DENSE_ACTIVATION_OFFLOAD", raising=False)
+    monkeypatch.setenv("HALO_DENSE_ACTIVATION_OFFLOAD", "1")
     monkeypatch.delenv("HALO_DENSE_ACTIVATION_OFFLOAD_UPGRADE_ATTN", raising=False)
 
     # 1. Priority & interleaving invariants on an 8-layer hybrid stack.

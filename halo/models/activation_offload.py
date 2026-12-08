@@ -54,7 +54,7 @@ def reset_activation_offload_stats() -> None:
 
 def dense_activation_offload_enabled() -> bool:
     """Master toggle for async pinned-CPU activation offload on dense decoder stacks."""
-    return env_flag("HALO_DENSE_ACTIVATION_OFFLOAD", True)
+    return env_flag("HALO_DENSE_ACTIVATION_OFFLOAD", False)
 
 
 def dense_activation_offload_fsdp_enabled() -> bool:
@@ -68,18 +68,49 @@ def activation_offload_min_bytes() -> int:
     return min_mb * 1024 * 1024
 
 
+def _cgroup_available_ram_bytes() -> int | None:
+    """Return available RAM under Linux cgroup v2/v1 memory limits, or ``None`` if unlimited/unavailable."""
+    try:
+        with open("/sys/fs/cgroup/memory.max", encoding="utf-8") as fh:
+            raw_max = fh.read().strip()
+        if raw_max and raw_max != "max":
+            cg_max = int(raw_max)
+            with open("/sys/fs/cgroup/memory.current", encoding="utf-8") as fh:
+                cg_cur = int(fh.read().strip())
+            return max(0, cg_max - cg_cur)
+    except (OSError, ValueError):
+        pass
+    try:
+        with open("/sys/fs/cgroup/memory/memory.limit_in_bytes", encoding="utf-8") as fh:
+            cg_lim = int(fh.read().strip())
+        if 0 < cg_lim < (1 << 60):
+            with open("/sys/fs/cgroup/memory/memory.usage_in_bytes", encoding="utf-8") as fh:
+                cg_use = int(fh.read().strip())
+            return max(0, cg_lim - cg_use)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def available_host_ram_bytes() -> int:
-    """Return available Linux host RAM in bytes from ``/proc/meminfo`` (0 if unavailable)."""
+    """Return available Linux host RAM in bytes from ``/proc/meminfo`` capped by container cgroup limits."""
+    avail = 0
     try:
         with open("/proc/meminfo", encoding="utf-8") as fh:
             for line in fh:
                 if line.startswith("MemAvailable:"):
                     parts = line.split()
                     if len(parts) >= 2:
-                        return int(parts[1]) * 1024
+                        avail = int(parts[1]) * 1024
+                        break
     except OSError:
         return 0
-    return 0
+    if avail <= 0:
+        return 0
+    cg_avail = _cgroup_available_ram_bytes()
+    if cg_avail is not None:
+        return min(avail, cg_avail)
+    return avail
 
 
 def default_host_offload_budget_bytes(*, min_avail_gib: float = 40.0, local_world_size: int = 1) -> int:
