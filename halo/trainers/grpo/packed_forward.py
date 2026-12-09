@@ -67,6 +67,7 @@ def build_packed_rows(
     *,
     pad_multiple: int = 0,
     pad_token_id: int = 0,
+    include_cu_seq_lens: bool = False,
 ) -> PackedRows:
     """Rows ``input_ids[i, lo:hi]`` for ``(lo, hi)`` in ``spans``, flattened. ``widths[i]`` is how many trailing
     positions row ``i`` scores (the per-row path's ``hidden[:, :-1][:, -width:]``), so its hidden positions are the
@@ -96,7 +97,7 @@ def build_packed_rows(
     nonempty_doc_lengths = [length for length in doc_lengths if length > 0]
     multi_doc = len(nonempty_doc_lengths) > 1
     need_seq_idx = multi_doc and markers.seq_idx
-    need_cu = multi_doc and markers.cu_seq_lens
+    need_cu = multi_doc and (markers.cu_seq_lens or include_cu_seq_lens)
     n_cu = (len(nonempty_doc_lengths) + 1) if need_cu else 0
 
     n_i64 = real_total + total_len + n_scored

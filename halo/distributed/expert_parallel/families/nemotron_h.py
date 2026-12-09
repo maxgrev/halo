@@ -1385,7 +1385,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         del flat_wire, experts_c, weights_f32
 
         fixed_cap_dispatch = recv_counts is None
-        disable_save_act_fixed_cap = fixed_cap_dispatch and env_flag("HALO_NEMOTRON_FIXED_CAP_NO_SAVE_ACT", False)
+        disable_save_act_fixed_cap = fixed_cap_dispatch and env_flag("HALO_NEMOTRON_FIXED_CAP_NO_SAVE_ACT", True)
         save_act = (
             (not offload)
             and (not recompute_up)
@@ -1431,7 +1431,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         save_recv_x = (
             (
                 flat.shape[0] > env_non_negative_int("HALO_NEMOTRON_MOE_SAVE_RECV_X_MIN_TOKENS", 32768)
-                or (fixed_cap and env_flag("HALO_NEMOTRON_FIXED_CAP_SAVE_RECV_X", False))
+                or (fixed_cap and env_flag("HALO_NEMOTRON_FIXED_CAP_SAVE_RECV_X", True))
             )
             and env_flag("HALO_NEMOTRON_MOE_SAVE_RECV_X", True)
             and wire_padded_cols == 0

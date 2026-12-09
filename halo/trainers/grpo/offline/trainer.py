@@ -20,6 +20,7 @@ from typing import Any, Union
 
 import datasets
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from peft import PeftConfig
 from torch import nn
@@ -48,6 +49,7 @@ from halo.data.collators.offline_grpo import (
     OfflineRowSpans,
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
+from halo.distributed.fsdp import _get_world_gloo_group
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
@@ -60,9 +62,9 @@ from halo.models.introspection.context_window import is_bounded_length
 from halo.models.moe.family_specs import attention_reads_row_positions
 from halo.models.segment_markers import find_unmarked_sequence_mixer, packing_isolation_is_measured
 from halo.runtime.collectives import all_gather_cat
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_multi_rank_run
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
-from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.distributed_trainer import CPU_GROUP_SIZE_VERSION_ATTR, DistributedTrainerMixin
 from halo.trainers.full_logits_memory import LogitsWidth
 from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin
 from halo.trainers.grpo.objective.advantages import GROUP_ADVANTAGE_METHODS
@@ -335,6 +337,43 @@ class OfflineGRPOTrainer(
             return None
         return LogitsWidth(self.max_completion_length + 1, "max_completion_length")
 
+    def _cpu_batch_normalizer_inputs(
+        self, batch_samples: list
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Extract CPU ``(token_counts, group_sizes)`` across ``batch_samples`` without GPU kernels or D2H syncs."""
+        if self.parallelism_config.is_cp_mode:
+            return None
+        counts: list[torch.Tensor] = []
+        group_sizes: list[torch.Tensor] = []
+        for batch in batch_samples:
+            comp_mask = batch.get("completion_attention_mask")
+            gs = batch.get("group_size")
+            if not isinstance(comp_mask, torch.Tensor) or not isinstance(gs, torch.Tensor):
+                return None
+            row_spans = batch.get(OFFLINE_ROW_SPANS_KEY)
+            if (
+                isinstance(row_spans, OfflineRowSpans)
+                and row_spans.completion_width == int(comp_mask.size(1))
+                and len(row_spans.completions) == int(comp_mask.size(0))
+            ):
+                counts.append(torch.tensor(row_spans.completions, dtype=torch.float32))
+            elif comp_mask.device.type == "cpu":
+                counts.append(comp_mask.sum(dim=1, dtype=torch.float32))
+            else:
+                return None
+
+            if gs.device.type == "cpu":
+                group_sizes.append(gs)
+            elif not gs.is_inference():
+                stamped = getattr(gs, CPU_GROUP_SIZE_VERSION_ATTR, None)
+                if stamped is not None and stamped[0] == gs._version:
+                    group_sizes.append(stamped[1])
+                else:
+                    return None
+            else:
+                return None
+        return torch.cat(counts), torch.cat(group_sizes)
+
     def _get_num_items_in_batch(self, batch_samples: list, device: torch.device) -> torch.Tensor | None:
         """COLLECTIVE over the ranks the step averages gradients across. Each micro-batch's share of the loss
         denominator: the raw normalizer over every row of the optimizer step, divided by the ranks and micro-batches
@@ -342,6 +381,33 @@ class OfflineGRPOTrainer(
         whose runner divides by :meth:`_pp_step_normalizer`."""
         if self._pp_runner is not None or not batch_samples:
             return None
+        cpu_inputs = self._cpu_batch_normalizer_inputs(batch_samples)
+        if cpu_inputs is not None:
+            step_normalizer = offline_loss_normalizer(
+                cpu_inputs[0],
+                cpu_inputs[1],
+                loss_type=self.loss_type,
+                max_completion_length=self.max_completion_length,
+            )
+            if is_multi_rank_run():
+                gloo_pg = _get_world_gloo_group() if getattr(self, "_pp_stage_group", None) is None else None
+                if gloo_pg is not None:
+                    total = step_normalizer.to(dtype=torch.float32, copy=True)
+                    dist.all_reduce(total, group=gloo_pg)
+                    mean_norm = total / dist.get_world_size(gloo_pg)
+                else:
+                    return self._replica_mean_across_ranks(step_normalizer.to(device)) / len(batch_samples)
+            else:
+                mean_norm = step_normalizer
+            share = mean_norm / len(batch_samples)
+            if device.type == "cuda" and torch.cuda.is_available():
+                pinned = getattr(self, "_num_items_pinned_buf", None)
+                if pinned is None:
+                    pinned = torch.empty((), dtype=torch.float32, pin_memory=True)
+                    self._num_items_pinned_buf = pinned
+                pinned.copy_(share)
+                return pinned.to(device, non_blocking=True)
+            return share.to(device)
         step_normalizer = offline_loss_normalizer(
             torch.cat([self._row_loss_token_counts(batch).to(device) for batch in batch_samples]),
             torch.cat([batch["group_size"].to(device) for batch in batch_samples]),

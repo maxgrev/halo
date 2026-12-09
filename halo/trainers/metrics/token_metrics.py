@@ -242,7 +242,13 @@ class TokenMetricsMixin:
         loss_mask = effective_loss_mask(inputs)
         if loss_mask is None:
             loss_mask = inputs.get("completion_attention_mask")
-        return loss_mask.sum() if loss_mask is not None else None
+        if loss_mask is None:
+            return None
+        if isinstance(loss_mask, torch.Tensor) and not loss_mask.is_inference():
+            cpu_sum = getattr(loss_mask, CPU_MASK_SUM_VERSION_ATTR, None)
+            if cpu_sum is not None and cpu_sum[0] == loss_mask._version:
+                return cpu_sum[1]
+        return loss_mask.sum()
 
     def _accumulate_unmasked_output_tokens(self, local_count):
         if local_count is None:

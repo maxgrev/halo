@@ -600,13 +600,13 @@ class _LegacyBackend(DeepEPBackend):
 
     @staticmethod
     def _default_async_max_tokens(device: torch.device) -> int:
-        """Default token ceiling for zero-CPU-sync intranode fixed-capacity dispatch: ``12288`` on ``>=100 GiB``
-        CUDA GPUs (keeps Offline GRPO ~4k-8k packed batches sync-free while 45k+ SFT batches stay at 0), ``4096``
+        """Default token ceiling for zero-CPU-sync intranode fixed-capacity dispatch: ``7168`` on ``>=100 GiB``
+        CUDA GPUs (keeps Offline GRPO ~4k-6.7k packed batches sync-free while 8k+ SFT batches stay at 0), ``4096``
         elsewhere."""
         if device.type == "cuda" and torch.cuda.is_available():
             dev_idx = device.index if device.index is not None else torch.cuda.current_device()
             if torch.cuda.get_device_properties(dev_idx).total_memory >= 100 * 1024**3:
-                return 12288
+                return 7168
         return 4096
 
     _async_worst_hwm: dict[tuple[int, int], int] = {}
@@ -634,11 +634,11 @@ class _LegacyBackend(DeepEPBackend):
             dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=self._d.dispatch_group)
             max_per_rank = ep_dispatch_capacity(int(cap.item()))
             capacity_scope.store(self._d.dispatch_group, gid, num_topk, max_per_rank)
-        align = env_non_negative_int("HALO_DEEPEP_LEGACY_ASYNC_ALIGN", 0)
+        align = env_non_negative_int("HALO_DEEPEP_LEGACY_ASYNC_ALIGN", 1024)
         if align > 0 and max_per_rank > 0:
             max_per_rank = ((max_per_rank + align - 1) // align) * align
         if 0 < max_per_rank <= max_allowed:
-            if env_flag("HALO_DEEPEP_LEGACY_ASYNC_MONOTONE", False):
+            if env_flag("HALO_DEEPEP_LEGACY_ASYNC_MONOTONE", True):
                 hwm_key = (gid, int(num_topk))
                 prev_hwm = self._async_worst_hwm.get(hwm_key, 0)
                 if max_per_rank > prev_hwm:

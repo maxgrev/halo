@@ -144,11 +144,12 @@ class NonFiniteStepGuardMixin:
                 self._verdict_tr_loss = torch.empty((), dtype=torch.float32, pin_memory=norm.is_cuda)
             self._verdict_tr_loss.copy_(self._tr_loss.detach().float(), non_blocking=True)
         if env_flag("HALO_ASYNC_TR_LOSS_LOG", True):
-            loss_metrics = getattr(self, "_loss_metrics", None)
-            if isinstance(loss_metrics, dict):
-                train_metrics = loss_metrics.get("train")
-                if train_metrics is not None and hasattr(train_metrics, "stage_to_pinned_cpu"):
-                    train_metrics.stage_to_pinned_cpu()
+            for attr in ("_loss_metrics", "_sign_metrics"):
+                metric_dict = getattr(self, attr, None)
+                if isinstance(metric_dict, dict):
+                    train_metrics = metric_dict.get("train")
+                    if train_metrics is not None and hasattr(train_metrics, "stage_to_pinned_cpu"):
+                        train_metrics.stage_to_pinned_cpu()
         if self._verdict_copied is not None:
             self._verdict_copied.record(torch.cuda.current_stream(norm.device))
         return torch.isfinite(norm).logical_not_()
@@ -165,11 +166,12 @@ class NonFiniteStepGuardMixin:
         self._verdict_norm_val = norm
         self._verdict_norm_step = step
         self._verdict_tr_loss_step = step if (math.isfinite(norm) and self._verdict_tr_loss is not None) else -1
-        loss_metrics = getattr(self, "_loss_metrics", None)
-        if isinstance(loss_metrics, dict):
-            train_metrics = loss_metrics.get("train")
-            if train_metrics is not None and hasattr(train_metrics, "mark_staged_ready"):
-                train_metrics.mark_staged_ready()
+        for attr in ("_loss_metrics", "_sign_metrics"):
+            metric_dict = getattr(self, attr, None)
+            if isinstance(metric_dict, dict):
+                train_metrics = metric_dict.get("train")
+                if train_metrics is not None and hasattr(train_metrics, "mark_staged_ready"):
+                    train_metrics.mark_staged_ready()
         optimizer.settle_step(skipped=not math.isfinite(norm))
         self._record_verdict(step, norm)
 

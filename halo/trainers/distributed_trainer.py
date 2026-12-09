@@ -129,6 +129,8 @@ ALL_ONES_MASK_VERSION_ATTR = "_halo_all_ones_version"
 CPU_MASK_SUM_VERSION_ATTR = "_halo_cpu_mask_sum"
 CPU_UNMASKED_COUNT_VERSION_ATTR = "_halo_cpu_unmasked_count"
 CPU_CU_SEQLENS_VERSION_ATTR = "_halo_cpu_cu_seqlens"
+CPU_GROUP_SIZE_VERSION_ATTR = "_halo_cpu_group_size"
+_EXTRA_CPU_MASK_KEYS = ("prompt_attention_mask", "completion_attention_mask")
 _MAX_CPU_PRECOUNT_NUMEL = 1_048_576
 _MAX_CPU_CU_SEQLENS_NUMEL = 4096
 _STAMPING_LOADER_CLASSES: dict[type, type] = {}
@@ -229,6 +231,39 @@ def _extract_batch_cpu_stamps(batch: Any, *, include_metric_counts: bool) -> dic
                 if existing_cu is not None and existing_cu[0] == cu_seq_lens._version:
                     stamps["cu_seq_lens_q"] = (tuple(cu_seq_lens.shape), cu_seq_lens.dtype, existing_cu[1])
 
+        for extra_key in _EXTRA_CPU_MASK_KEYS:
+            extra_mask = batch.get(extra_key)
+            if (
+                isinstance(extra_mask, torch.Tensor)
+                and extra_mask.ndim == 2
+                and 0 < extra_mask.numel() <= _MAX_CPU_PRECOUNT_NUMEL
+                and not extra_mask.is_floating_point()
+                and not extra_mask.is_complex()
+            ):
+                if extra_mask.device.type == "cpu":
+                    stamps[f"mask_sum:{extra_key}"] = (
+                        tuple(extra_mask.shape),
+                        extra_mask.dtype,
+                        int(extra_mask.sum()),
+                    )
+                elif not extra_mask.is_inference():
+                    existing = getattr(extra_mask, CPU_MASK_SUM_VERSION_ATTR, None)
+                    if existing is not None and existing[0] == extra_mask._version:
+                        stamps[f"mask_sum:{extra_key}"] = (tuple(extra_mask.shape), extra_mask.dtype, existing[1])
+
+        group_size = batch.get("group_size")
+        if isinstance(group_size, torch.Tensor) and group_size.ndim == 1 and 0 < group_size.numel() <= _MAX_CPU_CU_SEQLENS_NUMEL:
+            if group_size.device.type == "cpu":
+                stamps["group_size"] = (
+                    tuple(group_size.shape),
+                    group_size.dtype,
+                    group_size.detach().clone(),
+                )
+            elif not group_size.is_inference():
+                existing_gs = getattr(group_size, CPU_GROUP_SIZE_VERSION_ATTR, None)
+                if existing_gs is not None and existing_gs[0] == group_size._version:
+                    stamps["group_size"] = (tuple(group_size.shape), group_size.dtype, existing_gs[1])
+
     return stamps or None
 
 
@@ -266,6 +301,29 @@ def _apply_batch_cpu_stamps(batch: Any, stamps: dict[str, Any] | None) -> None:
             and gpu_cu.dtype == cu_stamp[1]
         ):
             setattr(gpu_cu, CPU_CU_SEQLENS_VERSION_ATTR, (gpu_cu._version, cu_stamp[2]))
+
+    for extra_key in _EXTRA_CPU_MASK_KEYS:
+        extra_stamp = stamps.get(f"mask_sum:{extra_key}")
+        if extra_stamp is not None:
+            gpu_extra = batch.get(extra_key)
+            if (
+                isinstance(gpu_extra, torch.Tensor)
+                and not gpu_extra.is_inference()
+                and tuple(gpu_extra.shape) == extra_stamp[0]
+                and gpu_extra.dtype == extra_stamp[1]
+            ):
+                setattr(gpu_extra, CPU_MASK_SUM_VERSION_ATTR, (gpu_extra._version, extra_stamp[2]))
+
+    gs_stamp = stamps.get("group_size")
+    if gs_stamp is not None:
+        gpu_gs = batch.get("group_size")
+        if (
+            isinstance(gpu_gs, torch.Tensor)
+            and not gpu_gs.is_inference()
+            and tuple(gpu_gs.shape) == gs_stamp[0]
+            and gpu_gs.dtype == gs_stamp[1]
+        ):
+            setattr(gpu_gs, CPU_GROUP_SIZE_VERSION_ATTR, (gpu_gs._version, gs_stamp[2]))
 
 
 def _stamp_all_ones_mask(batch: Any, mask_shape: tuple[int, ...] | None, mask_dtype: torch.dtype | None) -> None:

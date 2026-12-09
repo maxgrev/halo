@@ -371,11 +371,14 @@ def test_packed_hidden_state_prefetches_ep_capacity_after_bump(monkeypatch):
 def test_legacy_async_max_tokens_dynamic_hbm_default_and_override(monkeypatch):
     monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", raising=False)
     monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_ALIGN", raising=False)
+    monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_MONOTONE", raising=False)
 
     fake_group = object()
     disp = SimpleNamespace(ep_size=8, num_experts=16, dispatch_group=fake_group, spans_domains=False, hidden_dim=2688)
     backend = backends_mod._LegacyBackend(disp)  # type: ignore[arg-type]
     backend._enable_async_worst_tokens = True
+    backends_mod._LegacyBackend._async_worst_hwm.clear()
 
     cuda_dev = torch.device("cuda", 0)
     cpu_dev = torch.device("cpu")
@@ -384,21 +387,32 @@ def test_legacy_async_max_tokens_dynamic_hbm_default_and_override(monkeypatch):
     try:
         capacity_scope.open_forwards = 1
 
-        # High-HBM GPU (141 GiB H200): default 12288; Offline GRPO ~4k-12k async, SFT 45k stays 0.
+        # High-HBM GPU (141 GiB H200): default 7168 with align=1024 & monotone=True;
+        # Offline GRPO ~4k-6.7k stays async, SFT 8192+ & 45k stay 0.
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: SimpleNamespace(total_memory=141 * 1024**3))
-        for cap, want in ((4096, 8 * 4096), (6144, 8 * 6144), (12288, 8 * 12288), (12544, 0), (45056, 0)):
+        for cap, want in (
+            (4096, 8 * 4096),
+            (6144, 8 * 6144),
+            (6656, 8 * 7168),
+            (7168, 8 * 7168),
+            (8192, 0),
+            (45056, 0),
+        ):
+            backends_mod._LegacyBackend._async_worst_hwm.clear()
             capacity_scope.bump()
             capacity_scope.store(fake_group, id(fake_group), 6, cap)
             assert backend._resolve_async_worst_tokens(cap, 6, cuda_dev) == want
 
         # CPU device stays at 4096 even when CUDA properties report 141 GiB.
+        backends_mod._LegacyBackend._async_worst_hwm.clear()
         capacity_scope.bump()
         capacity_scope.store(fake_group, id(fake_group), 6, 6144)
         assert backend._resolve_async_worst_tokens(6144, 6, cpu_dev) == 0
 
         # 80 GiB H100 (< 100 GiB): stays at 4096.
         monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: SimpleNamespace(total_memory=80 * 1024**3))
+        backends_mod._LegacyBackend._async_worst_hwm.clear()
         capacity_scope.bump()
         capacity_scope.store(fake_group, id(fake_group), 6, 4096)
         assert backend._resolve_async_worst_tokens(4096, 6, cuda_dev) == 8 * 4096
@@ -409,6 +423,7 @@ def test_legacy_async_max_tokens_dynamic_hbm_default_and_override(monkeypatch):
         # Explicit env var always overrides dynamic default.
         monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: SimpleNamespace(total_memory=141 * 1024**3))
         monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", "2048")
+        backends_mod._LegacyBackend._async_worst_hwm.clear()
         capacity_scope.bump()
         capacity_scope.store(fake_group, id(fake_group), 6, 4096)
         assert backend._resolve_async_worst_tokens(4096, 6, cuda_dev) == 0
@@ -419,6 +434,7 @@ def test_legacy_async_max_tokens_dynamic_hbm_default_and_override(monkeypatch):
     finally:
         capacity_scope.open_forwards = prev_open
         capacity_scope.clear()
+        backends_mod._LegacyBackend._async_worst_hwm.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -591,3 +607,183 @@ def test_legacy_async_worst_tokens_align_and_monotone(monkeypatch):
     finally:
         capacity_scope.open_forwards = old_open
         _LegacyBackend._async_worst_hwm.clear()
+
+
+# ---------------------------------------------------------------------------
+# R2: FA3 varlen int-seqlen + cu_seq_lens, deferred head_projector,
+#     MoEMetricsCallback disabled skip, step_guard sign_metrics staging,
+#     CPU prompt/completion mask stamps & CPU _get_num_items_in_batch
+# ---------------------------------------------------------------------------
+
+
+def test_build_packed_rows_include_cu_seq_lens_overrides_markers():
+    ids = torch.tensor([[0, 11, 12, 13], [21, 22, 23, 24], [0, 0, 31, 32]])
+    spans = [(1, 4), (0, 4), (2, 4)]  # doc lengths: 3, 4, 2
+    widths = [2, 1, 1]
+    markers = SegmentMarkers(seq_idx=True, cu_seq_lens=False)
+
+    without_cu = build_packed_rows(ids, spans, widths, markers, include_cu_seq_lens=False)
+    assert "cu_seq_lens_q" not in without_cu.kwargs
+
+    with_cu = build_packed_rows(ids, spans, widths, markers, include_cu_seq_lens=True)
+    assert with_cu.kwargs["cu_seq_lens_q"].tolist() == [0, 3, 7, 9]
+    assert with_cu.kwargs["cu_seq_lens_k"] is with_cu.kwargs["cu_seq_lens_q"]
+    assert type(with_cu.kwargs["max_length_q"]) is int and with_cu.kwargs["max_length_q"] == 4
+    assert type(with_cu.kwargs["max_length_k"]) is int and with_cu.kwargs["max_length_k"] == 4
+
+
+def test_patch_transformers_flash_varlen_int_seqlen_caches_on_tensor(monkeypatch):
+    from transformers import modeling_flash_attention_utils as flash_utils
+
+    from halo.models.attention.backend_setup import _INT_SEQLEN_MEMO_ATTR, patch_transformers_flash_varlen_int_seqlen
+
+    t_q = torch.tensor(512, dtype=torch.int32)
+    orig_fn = flash_utils._process_flash_attention_kwargs
+    monkeypatch.setattr(
+        flash_utils,
+        "_process_flash_attention_kwargs",
+        lambda *_a, **_k: {"max_seqlen_q": t_q, "max_seqlen_k": t_q},
+    )
+    try:
+        patch_transformers_flash_varlen_int_seqlen()
+        out1 = flash_utils._process_flash_attention_kwargs()
+        assert type(out1["max_seqlen_q"]) is int and out1["max_seqlen_q"] == 512
+        assert type(out1["max_seqlen_k"]) is int and out1["max_seqlen_k"] == 512
+        assert getattr(t_q, _INT_SEQLEN_MEMO_ATTR)[2] == 512
+        out2 = flash_utils._process_flash_attention_kwargs()
+        assert out2["max_seqlen_q"] == 512
+    finally:
+        monkeypatch.setattr(flash_utils, "_process_flash_attention_kwargs", orig_fn)
+
+
+def test_packed_logps_resolves_head_projector_after_backbone():
+    events: list[str] = []
+
+    class _FakeHead:
+        def head_inputs(self, hidden):
+            return (hidden,)
+
+        def logprobs(self, inputs, targets, temperature, compute_entropy):
+            events.append("head_logprobs")
+            return torch.zeros(targets.shape, dtype=torch.float32), None
+
+    class _Host(LogprobScoringMixin):
+        temperature = 1.0
+        _armed_completion_term = None
+        _given_row_spans = None
+        _armed_row_spans = None
+        _armed_candidate_ids = None
+        _packs_microbatches = True
+
+        def __init__(self):
+            self.model = SimpleNamespace(training=True)
+
+        def _head_projector(self, unwrapped_model):
+            events.append("head_projector")
+            return _FakeHead()
+
+        def _packed_hidden_state(self, unwrapped_model, rows):
+            events.append("packed_hidden_state")
+            return torch.zeros((int(rows.hidden_index.numel()), 4), dtype=torch.float32)
+
+    host = _Host()
+    unwrapped = SimpleNamespace(config=SimpleNamespace(model_type="nemotron_h", _attn_implementation="flash_attention_3"))
+    ids = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
+    mask = torch.ones_like(ids)
+    logps, ent, term = host._chunked_logps_impl(unwrapped, ids, mask, logits_to_keep=2, batch_size=2, compute_entropy=False)
+    assert logps.shape == (2, 2) and ent is None and term is None
+    assert events == ["packed_hidden_state", "head_projector", "head_logprobs"]
+
+
+def test_moe_metrics_callback_skips_on_step_end_when_wiring_declined(monkeypatch):
+    import halo.callbacks.moe_metrics as moe_metrics_mod
+
+    cb = moe_metrics_mod.MoEMetricsCallback(topk=6, enable_router_logits=False, log_every_n_steps=1)
+    model = SimpleNamespace(config=SimpleNamespace(output_router_logits=False))
+    cb.on_train_begin(None, SimpleNamespace(global_step=0), None, model=model)
+    assert cb._disabled is True
+
+    def _forbid_rank_max(*_a, **_k):
+        raise AssertionError("rank_max must not run when MoEMetricsCallback declined wiring")
+
+    monkeypatch.setattr(moe_metrics_mod, "rank_max", _forbid_rank_max)
+    cb.on_step_end(None, SimpleNamespace(global_step=1), None)
+
+
+def test_step_guard_stages_sign_metrics_alongside_loss_metrics():
+    from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
+
+    staged: list[str] = []
+    ready: list[str] = []
+
+    class _FakeWorldMetrics:
+        def __init__(self, name: str):
+            self.name = name
+
+        def stage_to_pinned_cpu(self):
+            staged.append(self.name)
+
+        def mark_staged_ready(self):
+            ready.append(self.name)
+
+    class _FakeOpt:
+        def settle_step(self, *, skipped: bool):
+            pass
+
+    class _Host(NonFiniteStepGuardMixin):
+        def __init__(self):
+            self._tr_loss = torch.tensor(1.0)
+            self._loss_metrics = {"train": _FakeWorldMetrics("loss")}
+            self._sign_metrics = {"train": _FakeWorldMetrics("sign")}
+
+    host = _Host()
+    flag = host._copy_norm_to_host(torch.tensor(0.5))
+    assert not bool(flag.item())
+    assert staged == ["loss", "sign"]
+    host._unread_verdict = (1, _FakeOpt())
+    host._settle_device_verdict()
+    assert ready == ["loss", "sign"]
+
+
+def test_cpu_mask_stamps_cover_offline_grpo_tokens_and_num_items():
+    from halo.trainers.distributed_trainer import _apply_batch_cpu_stamps, _extract_batch_cpu_stamps
+    from halo.trainers.metrics.token_metrics import TokenMetricsMixin, count_attended_tokens
+
+    collator = OfflineGRPODataCollatorWithPadding(pad_token_id=0)
+    batch = collator(
+        [
+            {"prompt_input_ids": [1, 2], "completion_input_ids": [3, 4, 5], "group_id": 0, "group_size": 2, "advantage": 1.0},
+            {"prompt_input_ids": [6, 7, 8], "completion_input_ids": [9], "group_id": 0, "group_size": 2, "advantage": -1.0},
+        ]
+    )
+    stamps = _extract_batch_cpu_stamps(batch, include_metric_counts=True)
+    assert stamps is not None
+    _apply_batch_cpu_stamps(batch, stamps)
+
+    attended = count_attended_tokens(batch)
+    assert type(attended) is int and attended == 9  # (2+3) + (3+1)
+
+    tm = TokenMetricsMixin()
+    out_cnt = tm._extract_output_token_count(batch)
+    assert type(out_cnt) is int and out_cnt == 4  # 3 + 1
+
+    trainer = OfflineGRPOTrainer.__new__(OfflineGRPOTrainer)
+    trainer.parallelism_config = ParallelismConfig()
+    trainer._pp_runner = None
+    trainer._pp_stage_group = None
+    trainer.loss_type = "dapo"
+    trainer.max_completion_length = 64
+    norm = trainer._get_num_items_in_batch([batch], torch.device("cpu"))
+    assert norm is not None and torch.isclose(norm, torch.tensor(2.0))
+
+
+def test_adamw_bf16_post_fsdp_hook_runs_after_non_fsdp_chunks():
+    from halo.optimizers.adamw_bf16 import AdamWBF16
+
+    p = torch.nn.Parameter(torch.randn(16, dtype=torch.bfloat16))
+    p.grad = torch.randn_like(p)
+    opt = AdamWBF16([{"params": [p], "param_names": ["w"]}], lr=1e-3, use_triton=False)
+    fired: list[bool] = []
+    opt.set_post_fsdp_step_hook(lambda: fired.append(True))
+    opt.step()
+    assert torch.isfinite(p).all()

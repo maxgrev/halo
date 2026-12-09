@@ -51,9 +51,26 @@ CUDNN_SDPA_HOPPER_ISSUE = "pytorch/pytorch#196678"
 CUDNN_SDPA_HOPPER_FIXED_VERSION = 92600
 
 
+_INT_SEQLEN_MEMO_ATTR = "_halo_int_seqlen_val"
+
+
+def _tensor_to_cached_int(tensor: torch.Tensor) -> int:
+    if not tensor.is_inference():
+        memo = getattr(tensor, _INT_SEQLEN_MEMO_ATTR, None)
+        ptr = tensor.data_ptr()
+        version = tensor._version
+        if memo is not None and memo[0] == ptr and memo[1] == version:
+            return memo[2]
+        val = int(tensor)
+        setattr(tensor, _INT_SEQLEN_MEMO_ATTR, (ptr, version, val))
+        return val
+    return int(tensor)
+
+
 def patch_transformers_flash_varlen_int_seqlen() -> None:
-    """Pass varlen ``max_seqlen_{q,k}`` as python ints. FA4 compiles its head_dim-256 varlen kernels one way for a
-    host-int bound and another for a tensor one; the warm-up warms the int variant, at one ``.item()`` per call."""
+    """Pass varlen ``max_seqlen_{q,k}`` as python ints across all flash-attention implementations. Eliminates repeated
+    per-layer ``aten::item`` / ``cudaStreamSynchronize`` calls inside FA3/FA4 forward & backward and keeps FA4's
+    head_dim-256 varlen kernels on the warmed host-int variant."""
     fn = flash_utils._process_flash_attention_kwargs
     if getattr(fn, "_halo_int_seqlen", False):
         return
@@ -64,13 +81,13 @@ def patch_transformers_flash_varlen_int_seqlen() -> None:
         mq = flash_kwargs.get("max_seqlen_q")
         mk = flash_kwargs.get("max_seqlen_k")
         if torch.is_tensor(mq):
-            flash_kwargs["max_seqlen_q"] = int(mq)
+            flash_kwargs["max_seqlen_q"] = _tensor_to_cached_int(mq)
             # transformers aliases max_seqlen_k to the same tensor to save a sync; keep the alias.
             if mk is mq:
                 flash_kwargs["max_seqlen_k"] = flash_kwargs["max_seqlen_q"]
                 return flash_kwargs
         if torch.is_tensor(mk):
-            flash_kwargs["max_seqlen_k"] = int(mk)
+            flash_kwargs["max_seqlen_k"] = _tensor_to_cached_int(mk)
         return flash_kwargs
 
     wrapped._halo_int_seqlen = True

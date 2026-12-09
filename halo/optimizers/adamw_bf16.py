@@ -844,13 +844,41 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._sr_idx_cache: dict[str, int] = {}
         self._chunk_table_cache: dict[tuple, _ChunkTableCacheEntry] = {}
         self._post_fsdp_step_hook: Callable[[], None] | None = None
+        self._post_fsdp_prefetch_streams: dict[int, torch.cuda.Stream] = {}
+        self._post_fsdp_done_events: dict[int, torch.cuda.Event] = {}
         self._fast_param_meta: dict[int, tuple] = {}
         self._steady_plan: _SteadyStepPlan | None = None
 
     def set_post_fsdp_step_hook(self, hook: Callable[[], None] | None) -> None:
-        """Register a hook fired immediately after all FSDP2 DTensor AdamW chunks launch and before non-FSDP
-        (e.g. EP expert) chunks launch so next-step FSDP2 ``AllGather`` overlaps the remaining AdamW compute."""
+        """Register a hook fired after all FSDP2 DTensor AdamW chunks launch so next-step FSDP2 ``AllGather``
+        overlaps the remaining non-FSDP (e.g. EP expert) AdamW compute without stalling ``current_stream``."""
         self._post_fsdp_step_hook = hook
+
+    def _record_post_fsdp_done_event(self, device: torch.device) -> torch.cuda.Event | None:
+        if device.type != "cuda" or not torch.cuda.is_available():
+            return None
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        evt = self._post_fsdp_done_events.get(idx)
+        if evt is None:
+            evt = torch.cuda.Event()
+            self._post_fsdp_done_events[idx] = evt
+        evt.record(torch.cuda.current_stream(device))
+        return evt
+
+    def _launch_post_fsdp_hook_async(
+        self, post_fsdp_hook: Callable[[], None], device: torch.device, done_evt: torch.cuda.Event | None
+    ) -> None:
+        if done_evt is None or device.type != "cuda" or not torch.cuda.is_available():
+            post_fsdp_hook()
+            return
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        stream = self._post_fsdp_prefetch_streams.get(idx)
+        if stream is None:
+            stream = torch.cuda.Stream(device=idx)
+            self._post_fsdp_prefetch_streams[idx] = stream
+        stream.wait_event(done_evt)
+        with torch.cuda.stream(stream):
+            post_fsdp_hook()
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -1097,10 +1125,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     p_data.mul_(p_decay)
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
-        if split_fsdp and post_fsdp_hook is not None and n_fsdp > 0 and plan.non_fsdp_chunks:
-            post_fsdp_hook()
+        run_post_fsdp = split_fsdp and post_fsdp_hook is not None and n_fsdp > 0 and bool(plan.non_fsdp_chunks)
+        post_fsdp_dev = plan.fsdp_chunks[0].device if run_post_fsdp else torch.device("cpu")
+        fsdp_done_evt = self._record_post_fsdp_done_event(post_fsdp_dev) if run_post_fsdp else None
         for j, chunk in enumerate(plan.non_fsdp_chunks):
             _stage_and_launch(chunk, chunk_grads[n_fsdp + j][0], chunk_grads[n_fsdp + j][1])
+        if run_post_fsdp and post_fsdp_hook is not None:
+            self._launch_post_fsdp_hook_async(post_fsdp_hook, post_fsdp_dev, fsdp_done_evt)
         torch.autograd.graph.increment_version(plan.fused_params)
         return True
 
@@ -1392,10 +1423,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 non_fsdp_staged = _stage_chunks(non_fsdp_ready_chunks)
                 for chunk, _, _, index_dev, hparams_dev, num_programs, table_size in fsdp_staged:
                     _launch_fused(chunk, index_dev, hparams_dev, num_programs, grad_scale, skip, table_size)
-                if fsdp_staged and non_fsdp_staged:
-                    post_fsdp_hook()
+                run_post_fsdp = bool(fsdp_staged and non_fsdp_staged and post_fsdp_hook is not None)
+                post_fsdp_dev = fsdp_staged[0][0][0].tensors[0].device if run_post_fsdp else torch.device("cpu")
+                fsdp_done_evt = self._record_post_fsdp_done_event(post_fsdp_dev) if run_post_fsdp else None
                 for chunk, _, _, index_dev, hparams_dev, num_programs, table_size in non_fsdp_staged:
                     _launch_fused(chunk, index_dev, hparams_dev, num_programs, grad_scale, skip, table_size)
+                if run_post_fsdp and post_fsdp_hook is not None:
+                    self._launch_post_fsdp_hook_async(post_fsdp_hook, post_fsdp_dev, fsdp_done_evt)
                 if can_build_steady and fused_params:
                     fsdp_steady = tuple(
                         self._build_steady_chunk(
