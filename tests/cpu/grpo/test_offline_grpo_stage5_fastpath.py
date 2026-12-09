@@ -550,3 +550,44 @@ def test_head_logprobs_direct_bf16_dw_with_low_rank_matches_baseline(monkeypatch
 
     for got, ref in zip(_run("1"), _run("0"), strict=True):
         assert torch.equal(got, ref)
+
+
+def test_legacy_async_worst_tokens_align_and_monotone(monkeypatch):
+    from types import SimpleNamespace
+
+    from halo.callbacks.torch_profiler import _parse_step_windows
+    from halo.distributed.expert_parallel.deepep.backends import _LegacyBackend
+    from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+
+    assert _parse_step_windows("20-22, 50-52, 59") == [(20, 22), (50, 52), (59, 59)]
+
+    backend = object.__new__(_LegacyBackend)
+    fake_group = object()
+    backend._d = SimpleNamespace(ep_size=8, dispatch_group=fake_group)
+    backend._enable_async_worst_tokens = True
+    _LegacyBackend._async_worst_hwm.clear()
+
+    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", "1")
+    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", "7168")
+    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_ALIGN", "1024")
+    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_MONOTONE", "1")
+
+    old_open = capacity_scope.open_forwards
+    capacity_scope.open_forwards = 1
+    try:
+        capacity_scope.bump()
+        capacity_scope.store(fake_group, id(fake_group), 6, 4352)
+        assert backend._resolve_async_worst_tokens(4352, 6, torch.device("cpu")) == 8 * 5120
+
+        # A smaller batch stays at the monotone high-water mark (5120) instead of shrinking.
+        capacity_scope.bump()
+        capacity_scope.store(fake_group, id(fake_group), 6, 3584)
+        assert backend._resolve_async_worst_tokens(3584, 6, torch.device("cpu")) == 8 * 5120
+
+        # A larger batch raises the high-water mark to the next 1024 multiple (6144).
+        capacity_scope.bump()
+        capacity_scope.store(fake_group, id(fake_group), 6, 5376)
+        assert backend._resolve_async_worst_tokens(5376, 6, torch.device("cpu")) == 8 * 6144
+    finally:
+        capacity_scope.open_forwards = old_open
+        _LegacyBackend._async_worst_hwm.clear()

@@ -609,6 +609,8 @@ class _LegacyBackend(DeepEPBackend):
                 return 12288
         return 4096
 
+    _async_worst_hwm: dict[tuple[int, int], int] = {}
+
     def _resolve_async_worst_tokens(self, num_tokens: int, num_topk: int, device: torch.device) -> int:
         """Return ``ep_size * max_tokens_per_rank`` for zero-CPU-sync intranode dispatch at small batches, else 0."""
         if not (
@@ -632,7 +634,17 @@ class _LegacyBackend(DeepEPBackend):
             dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=self._d.dispatch_group)
             max_per_rank = ep_dispatch_capacity(int(cap.item()))
             capacity_scope.store(self._d.dispatch_group, gid, num_topk, max_per_rank)
+        align = env_non_negative_int("HALO_DEEPEP_LEGACY_ASYNC_ALIGN", 0)
+        if align > 0 and max_per_rank > 0:
+            max_per_rank = ((max_per_rank + align - 1) // align) * align
         if 0 < max_per_rank <= max_allowed:
+            if env_flag("HALO_DEEPEP_LEGACY_ASYNC_MONOTONE", False):
+                hwm_key = (gid, int(num_topk))
+                prev_hwm = self._async_worst_hwm.get(hwm_key, 0)
+                if max_per_rank > prev_hwm:
+                    self._async_worst_hwm[hwm_key] = max_per_rank
+                else:
+                    max_per_rank = min(prev_hwm, max_allowed)
             return int(self._d.ep_size * max_per_rank)
         return 0
 

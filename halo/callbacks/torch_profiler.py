@@ -202,6 +202,7 @@ class StepDiagAndWindowProfilerCallback(TrainerCallback):
         dt_ms = (time.perf_counter() - self._step_t0) * 1000.0 if self._step_t0 else 0.0
         if self._prof is not None and self._prof_window is not None:
             lo, hi = self._prof_window
+            self._prof.step()
             if step_idx >= hi:
                 prof = self._prof
                 self._prof = None

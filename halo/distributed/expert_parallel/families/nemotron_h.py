@@ -1384,7 +1384,14 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             _MEMOPT_HITS["async_dispatch_overlap"] = _MEMOPT_HITS.get("async_dispatch_overlap", 0) + 1
         del flat_wire, experts_c, weights_f32
 
-        save_act = (not offload) and (not recompute_up) and nemotron_save_relu2_small_enabled(flat.shape[0])
+        fixed_cap_dispatch = recv_counts is None
+        disable_save_act_fixed_cap = fixed_cap_dispatch and env_flag("HALO_NEMOTRON_FIXED_CAP_NO_SAVE_ACT", False)
+        save_act = (
+            (not offload)
+            and (not recompute_up)
+            and (not disable_save_act_fixed_cap)
+            and nemotron_save_relu2_small_enabled(flat.shape[0])
+        )
         (
             unperm,
             (
@@ -1422,7 +1429,10 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         )
         recv_weights_shape = recv_topk_weights.shape
         save_recv_x = (
-            flat.shape[0] > env_non_negative_int("HALO_NEMOTRON_MOE_SAVE_RECV_X_MIN_TOKENS", 32768)
+            (
+                flat.shape[0] > env_non_negative_int("HALO_NEMOTRON_MOE_SAVE_RECV_X_MIN_TOKENS", 32768)
+                or (fixed_cap and env_flag("HALO_NEMOTRON_FIXED_CAP_SAVE_RECV_X", False))
+            )
             and env_flag("HALO_NEMOTRON_MOE_SAVE_RECV_X", True)
             and wire_padded_cols == 0
             and recv_x.is_contiguous()
