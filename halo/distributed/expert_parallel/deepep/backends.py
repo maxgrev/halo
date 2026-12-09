@@ -536,6 +536,7 @@ class _LegacyBackend(DeepEPBackend):
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)
         self._enable_async_worst_tokens: bool = False
+        self._last_max_per_rank: int = 0
         self.resolved_num_sms: int | None = None
         if DEEPEP_NUM_QPS:
             warn_once(
@@ -620,12 +621,14 @@ class _LegacyBackend(DeepEPBackend):
             and capacity_scope.open_forwards > 0
             and EP_CAPACITY_DEDUP
         ):
+            self._last_max_per_rank = 0
             return 0
         max_allowed = env_non_negative_int(
             "HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS",
             self._default_async_max_tokens(device),
         )
         if max_allowed <= 0:
+            self._last_max_per_rank = 0
             return 0
         gid = id(self._d.dispatch_group)
         max_per_rank = capacity_scope.lookup(gid, num_topk, expected_local_tokens=num_tokens)
@@ -645,7 +648,9 @@ class _LegacyBackend(DeepEPBackend):
                     self._async_worst_hwm[hwm_key] = max_per_rank
                 else:
                     max_per_rank = min(prev_hwm, max_allowed)
+            self._last_max_per_rank = int(max_per_rank)
             return int(self._d.ep_size * max_per_rank)
+        self._last_max_per_rank = 0
         return 0
 
     def dispatch_forward(self, x, topk_idx, topk_weights):

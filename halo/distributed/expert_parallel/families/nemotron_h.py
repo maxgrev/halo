@@ -200,7 +200,7 @@ def _can_defer_expert_param(param: Any) -> bool:
 def _has_defer_hbm_headroom(device: torch.device, extra_bytes: int) -> bool:
     if device.type != "cuda":
         return True
-    max_frac = env_float("HALO_NEMOTRON_DEFER_WGRAD_MAX_HBM_FRAC", 0.82)
+    max_frac = env_float("HALO_NEMOTRON_DEFER_WGRAD_MAX_HBM_FRAC", 0.90)
     if max_frac <= 0.0:
         _DEFERRED_WGRAD_HITS["hbm_skipped"] += 1
         return False
@@ -1515,6 +1515,8 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         ctx.layer_key = layer_key
         _register_defer_wgrad_layer_forward(layer_key)
         ctx.n_local_tokens = int(flat.shape[0])
+        rank_uniform_tokens = int(getattr(backend, "_last_max_per_rank", 0) or 0) if fixed_cap else 0
+        ctx.defer_window_tokens = rank_uniform_tokens if rank_uniform_tokens > 0 else ctx.n_local_tokens
         ctx.flat_hidden = int(flat.shape[-1])
         ctx._up_param = up_proj if isinstance(up_proj, nn.Parameter) else None
         ctx._down_param = down_proj if isinstance(down_proj, nn.Parameter) else None
@@ -1619,7 +1621,8 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         defer_down_param = getattr(ctx, "_down_param", None)
         ctx._up_param = None
         ctx._down_param = None
-        allow_layer_defer = _should_defer_wgrad_layer(ctx.layer_key, ctx.n_local_tokens)
+        defer_window_tokens = int(getattr(ctx, "defer_window_tokens", ctx.n_local_tokens))
+        allow_layer_defer = _should_defer_wgrad_layer(ctx.layer_key, defer_window_tokens)
         if not allow_layer_defer:
             defer_up_param = None
             defer_down_param = None
@@ -1776,7 +1779,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             del grad_out_c
             if flat_c is not None:
                 del flat_c
-        _maybe_flush_deferred_wgrad_window(layer_key=ctx.layer_key, n_tokens=ctx.n_local_tokens)
+        _maybe_flush_deferred_wgrad_window(layer_key=ctx.layer_key, n_tokens=defer_window_tokens)
 
         grad_flat = None
         if needs_flat:

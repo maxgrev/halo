@@ -787,3 +787,95 @@ def test_adamw_bf16_post_fsdp_hook_runs_after_non_fsdp_chunks():
     opt.set_post_fsdp_step_hook(lambda: fired.append(True))
     opt.step()
     assert torch.isfinite(p).all()
+
+
+def test_r3_legacy_backend_records_rank_uniform_max_per_rank(monkeypatch):
+    from halo.distributed.expert_parallel.deepep.backends import _LegacyBackend
+    from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+
+    backend = _LegacyBackend.__new__(_LegacyBackend)
+    backend._enable_async_worst_tokens = True
+    backend._last_max_per_rank = 0
+    fake_group = object()
+    backend._d = SimpleNamespace(ep_size=8, dispatch_group=fake_group)
+    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", "7168")
+    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_ALIGN", "1024")
+    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_MONOTONE", "0")
+    monkeypatch.setattr(capacity_scope, "open_forwards", 1)
+    monkeypatch.setattr(capacity_scope, "lookup", lambda gid, topk, expected_local_tokens=None: 5000)
+
+    worst = backend._resolve_async_worst_tokens(3500, 6, torch.device("cpu"))
+    assert worst == 8 * 5120
+    assert backend._last_max_per_rank == 5120
+
+    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", "0")
+    assert backend._resolve_async_worst_tokens(3500, 6, torch.device("cpu")) == 0
+    assert backend._last_max_per_rank == 0
+
+
+def test_r3_defer_fsdp2_prefetch_tail_splits_first_and_remaining_groups(monkeypatch):
+    from halo.distributed import fsdp as fsdp_mod
+
+    launched: list[str] = []
+    monkeypatch.setattr(
+        fsdp_mod.FSDPParamGroup,
+        "_prefetch_unshard",
+        staticmethod(lambda g, mode: launched.append(f"{g.name}:{mode}")),
+    )
+    monkeypatch.delenv("HALO_FSDP_POST_STEP_PREFETCH", raising=False)
+    monkeypatch.delenv("HALO_FSDP_SPLIT_OVERLAPPED_PREFETCH", raising=False)
+
+    def _mk_group(name: str):
+        return SimpleNamespace(
+            name=name,
+            post_forward_mesh_info=None,
+            _training_state=fsdp_mod.TrainingState.IDLE,
+            is_unsharded=False,
+            _all_gather_result=None,
+            device=torch.device("cuda", 0),
+            comm_ctx=None,
+        )
+
+    g0, g1, g2 = _mk_group("root"), _mk_group("l0"), _mk_group("l1")
+    s2 = SimpleNamespace(_fsdp_param_group=g2, _states_to_forward_prefetch=())
+    s1 = SimpleNamespace(_fsdp_param_group=g1, _states_to_forward_prefetch=(s2,))
+    s0 = SimpleNamespace(_fsdp_param_group=g0, _states_to_forward_prefetch=(s1,))
+    model = SimpleNamespace(_get_fsdp_state=lambda: s0)
+
+    with fsdp_mod.defer_fsdp2_prefetch_tail() as deferred:
+        n = fsdp_mod.prefetch_fsdp2_root_for_next_step(model, max_hops=3)
+    assert n == 3
+    assert launched == ["root:forward"]
+    assert [g.name for g in deferred] == ["l0", "l1"]
+
+    flushed = fsdp_mod.flush_deferred_fsdp2_prefetch_tail(deferred)
+    assert flushed == 2
+    assert launched == ["root:forward", "l0:forward", "l1:forward"]
+
+
+def test_r3_gloo_scalar_default_false_and_tr_loss_buffer_reuse(monkeypatch):
+    from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
+    from halo.trainers.metrics import world_metrics as wm_mod
+
+    monkeypatch.delenv("HALO_GLOO_SCALAR_COLLECTIVES", raising=False)
+    assert wm_mod._world_gloo_group() is None
+
+    class _Base:
+        def time_batch_fetches(self, it):
+            return it
+
+        def get_batch_samples(self, it, *args, **kwargs):
+            return list(it), None
+
+    class _Guard(NonFiniteStepGuardMixin, _Base):
+        def __init__(self):
+            self._tr_loss = torch.tensor(2.5)
+
+    g = _Guard()
+    g.get_batch_samples(iter([]))
+    buf1 = g._tr_loss_before_step
+    assert float(buf1) == 2.5
+    g._tr_loss.fill_(4.0)
+    g.get_batch_samples(iter([]))
+    assert g._tr_loss_before_step is buf1
+    assert float(g._tr_loss_before_step) == 4.0

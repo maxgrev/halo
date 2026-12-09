@@ -232,7 +232,16 @@ class NonFiniteStepGuardMixin:
         """Fetched ahead of the step's micro-batches, so the loss accumulator here is the value a skip restores. Every
         trainer's train loop draws its window here, so the fetches are timed for the data-wait metric through
         ``TokenMetricsMixin.time_batch_fetches``, which the host class must also carry."""
-        self._tr_loss_before_step = self._tr_loss.clone()
+        prev = getattr(self, "_tr_loss_before_step", None)
+        if (
+            isinstance(prev, torch.Tensor)
+            and prev.shape == self._tr_loss.shape
+            and prev.dtype == self._tr_loss.dtype
+            and prev.device == self._tr_loss.device
+        ):
+            prev.copy_(self._tr_loss)
+        else:
+            self._tr_loss_before_step = self._tr_loss.clone()
         return super().get_batch_samples(self.time_batch_fetches(epoch_iterator), *args, **kwargs)
 
     def _nested_gather(self, tensors, name=None):
@@ -265,11 +274,25 @@ class NonFiniteStepGuardMixin:
         ):
             local_val = float(self._verdict_tr_loss)
             if dist.is_initialized() and dist.get_world_size() > 1:
-                gloo_pg = _get_world_gloo_group()
+                use_gloo = (not tr_loss.is_cuda) or env_flag("HALO_GLOO_SCALAR_COLLECTIVES", False)
+                gloo_pg = _get_world_gloo_group() if use_gloo else None
                 if gloo_pg is not None:
                     t_cpu = torch.tensor([local_val], dtype=torch.float32)
                     dist.all_reduce(t_cpu, op=dist.ReduceOp.SUM, group=gloo_pg)
                     mean_val = float(t_cpu.item()) / dist.get_world_size()
+                    self._fast_log_tr_loss_override = (tr_loss, mean_val)
+                elif tr_loss.is_cuda:
+                    pinned = getattr(self, "_fast_log_tr_loss_pinned", None)
+                    dev_buf = getattr(self, "_fast_log_tr_loss_dev", None)
+                    if pinned is None or dev_buf is None or dev_buf.device != tr_loss.device:
+                        pinned = torch.empty((1,), dtype=torch.float32, pin_memory=True)
+                        dev_buf = torch.empty((1,), dtype=torch.float32, device=tr_loss.device)
+                        self._fast_log_tr_loss_pinned = pinned
+                        self._fast_log_tr_loss_dev = dev_buf
+                    pinned[0] = local_val
+                    dev_buf.copy_(pinned, non_blocking=True)
+                    dist.all_reduce(dev_buf, op=dist.ReduceOp.SUM)
+                    mean_val = float(dev_buf.item()) / dist.get_world_size()
                     self._fast_log_tr_loss_override = (tr_loss, mean_val)
             else:
                 self._fast_log_tr_loss_override = (tr_loss, local_val)

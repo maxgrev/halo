@@ -1,8 +1,10 @@
 """FSDP2 (``fully_shard``) data-parallel gradient sync for every torchrun mode, plus sharding-state helpers. A
 multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 internals of the installed torch."""
 
+import contextlib
 import functools
 import logging
+import threading
 import weakref
 from collections.abc import Sequence
 from typing import Any
@@ -158,6 +160,57 @@ def reset_fsdp_post_step_prefetch_hits() -> None:
     _FSDP_POST_STEP_PREFETCH_HITS = 0
 
 
+_FSDP_PREFETCH_TAIL_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def defer_fsdp2_prefetch_tail():
+    """Capture FSDP2 prefetch groups after the first hop into a list so EP expert AdamW can launch without
+    head-of-line blocking under ``CUDA_DEVICE_MAX_CONNECTIONS=1``."""
+    deferred: list[Any] = []
+    prev = getattr(_FSDP_PREFETCH_TAIL_TLS, "sink", None)
+    _FSDP_PREFETCH_TAIL_TLS.sink = deferred
+    try:
+        yield deferred
+    finally:
+        _FSDP_PREFETCH_TAIL_TLS.sink = prev
+
+
+def flush_deferred_fsdp2_prefetch_tail(
+    deferred: Sequence[Any],
+    *,
+    ready_event: torch.cuda.Event | None = None,
+) -> int:
+    """Launch deferred FSDP2 forward-prefetch groups on FSDP2's own ``all_gather_copy_in_stream`` waiting only on
+    ``ready_event`` (recorded after FSDP param updates) so they overlap EP expert AdamW without blocking it."""
+    global _FSDP_POST_STEP_PREFETCH_HITS
+    if not deferred:
+        return 0
+    flushed = 0
+    waited_streams: set[int] = set()
+    for group in deferred:
+        if (
+            getattr(group, "post_forward_mesh_info", None) is not None
+            or getattr(group, "_training_state", None) != TrainingState.IDLE
+            or getattr(group, "is_unsharded", True)
+            or getattr(group, "_all_gather_result", None) is not None
+        ):
+            continue
+        comm_ctx = getattr(group, "comm_ctx", None)
+        copy_in_stream = getattr(comm_ctx, "all_gather_copy_in_stream", None)
+        if copy_in_stream is not None and torch.cuda.is_available():
+            if ready_event is not None and id(copy_in_stream) not in waited_streams:
+                copy_in_stream.wait_event(ready_event)
+                waited_streams.add(id(copy_in_stream))
+            with torch.cuda.stream(copy_in_stream):
+                FSDPParamGroup._prefetch_unshard(group, "forward")
+        else:
+            FSDPParamGroup._prefetch_unshard(group, "forward")
+        flushed += 1
+    _FSDP_POST_STEP_PREFETCH_HITS += flushed
+    return flushed
+
+
 def prefetch_fsdp2_root_for_next_step(model: nn.Module, *, max_hops: int | None = None) -> int:
     """Launch async forward ``AllGather`` for the FSDP2 root + forward-prefetch chain right after ``optimizer.step()``
     (or overlapped with EP expert AdamW) so weight unsharding overlaps remaining compute, step-boundary callbacks,
@@ -194,7 +247,7 @@ def prefetch_fsdp2_root_for_next_step(model: nn.Module, *, max_hops: int | None 
             break
         frontier = next_frontier
 
-    prefetched = 0
+    eligible: list[Any] = []
     for group in candidates:
         if (
             getattr(group, "post_forward_mesh_info", None) is not None
@@ -206,6 +259,21 @@ def prefetch_fsdp2_root_for_next_step(model: nn.Module, *, max_hops: int | None 
         dev = getattr(group, "device", None)
         if dev is not None and getattr(dev, "type", None) != "cuda":
             continue
+        eligible.append(group)
+
+    tail_sink = getattr(_FSDP_PREFETCH_TAIL_TLS, "sink", None)
+    if (
+        tail_sink is not None
+        and len(eligible) > 1
+        and env_flag("HALO_FSDP_SPLIT_OVERLAPPED_PREFETCH", True)
+    ):
+        FSDPParamGroup._prefetch_unshard(eligible[0], "forward")
+        _FSDP_POST_STEP_PREFETCH_HITS += 1
+        tail_sink.extend(eligible[1:])
+        return len(eligible)
+
+    prefetched = 0
+    for group in eligible:
         FSDPParamGroup._prefetch_unshard(group, "forward")
         prefetched += 1
     _FSDP_POST_STEP_PREFETCH_HITS += prefetched

@@ -390,11 +390,23 @@ class OfflineGRPOTrainer(
                 max_completion_length=self.max_completion_length,
             )
             if is_multi_rank_run():
-                gloo_pg = _get_world_gloo_group() if getattr(self, "_pp_stage_group", None) is None else None
+                use_gloo = device.type != "cuda" or env_flag("HALO_GLOO_SCALAR_COLLECTIVES", False)
+                gloo_pg = (
+                    _get_world_gloo_group()
+                    if (use_gloo and getattr(self, "_pp_stage_group", None) is None)
+                    else None
+                )
                 if gloo_pg is not None:
                     total = step_normalizer.to(dtype=torch.float32, copy=True)
                     dist.all_reduce(total, group=gloo_pg)
                     mean_norm = total / dist.get_world_size(gloo_pg)
+                elif device.type == "cuda" and torch.cuda.is_available():
+                    pinned = getattr(self, "_num_items_pinned_buf", None)
+                    if pinned is None:
+                        pinned = torch.empty((), dtype=torch.float32, pin_memory=True)
+                        self._num_items_pinned_buf = pinned
+                    pinned.copy_(step_normalizer.to(dtype=torch.float32))
+                    return self._replica_mean_across_ranks(pinned.to(device, non_blocking=True)) / len(batch_samples)
                 else:
                     return self._replica_mean_across_ranks(step_normalizer.to(device)) / len(batch_samples)
             else:

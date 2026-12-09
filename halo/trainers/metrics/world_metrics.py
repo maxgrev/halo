@@ -359,7 +359,7 @@ def _world_gloo_group() -> dist.ProcessGroup | None:
     """COLLECTIVE (world). Cached CPU Gloo group spanning the full world when the default group is NCCL, so
     world-level scalar sums do not synchronize or contend with CUDA compute/NCCL streams."""
     global _WORLD_GLOO_GROUP_CACHE
-    if not env_flag("HALO_GLOO_SCALAR_COLLECTIVES", True):
+    if not env_flag("HALO_GLOO_SCALAR_COLLECTIVES", False):
         return None
     if not is_multi_rank_run():
         return None

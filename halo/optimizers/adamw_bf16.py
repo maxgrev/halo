@@ -4,6 +4,7 @@ are invisible to ATen and every reader of the counter, autograd's check on saved
 write."""
 
 import array
+import contextlib
 import functools
 import logging
 import math
@@ -87,6 +88,42 @@ def _blocks_per_program() -> int:
 
 def _adam_max_registers() -> int:
     return env_non_negative_int("HALO_ADAM_MAXNREG", _DEFAULT_ADAM_MAX_REGISTERS)
+
+
+_FSDP_DONE_EVENTS: dict[int, torch.cuda.Event] = {}
+
+
+@contextlib.contextmanager
+def _noop_defer_prefetch_tail():
+    yield []
+
+
+def _noop_flush_prefetch_tail(_deferred, *, ready_event=None):
+    return 0
+
+
+def _fsdp_prefetch_tail_helpers():
+    try:
+        from halo.distributed.fsdp import (  # noqa: PLC0415
+            defer_fsdp2_prefetch_tail,
+            flush_deferred_fsdp2_prefetch_tail,
+        )
+
+        return defer_fsdp2_prefetch_tail, flush_deferred_fsdp2_prefetch_tail
+    except Exception:
+        return _noop_defer_prefetch_tail, _noop_flush_prefetch_tail
+
+
+def _record_fsdp_done_event(device: torch.device) -> torch.cuda.Event | None:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return None
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    evt = _FSDP_DONE_EVENTS.get(idx)
+    if evt is None:
+        evt = torch.cuda.Event()
+        _FSDP_DONE_EVENTS[idx] = evt
+    evt.record(torch.cuda.current_stream(device))
+    return evt
 
 
 @triton.constexpr_function
@@ -1097,10 +1134,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     p_data.mul_(p_decay)
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
+        deferred_tail: list[Any] = []
+        fsdp_done_evt: torch.cuda.Event | None = None
+        flush_tail_fn = _noop_flush_prefetch_tail
         if split_fsdp and post_fsdp_hook is not None and n_fsdp > 0 and plan.non_fsdp_chunks:
-            post_fsdp_hook()
+            defer_ctx_fn, flush_tail_fn = _fsdp_prefetch_tail_helpers()
+            fsdp_done_evt = _record_fsdp_done_event(plan.fsdp_chunks[0].device)
+            with defer_ctx_fn() as deferred_tail:
+                post_fsdp_hook()
         for j, chunk in enumerate(plan.non_fsdp_chunks):
             _stage_and_launch(chunk, chunk_grads[n_fsdp + j][0], chunk_grads[n_fsdp + j][1])
+        if deferred_tail:
+            flush_tail_fn(deferred_tail, ready_event=fsdp_done_evt)
         torch.autograd.graph.increment_version(plan.fused_params)
         return True
 
@@ -1392,10 +1437,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 non_fsdp_staged = _stage_chunks(non_fsdp_ready_chunks)
                 for chunk, _, _, index_dev, hparams_dev, num_programs, table_size in fsdp_staged:
                     _launch_fused(chunk, index_dev, hparams_dev, num_programs, grad_scale, skip, table_size)
+                deferred_tail: list[Any] = []
+                fsdp_done_evt: torch.cuda.Event | None = None
+                flush_tail_fn = _noop_flush_prefetch_tail
                 if fsdp_staged and non_fsdp_staged:
-                    post_fsdp_hook()
+                    defer_ctx_fn, flush_tail_fn = _fsdp_prefetch_tail_helpers()
+                    fsdp_done_evt = _record_fsdp_done_event(fsdp_staged[0][0][0].tensors[0].device)
+                    with defer_ctx_fn() as deferred_tail:
+                        post_fsdp_hook()
                 for chunk, _, _, index_dev, hparams_dev, num_programs, table_size in non_fsdp_staged:
                     _launch_fused(chunk, index_dev, hparams_dev, num_programs, grad_scale, skip, table_size)
+                if deferred_tail:
+                    flush_tail_fn(deferred_tail, ready_event=fsdp_done_evt)
                 if can_build_steady and fused_params:
                     fsdp_steady = tuple(
                         self._build_steady_chunk(
