@@ -1185,7 +1185,7 @@ def _make_dense_budget_checkpoint_func(
                                         fused_lora=use_fused_lora,
                                     )
                                     min_tensor_bytes = activation_offload_min_bytes()
-                                prefetch_hbm_need = 3 * est_offload_bytes
+                                prefetch_hbm_need = (4 if gu_only_mode else 3) * est_offload_bytes
                                 max_possible_offload = min(
                                     state.num_layers, host_budget // max(1, est_offload_bytes)
                                 )
@@ -1222,18 +1222,39 @@ def _make_dense_budget_checkpoint_func(
                                     fixed_bytes = state.num_layers * ckpt_input_bytes + per_full
                                     delta_full = max(1, per_full - ckpt_input_bytes)
                                     delta_mlp = max(1, per_mlp - ckpt_input_bytes)
+                                    # Account for non-gu per-layer HBM residuals (rstd, h_norm, LoRA-A, d_drop slack)
+                                    # and cap PCIe offload count while preserving an HBM-resident mlp_direct floor.
+                                    residual_slack_bytes = int(0.18 * (1024**3))
                                     delta_offload_hbm = max(
                                         64 * 1024 * 1024,
-                                        per_mlp - est_offload_bytes - ckpt_input_bytes,
+                                        per_mlp - est_offload_bytes - ckpt_input_bytes + residual_slack_bytes,
+                                    )
+                                    max_offload_cap = max(
+                                        0, env_int("HALO_DENSE_ACTIVATION_OFFLOAD_MAX_LAYERS", 24)
+                                    )
+                                    min_hbm_cfg = env_int("HALO_DENSE_ACTIVATION_OFFLOAD_MIN_HBM_LAYERS", -1)
+                                    base_hbm_layers = k_full + k_mlp
+                                    if base_hbm_layers <= 0:
+                                        min_hbm_floor = 0
+                                    elif min_hbm_cfg >= 0:
+                                        min_hbm_floor = min(base_hbm_layers, min_hbm_cfg)
+                                    else:
+                                        min_hbm_floor = min(base_hbm_layers, max(4, base_hbm_layers // 2))
+                                    upper_offload = (
+                                        min(max_possible_offload, max_offload_cap)
+                                        if max_offload_cap > 0
+                                        else max_possible_offload
                                     )
                                     avail_after_fixed = avail_hbm - fixed_bytes - prefetch_hbm_need
                                     best_plan: tuple[tuple[int, int, int], int, int, int] | None = None
                                     if avail_after_fixed > 0:
-                                        for cand_off in range(1, max_possible_offload + 1):
+                                        for cand_off in range(1, upper_offload + 1):
                                             rem_hbm = avail_after_fixed - cand_off * delta_offload_hbm
                                             if rem_hbm < 0:
                                                 break
                                             n_hbm_cap = min(state.num_layers - cand_off, rem_hbm // delta_mlp)
+                                            if n_hbm_cap < min_hbm_floor:
+                                                continue
                                             leftover = rem_hbm - n_hbm_cap * delta_mlp
                                             delta_upgrade = max(1, delta_full - delta_mlp)
                                             cand_full = (

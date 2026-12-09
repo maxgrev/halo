@@ -3,10 +3,13 @@ window. Only global rank 0 profiles unless ``ranks`` says more."""
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import time
 
-from torch.profiler import schedule
+import torch
+from torch.profiler import ProfilerActivity, profile, schedule
 from transformers import TrainerCallback
 
 from halo.diagnostics.profiling import (
@@ -132,3 +135,129 @@ class TorchProfilerCallback(TrainerCallback):
         stop_memory_history()
         self._mem_recording = False
         self._mem_dumped = True
+
+
+def _parse_step_windows(spec: str) -> list[tuple[int, int]]:
+    windows: list[tuple[int, int]] = []
+    for raw in spec.split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            lo_s, hi_s = tok.split("-", 1)
+            lo, hi = int(lo_s.strip()), int(hi_s.strip())
+        else:
+            lo = hi = int(tok)
+        if hi >= lo >= 0:
+            windows.append((lo, hi))
+    return sorted(windows)
+
+
+class StepDiagAndWindowProfilerCallback(TrainerCallback):
+    """Rank-0 per-step CUDA allocator diagnostic JSONL + multi-window lightweight ``torch.profiler`` capture.
+
+    Zero overhead unless enabled via ``HALO_GRPO_DIAG_DIR``; captures ``with_stack=False, profile_memory=False,
+    record_shapes=False`` Chrome traces so step timings remain uncorrupted for ``mahtan trace-audit``.
+    """
+
+    def __init__(self, output_dir: str, *, trace_steps: str = "20-22,50-52,59-61", ranks: str = "0") -> None:
+        self.output_dir = output_dir
+        self.windows = _parse_step_windows(trace_steps)
+        self._active_rank = should_profile_this_rank(ranks)
+        self._step = 0
+        self._step_t0 = 0.0
+        self._prof: profile | None = None
+        self._prof_window: tuple[int, int] | None = None
+        self._jsonl_path = os.path.join(output_dir, f"step_diag_{rank_tag()}.jsonl")
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if self._active_rank:
+            os.makedirs(self.output_dir, exist_ok=True)
+
+    def on_step_begin(self, args, state, control, **kwargs):
+        if not self._active_rank:
+            return
+        self._step_t0 = time.perf_counter()
+        if self._prof is None:
+            for lo, hi in self.windows:
+                if self._step == lo:
+                    acts = [ProfilerActivity.CPU]
+                    if torch.cuda.is_available():
+                        acts.append(ProfilerActivity.CUDA)
+                    self._prof = profile(
+                        activities=acts,
+                        record_shapes=False,
+                        profile_memory=False,
+                        with_stack=False,
+                    )
+                    self._prof.__enter__()
+                    self._prof_window = (lo, hi)
+                    break
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if not self._active_rank:
+            return
+        step_idx = self._step
+        self._step += 1
+        dt_ms = (time.perf_counter() - self._step_t0) * 1000.0 if self._step_t0 else 0.0
+        if self._prof is not None and self._prof_window is not None:
+            lo, hi = self._prof_window
+            if step_idx >= hi:
+                prof = self._prof
+                self._prof = None
+                self._prof_window = None
+                try:
+                    prof.__exit__(None, None, None)
+                    out_path = os.path.join(self.output_dir, f"trace_steps_{lo}_{hi}-{rank_tag()}.json.gz")
+                    prof.export_chrome_trace(out_path)
+                    logger.info("[diag-prof %s] exported %s", rank_tag(), out_path)
+                except Exception as exc:
+                    logger.warning("[diag-prof %s] export failed: %s", rank_tag(), exc)
+
+        rec: dict[str, object] = {"step": step_idx, "step_time_ms": round(dt_ms, 3)}
+        if torch.cuda.is_available():
+            st = torch.cuda.memory_stats()
+            rec.update(
+                {
+                    "alloc_gib": round(torch.cuda.memory_allocated() / 2**30, 4),
+                    "reserved_gib": round(torch.cuda.memory_reserved() / 2**30, 4),
+                    "peak_alloc_gib": round(torch.cuda.max_memory_allocated() / 2**30, 4),
+                    "peak_reserved_gib": round(torch.cuda.max_memory_reserved() / 2**30, 4),
+                    "num_alloc_retries": int(st.get("num_alloc_retries", 0)),
+                    "num_ooms": int(st.get("num_ooms", 0)),
+                    "segment_allocs": int(st.get("segment.all.allocated", 0)),
+                    "segment_frees": int(st.get("segment.all.freed", 0)),
+                }
+            )
+        try:
+            from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+
+            caps = [entry[3] for entry in capacity_scope._entries.values()]
+            if caps:
+                rec["max_per_rank_cap"] = max(caps)
+        except Exception:
+            pass
+        try:
+            from halo.distributed.expert_parallel.families.nemotron_h import _MEMOPT_HITS
+
+            rec["memopt_hits"] = {
+                k: int(_MEMOPT_HITS.get(k, 0))
+                for k in ("moe_save_recv_x", "save_relu2_small", "async_dispatch_overlap")
+            }
+        except Exception:
+            pass
+        try:
+            with open(self._jsonl_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+        except OSError as exc:
+            logger.warning("[diag-prof %s] failed writing %s: %s", rank_tag(), self._jsonl_path, exc)
+
+    def on_train_end(self, args, state, control, **kwargs):
+        if self._prof is not None:
+            prof = self._prof
+            self._prof = None
+            self._prof_window = None
+            try:
+                prof.__exit__(None, None, None)
+            except Exception:
+                pass
