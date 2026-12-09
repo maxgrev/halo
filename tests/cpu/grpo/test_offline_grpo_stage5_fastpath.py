@@ -1,0 +1,548 @@
+"""CPU unit tests for Stage 5 Nemotron Offline GRPO Fast-Path optimizations:
+A1. Zero-D2H CPU row spans + single contiguous pinned H2D packing buffer.
+A2. Env-gated bucket padding (``HALO_OFFLINE_GRPO_BUCKET_PAD``).
+A3. Post-``bump_forward_generation`` async EP ``capacity_scope`` prefetch + dynamic ``HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS``.
+A4. ``head_logprobs`` auto vocab tiling (``65536``) + direct BF16 ``grad_weight`` (``HALO_HEAD_LOGPROBS_BF16_DW``).
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import torch
+from torch.utils._python_dispatch import TorchDispatchMode
+
+import halo.distributed.expert_parallel.deepep.backends as backends_mod
+import halo.kernels.head_logprobs as head_logprobs
+import halo.trainers.grpo.logprob_scoring as logprob_scoring_mod
+from halo.data.collators.offline_grpo import (
+    OFFLINE_ROW_SPANS_KEY,
+    OfflineGRPODataCollatorWithPadding,
+    OfflineRowSpans,
+    compute_offline_row_spans,
+    offline_row_spans_table,
+)
+from halo.distributed.expert_parallel.deepep.capacity import capacity_scope
+from halo.distributed.parallelism_config import ParallelismConfig
+from halo.kernels.head_logprobs import LowRankDelta, chunked_head_logprobs
+from halo.models.segment_markers import SegmentMarkers, packed_row_segment_kwargs
+from halo.trainers.grpo.logprob_scoring import LogprobScoringMixin, dense_row_spans, row_spans_on_device
+from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
+from halo.trainers.grpo.packed_forward import PackedRows, build_packed_rows, resolve_offline_bucket_pad
+from scripts.benchmarks.reference import recording
+
+
+# ---------------------------------------------------------------------------
+# A1: Zero-D2H CPU Row Spans
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cases",
+    [
+        # Single row, normal lengths.
+        [([10, 11, 12], [20, 21])],
+        # Single row, 1-token prompt + empty (substituted) completion, prompt_width == 1 -> widen right to [0, 2).
+        [([10], [])],
+        # Multi-row with 1-token prompt + empty completion and wider prompt_width > 1 -> widen left.
+        [([10], []), ([11, 12, 13, 14], [21, 22]), ([15, 16], [23])],
+        # Mixed lengths across batch sizes up to 16 including empty completions and 1-token completions.
+        [
+            (list(range(1, (i % 7) + 2)), [] if i % 5 == 0 else list(range(100, 100 + (i % 6) + 1)))
+            for i in range(16)
+        ],
+    ],
+)
+def test_offline_row_spans_bit_exact_with_dense_row_spans(cases):
+    collator = OfflineGRPODataCollatorWithPadding(pad_token_id=0)
+    features = [
+        {
+            "prompt_input_ids": prompt,
+            "completion_input_ids": comp,
+            "group_id": idx // 2,
+            "group_size": 2,
+            "advantage": 0.5 if idx % 2 == 0 else -0.5,
+        }
+        for idx, (prompt, comp) in enumerate(cases)
+    ]
+    batch = collator(features)
+    assert OFFLINE_ROW_SPANS_KEY in batch
+    stashed = batch[OFFLINE_ROW_SPANS_KEY]
+    assert isinstance(stashed, OfflineRowSpans)
+    assert not isinstance(stashed, torch.Tensor)
+
+    joined_mask = torch.cat([batch["prompt_attention_mask"], batch["completion_attention_mask"]], dim=1)
+    comp_width = int(batch["completion_input_ids"].size(1))
+    prompt_width = int(batch["prompt_input_ids"].size(1))
+
+    # Exact [B, 4] table match against row_spans_on_device.
+    prompt_lengths = [len(p) for p, _ in cases]
+    comp_lengths = [len(c) for _, c in cases]
+    table_cpu = offline_row_spans_table(prompt_lengths, comp_lengths, prompt_width, comp_width)
+    table_ref = row_spans_on_device(joined_mask, comp_width)
+    assert torch.equal(table_cpu, table_ref)
+
+    # Exact match against dense_row_spans.
+    assert stashed.as_dense_spans() == dense_row_spans(joined_mask, comp_width)
+
+    # Non-tensor metadata must not affect reference benchmark batch_digest or layout_digest.
+    without_meta = {k: v for k, v in batch.items() if k != OFFLINE_ROW_SPANS_KEY}
+    assert recording.batch_digest(batch) == recording.batch_digest(without_meta)
+    assert recording.layout_digest(batch) == recording.layout_digest(without_meta)
+
+
+def test_offline_row_spans_handles_edge_and_malformed_rows():
+    # Prompt length 0 with non-empty completion, plus malformed all-zero row.
+    prompt_mask = torch.tensor([[0, 0, 0], [0, 0, 0], [0, 0, 1]])
+    comp_mask = torch.tensor([[1, 0], [0, 0], [0, 0]])
+    joined = torch.cat([prompt_mask, comp_mask], dim=1)
+    table_cpu = offline_row_spans_table([0, 0, 1], [1, 0, 0], prompt_width=3, completion_width=2)
+    table_ref = row_spans_on_device(joined, completion_width=2)
+    assert torch.equal(table_cpu, table_ref)
+    # Malformed row causes compute_offline_row_spans to return None so dense_row_spans raises ValueError.
+    assert compute_offline_row_spans([0, 0, 1], [1, 0, 0], prompt_width=3, completion_width=2) is None
+    with pytest.raises(ValueError, match="empty or non-contiguous"):
+        dense_row_spans(joined, completion_width=2)
+
+
+def test_offline_trainer_uses_precomputed_row_spans_without_dense_fallback(monkeypatch):
+    collator = OfflineGRPODataCollatorWithPadding(pad_token_id=0)
+    batch = collator(
+        [
+            {"prompt_input_ids": [1, 2], "completion_input_ids": [3, 4, 5], "group_id": 0, "group_size": 2, "advantage": 1.0},
+            {"prompt_input_ids": [6, 7, 8], "completion_input_ids": [9], "group_id": 0, "group_size": 2, "advantage": -1.0},
+        ]
+    )
+
+    trainer = OfflineGRPOTrainer.__new__(OfflineGRPOTrainer)
+    trainer.parallelism_config = ParallelismConfig()
+    trainer.beta = 0.0
+    trainer.loss_type = "grpo"
+    trainer.max_completion_length = None
+    trainer.min_log_prob = None
+    trainer._precompute_reference = False
+    trainer._given_row_spans = None
+    trainer._armed_row_spans = None
+    trainer.args = SimpleNamespace(policy_gradient_formulation="grpo")
+    trainer.model = SimpleNamespace(training=True)
+    trainer._record_sign_metrics = lambda *a, **k: None
+
+    seen_spans: list[Any] = []
+
+    def _forbid_dense(*_a, **_k):
+        raise AssertionError("dense_row_spans must not be called when precomputed OfflineRowSpans is present")
+
+    monkeypatch.setattr(logprob_scoring_mod, "dense_row_spans", _forbid_dense)
+
+    def _fake_get_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs):
+        seen_spans.append(trainer._row_spans_for(attention_mask, logits_to_keep))
+        return torch.zeros((input_ids.size(0), logits_to_keep), dtype=torch.float32)
+
+    trainer._get_per_token_logps = _fake_get_logps
+    loss = trainer._compute_loss_inner(trainer.model, batch, normalizer=torch.tensor(4.0))
+    assert torch.isfinite(loss)
+    assert len(seen_spans) == 1
+    assert seen_spans[0] == batch[OFFLINE_ROW_SPANS_KEY].as_dense_spans()
+    assert trainer._given_row_spans is None
+
+    # Reshaped / uncollated batch cleanly falls back (returns None from _precomputed_row_spans).
+    assert trainer._precomputed_row_spans(batch, prompt_width=99, completion_width=3, batch_rows=2) is None
+    stripped = {k: v for k, v in batch.items() if k != OFFLINE_ROW_SPANS_KEY}
+    assert trainer._precomputed_row_spans(stripped, prompt_width=3, completion_width=3, batch_rows=2) is None
+
+
+# ---------------------------------------------------------------------------
+# A1 + A2: Single-Buffer build_packed_rows & Env-Gated Bucket Padding
+# ---------------------------------------------------------------------------
+
+
+def _reference_build_packed_rows(
+    input_ids: torch.Tensor,
+    spans: list[tuple[int, int]],
+    widths: list[int],
+    markers: SegmentMarkers,
+) -> PackedRows:
+    row_width = input_ids.size(1)
+    lengths = [hi - lo for lo, hi in spans]
+    ends = torch.tensor(lengths).cumsum(0).tolist()
+    source = torch.cat([torch.arange(i * row_width + lo, i * row_width + hi) for i, (lo, hi) in enumerate(spans)])
+    positions = torch.cat([torch.arange(length) for length in lengths]).unsqueeze(0)
+    hidden_index = torch.cat([torch.arange(end - 1 - width, end - 1) for end, width in zip(ends, widths, strict=True)])
+    kwargs = packed_row_segment_kwargs(positions, markers)
+    return PackedRows(input_ids.reshape(-1)[source].unsqueeze(0), positions, kwargs, hidden_index)
+
+
+@pytest.mark.parametrize(
+    "markers",
+    [
+        SegmentMarkers(seq_idx=False, cu_seq_lens=False),
+        SegmentMarkers(seq_idx=True, cu_seq_lens=False),
+        SegmentMarkers(seq_idx=False, cu_seq_lens=True),
+        SegmentMarkers(seq_idx=True, cu_seq_lens=True),
+    ],
+)
+@pytest.mark.parametrize(
+    ("ids", "spans", "widths"),
+    [
+        (
+            torch.tensor([[0, 0, 11, 12, 13], [21, 22, 23, 24, 25], [0, 0, 0, 31, 32]]),
+            [(2, 5), (0, 5), (3, 5)],
+            [2, 1, 1],
+        ),
+        (
+            torch.tensor([[5, 6, 7]]),
+            [(0, 3)],
+            [2],
+        ),
+    ],
+)
+def test_build_packed_rows_single_buffer_matches_reference(markers, ids, spans, widths):
+    got = build_packed_rows(ids, spans, widths, markers)
+    ref = _reference_build_packed_rows(ids, spans, widths, markers)
+    assert torch.equal(got.input_ids, ref.input_ids) and got.input_ids.dtype == ref.input_ids.dtype
+    assert torch.equal(got.position_ids, ref.position_ids) and got.position_ids.dtype == ref.position_ids.dtype
+    assert torch.equal(got.hidden_index, ref.hidden_index) and got.hidden_index.dtype == ref.hidden_index.dtype
+    assert set(got.kwargs.keys()) == set(ref.kwargs.keys())
+    for key in ref.kwargs:
+        if torch.is_tensor(ref.kwargs[key]):
+            assert torch.equal(got.kwargs[key], ref.kwargs[key])
+            assert got.kwargs[key].dtype == ref.kwargs[key].dtype
+        else:
+            assert got.kwargs[key] == ref.kwargs[key]
+
+
+def test_build_packed_rows_bucket_padding_alignment_and_isolation(monkeypatch):
+    monkeypatch.delenv("HALO_OFFLINE_GRPO_BUCKET_PAD", raising=False)
+    assert resolve_offline_bucket_pad() == 256
+    monkeypatch.setenv("HALO_OFFLINE_GRPO_BUCKET_PAD", "0")
+    assert resolve_offline_bucket_pad() == 0
+    monkeypatch.setenv("HALO_OFFLINE_GRPO_BUCKET_PAD", "128")
+    assert resolve_offline_bucket_pad() == 128
+
+    ids = torch.tensor([[0, 0, 11, 12, 13], [21, 22, 23, 24, 25], [0, 0, 0, 31, 32]])
+    spans = [(2, 5), (0, 5), (3, 5)]  # real_total = 10
+    widths = [2, 1, 1]
+    markers = SegmentMarkers(seq_idx=True, cu_seq_lens=True)
+
+    unpadded = build_packed_rows(ids, spans, widths, markers, pad_multiple=0)
+    padded = build_packed_rows(ids, spans, widths, markers, pad_multiple=256, pad_token_id=7)
+
+    assert unpadded.input_ids.shape == (1, 10)
+    assert padded.input_ids.shape == (1, 256)
+    assert padded.position_ids.shape == (1, 256)
+    # Real prefix and hidden_index are bit-identical.
+    assert torch.equal(padded.input_ids[:, :10], unpadded.input_ids)
+    assert torch.equal(padded.position_ids[:, :10], unpadded.position_ids)
+    assert torch.equal(padded.hidden_index, unpadded.hidden_index)
+    assert int(padded.hidden_index.max()) < 10
+    # Trailing dummy segment is filled with pad_token_id and restarts positions at 0.
+    assert (padded.input_ids[:, 10:] == 7).all()
+    assert torch.equal(padded.position_ids[0, 10:], torch.arange(246, dtype=torch.int64))
+    # Segment markers isolate the trailing dummy segment as document 3.
+    assert torch.equal(padded.kwargs["seq_idx"][:, :10], unpadded.kwargs["seq_idx"])
+    assert (padded.kwargs["seq_idx"][:, 10:] == 3).all()
+    assert padded.kwargs["cu_seq_lens_q"].tolist() == [0, 3, 8, 10, 256]
+    assert padded.kwargs["cu_seq_lens_k"] is padded.kwargs["cu_seq_lens_q"]
+    assert padded.kwargs["max_length_q"] == 246 and padded.kwargs["max_length_k"] == 246
+
+    # Exact multiple adds zero dummy tokens.
+    exact = build_packed_rows(ids, spans, widths, markers, pad_multiple=10, pad_token_id=7)
+    assert exact.input_ids.shape == (1, 10)
+    assert torch.equal(exact.input_ids, unpadded.input_ids)
+
+    # Single real row padded to a multiple creates a 2-document sequence with markers so doc 1 is isolated from doc 0.
+    single_padded = build_packed_rows(torch.tensor([[5, 6, 7]]), [(0, 3)], [2], markers, pad_multiple=8, pad_token_id=9)
+    assert single_padded.input_ids.tolist() == [[5, 6, 7, 9, 9, 9, 9, 9]]
+    assert single_padded.position_ids.tolist() == [[0, 1, 2, 0, 1, 2, 3, 4]]
+    assert single_padded.hidden_index.tolist() == [0, 1]
+    assert single_padded.kwargs["seq_idx"].tolist() == [[0, 0, 0, 1, 1, 1, 1, 1]]
+    assert single_padded.kwargs["cu_seq_lens_q"].tolist() == [0, 3, 8]
+    assert single_padded.kwargs["max_length_q"] == 5
+
+
+# ---------------------------------------------------------------------------
+# A3: Async EP capacity_scope Prefetch & Dynamic Legacy Async Max Tokens
+# ---------------------------------------------------------------------------
+
+
+def test_packed_hidden_state_prefetches_ep_capacity_after_bump(monkeypatch):
+    events: list[tuple[Any, ...]] = []
+    fake_group_a = object()
+    fake_group_b = object()
+
+    orig_bump = logprob_scoring_mod.bump_forward_generation
+
+    def _spy_bump():
+        orig_bump()
+        events.append(("bump", capacity_scope.generation))
+
+    def _spy_prefetch(group, group_id, top_k, local_tokens, device, *, generation=None):
+        events.append(("prefetch", group, group_id, top_k, local_tokens, device.type, capacity_scope.generation))
+        return True
+
+    monkeypatch.setattr(logprob_scoring_mod, "bump_forward_generation", _spy_bump)
+    monkeypatch.setattr(capacity_scope, "prefetch_async", _spy_prefetch)
+
+    class _FakeBackbone(torch.nn.Module):
+        def forward(self, input_ids, **_kwargs):
+            return SimpleNamespace(last_hidden_state=torch.zeros((*input_ids.shape, 4)))
+
+    class _FakeModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _FakeBackbone()
+
+    class _Host(LogprobScoringMixin):
+        def __init__(self, layers):
+            self.model = _FakeModel()
+            self.parallelism_config = ParallelismConfig()
+            self._layers = layers
+
+        def _ep_layers(self):
+            return self._layers
+
+    legacy_enabled = SimpleNamespace(
+        dispatcher=SimpleNamespace(
+            dispatch_group=fake_group_a,
+            backend=SimpleNamespace(needs_capacity_allreduce=True, _is_legacy_v1=True),
+        ),
+        top_k=6,
+    )
+    legacy_dup = SimpleNamespace(
+        dispatcher=SimpleNamespace(
+            dispatch_group=fake_group_a,
+            backend=SimpleNamespace(needs_capacity_allreduce=True, _is_legacy_v1=True),
+        ),
+        top_k=6,
+    )
+    legacy_disabled = SimpleNamespace(
+        dispatcher=SimpleNamespace(
+            dispatch_group=fake_group_b,
+            backend=SimpleNamespace(needs_capacity_allreduce=False, _is_legacy_v1=True),
+        ),
+        top_k=6,
+    )
+    elastic_layer = SimpleNamespace(
+        dispatcher=SimpleNamespace(
+            dispatch_group=fake_group_b,
+            backend=SimpleNamespace(needs_capacity_allreduce=True, _is_legacy_v1=False),
+        ),
+        top_k=8,
+    )
+
+    rows = PackedRows(
+        input_ids=torch.zeros((1, 256), dtype=torch.long),
+        position_ids=torch.arange(256, dtype=torch.long).unsqueeze(0),
+        kwargs={},
+        hidden_index=torch.tensor([1, 2, 3], dtype=torch.long),
+    )
+
+    prev_open = capacity_scope.open_forwards
+    try:
+        # Inside an open hooked forward: both legacy_enabled (deduplicated) and elastic_layer prefetch after bump.
+        capacity_scope.open_forwards = 1
+        host = _Host([legacy_enabled, legacy_dup, legacy_disabled, elastic_layer])
+        out = host._packed_hidden_state(host.model, rows)
+        assert out.shape == (3, 4)
+        assert len(events) == 3
+        assert events[0][0] == "bump"
+        bumped_gen = events[0][1]
+        assert events[1] == ("prefetch", fake_group_a, id(fake_group_a), 6, 256, "cpu", bumped_gen)
+        assert events[2] == ("prefetch", fake_group_b, id(fake_group_b), 8, 256, "cpu", bumped_gen)
+
+        # Outside an open hooked forward (open_forwards == 0): legacy V1 skips, elastic V2 still prefetches.
+        events.clear()
+        capacity_scope.open_forwards = 0
+        host._packed_hidden_state(host.model, rows)
+        assert len(events) == 2
+        assert events[0][0] == "bump"
+        assert events[1][1] is fake_group_b
+    finally:
+        capacity_scope.open_forwards = prev_open
+        capacity_scope.clear()
+
+
+def test_legacy_async_max_tokens_dynamic_hbm_default_and_override(monkeypatch):
+    monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", raising=False)
+    monkeypatch.delenv("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", raising=False)
+
+    fake_group = object()
+    disp = SimpleNamespace(ep_size=8, num_experts=16, dispatch_group=fake_group, spans_domains=False, hidden_dim=2688)
+    backend = backends_mod._LegacyBackend(disp)  # type: ignore[arg-type]
+    backend._enable_async_worst_tokens = True
+
+    cuda_dev = torch.device("cuda", 0)
+    cpu_dev = torch.device("cpu")
+
+    prev_open = capacity_scope.open_forwards
+    try:
+        capacity_scope.open_forwards = 1
+
+        # High-HBM GPU (141 GiB H200): default 12288; Offline GRPO ~4k-12k async, SFT 45k stays 0.
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: SimpleNamespace(total_memory=141 * 1024**3))
+        for cap, want in ((4096, 8 * 4096), (6144, 8 * 6144), (12288, 8 * 12288), (12544, 0), (45056, 0)):
+            capacity_scope.bump()
+            capacity_scope.store(fake_group, id(fake_group), 6, cap)
+            assert backend._resolve_async_worst_tokens(cap, 6, cuda_dev) == want
+
+        # CPU device stays at 4096 even when CUDA properties report 141 GiB.
+        capacity_scope.bump()
+        capacity_scope.store(fake_group, id(fake_group), 6, 6144)
+        assert backend._resolve_async_worst_tokens(6144, 6, cpu_dev) == 0
+
+        # 80 GiB H100 (< 100 GiB): stays at 4096.
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: SimpleNamespace(total_memory=80 * 1024**3))
+        capacity_scope.bump()
+        capacity_scope.store(fake_group, id(fake_group), 6, 4096)
+        assert backend._resolve_async_worst_tokens(4096, 6, cuda_dev) == 8 * 4096
+        capacity_scope.bump()
+        capacity_scope.store(fake_group, id(fake_group), 6, 6144)
+        assert backend._resolve_async_worst_tokens(6144, 6, cuda_dev) == 0
+
+        # Explicit env var always overrides dynamic default.
+        monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: SimpleNamespace(total_memory=141 * 1024**3))
+        monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", "2048")
+        capacity_scope.bump()
+        capacity_scope.store(fake_group, id(fake_group), 6, 4096)
+        assert backend._resolve_async_worst_tokens(4096, 6, cuda_dev) == 0
+        monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", "0")
+        capacity_scope.bump()
+        capacity_scope.store(fake_group, id(fake_group), 6, 1024)
+        assert backend._resolve_async_worst_tokens(1024, 6, cuda_dev) == 0
+    finally:
+        capacity_scope.open_forwards = prev_open
+        capacity_scope.clear()
+
+
+# ---------------------------------------------------------------------------
+# A4: head_logprobs Auto Vocab Tile & Direct BF16 grad_weight
+# ---------------------------------------------------------------------------
+
+
+def test_head_logprobs_resolve_vocab_tile(monkeypatch):
+    monkeypatch.delenv("HALO_HEAD_LOGPROBS_VOCAB_TILE", raising=False)
+    cuda_dev = torch.device("cuda", 0)
+    cpu_dev = torch.device("cpu")
+
+    # CPU stays at 16384.
+    assert head_logprobs._resolve_vocab_tile(cpu_dev, 4096) == 16384
+
+    # >=80 GiB CUDA uses 65536 for n_rows <= 8192 and 16384 for n_rows > 8192.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: SimpleNamespace(total_memory=141 * 1024**3))
+    assert head_logprobs._resolve_vocab_tile(cuda_dev, 4096) == 65536
+    assert head_logprobs._resolve_vocab_tile(cuda_dev, 8192) == 65536
+    assert head_logprobs._resolve_vocab_tile(cuda_dev, 8193) == 16384
+
+    # <80 GiB CUDA stays at 16384.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: SimpleNamespace(total_memory=40 * 1024**3))
+    assert head_logprobs._resolve_vocab_tile(cuda_dev, 4096) == 16384
+
+    # Monkeypatched VOCAB_TILE is honored when env var is unset.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _idx: SimpleNamespace(total_memory=141 * 1024**3))
+    monkeypatch.setattr(head_logprobs, "VOCAB_TILE", 64)
+    assert head_logprobs._resolve_vocab_tile(cuda_dev, 4096) == 64
+
+    # Explicit env override wins over both auto and VOCAB_TILE.
+    monkeypatch.setenv("HALO_HEAD_LOGPROBS_VOCAB_TILE", "32768")
+    assert head_logprobs._resolve_vocab_tile(cuda_dev, 4096) == 32768
+    assert head_logprobs._resolve_vocab_tile(cpu_dev, 4096) == 32768
+
+
+class _AllocTracker(TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.outputs: list[tuple[tuple[int, ...], torch.dtype]] = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        out = func(*args, **(kwargs or {}))
+        for t in out if isinstance(out, (tuple, list)) else (out,):
+            if isinstance(t, torch.Tensor):
+                self.outputs.append((tuple(t.shape), t.dtype))
+        return out
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("n_rows,seq_tile", [(10, 16), (17, 6)])  # single seq-tile and multi seq-tile
+@pytest.mark.parametrize("vocab_tile", [13, 64])  # multiple vocab tiles and single vocab tile
+@pytest.mark.parametrize("with_bias_and_cap", [False, True])
+def test_head_logprobs_direct_bf16_dw_matches_fp32_accumulator(
+    monkeypatch, dtype, n_rows, seq_tile, vocab_tile, with_bias_and_cap
+):
+    hidden_dim, vocab_size = 16, 40
+    monkeypatch.setattr(head_logprobs, "SEQ_TILE", seq_tile)
+    monkeypatch.setenv("HALO_HEAD_LOGPROBS_VOCAB_TILE", str(vocab_tile))
+
+    gen = torch.Generator().manual_seed(42)
+    hidden0 = torch.randn(n_rows, hidden_dim, generator=gen, dtype=dtype)
+    weight0 = (torch.randn(vocab_size, hidden_dim, generator=gen) * 0.25).to(dtype)
+    bias0 = (torch.randn(vocab_size, generator=gen) * 0.1).to(dtype) if with_bias_and_cap else None
+    targets = torch.randint(0, vocab_size, (n_rows,), generator=gen)
+    upstream = torch.randn(n_rows, generator=gen, dtype=torch.float32)
+
+    def _run(bf16_dw: str):
+        monkeypatch.setenv("HALO_HEAD_LOGPROBS_BF16_DW", bf16_dw)
+        h = hidden0.clone().requires_grad_(True)
+        w = weight0.clone().requires_grad_(True)
+        b = None if bias0 is None else bias0.clone().requires_grad_(True)
+        logps, ent = chunked_head_logprobs(
+            h,
+            w,
+            targets,
+            b,
+            temperature=0.8 if with_bias_and_cap else 1.0,
+            logit_scale=1.2 if with_bias_and_cap else None,
+            softcap=3.0 if with_bias_and_cap else None,
+            compute_entropy=with_bias_and_cap,
+        )
+        with _AllocTracker() as tracker:
+            (logps * upstream).sum().backward()
+        return logps.detach(), ent, h.grad, w.grad, None if b is None else b.grad, tracker.outputs
+
+    got_logps, got_ent, got_dh, got_dw, got_db, got_allocs = _run("1")
+    ref_logps, ref_ent, ref_dh, ref_dw, ref_db, _ = _run("0")
+
+    assert torch.equal(got_logps, ref_logps)
+    if with_bias_and_cap:
+        assert got_ent is not None and ref_ent is not None
+        assert torch.equal(got_ent, ref_ent)
+    assert torch.equal(got_dh, ref_dh)
+    assert torch.equal(got_dw, ref_dw)
+    assert got_dw.dtype == dtype
+    if with_bias_and_cap:
+        assert got_db is not None and ref_db is not None
+        assert torch.equal(got_db, ref_db)
+
+    # For BF16 with BF16_DW=1 and multiple vocab tiles (vocab_tile < vocab_size), no full [V, H] FP32 buffer is built.
+    if dtype == torch.bfloat16 and vocab_tile < vocab_size:
+        assert ((vocab_size, hidden_dim), torch.float32) not in got_allocs
+
+
+def test_head_logprobs_direct_bf16_dw_with_low_rank_matches_baseline(monkeypatch):
+    monkeypatch.setattr(head_logprobs, "SEQ_TILE", 8)
+    monkeypatch.setenv("HALO_HEAD_LOGPROBS_VOCAB_TILE", "16")
+    gen = torch.Generator().manual_seed(7)
+    n_rows, hidden_dim, vocab_size, rank = 6, 12, 35, 4
+    hidden0 = torch.randn(n_rows, hidden_dim, generator=gen, dtype=torch.bfloat16)
+    weight0 = (torch.randn(vocab_size, hidden_dim, generator=gen) * 0.2).to(torch.bfloat16)
+    down0 = (torch.randn(rank, hidden_dim, generator=gen) * 0.2).to(torch.bfloat16)
+    up0 = (torch.randn(vocab_size, rank, generator=gen) * 0.2).to(torch.bfloat16)
+    targets = torch.randint(0, vocab_size, (n_rows,), generator=gen)
+    upstream = torch.randn(n_rows, generator=gen)
+
+    def _run(bf16_dw: str):
+        monkeypatch.setenv("HALO_HEAD_LOGPROBS_BF16_DW", bf16_dw)
+        h = hidden0.clone().requires_grad_(True)
+        w = weight0.clone().requires_grad_(True)
+        d = down0.clone().requires_grad_(True)
+        u = up0.clone().requires_grad_(True)
+        delta = LowRankDelta(h, d, u, scaling=0.5)
+        logps, _ = chunked_head_logprobs(h, w, targets, None, 1.0, low_rank=(delta,))
+        (logps * upstream).sum().backward()
+        return logps.detach(), h.grad, w.grad, d.grad, u.grad
+
+    for got, ref in zip(_run("1"), _run("0"), strict=True):
+        assert torch.equal(got, ref)

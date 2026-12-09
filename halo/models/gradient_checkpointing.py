@@ -36,6 +36,7 @@ from halo.models.activation_offload import (
     default_host_offload_budget_bytes,
     dense_activation_offload_enabled,
     dense_activation_offload_fsdp_enabled,
+    gu_only_min_tensor_bytes,
 )
 
 logger = logging.getLogger(__name__)
@@ -592,9 +593,40 @@ def _device_total_vram_bytes(device: torch.device) -> int:
     return total
 
 
-def _dense_gc_reserve_gib(default: float = 13.0) -> float:
-    """Single-GPU dense HBM-budgeted GC safety reserve (GiB), overridable via ``HALO_DENSE_GC_RESERVE_GIB``."""
-    return env_float("HALO_DENSE_GC_RESERVE_GIB", default)
+_H200_SINGLE_GPU_VRAM_THRESHOLD_BYTES = int(135.0 * (1024**3))
+_H200_SINGLE_GPU_DEFAULT_RESERVE_GIB = 9.5
+
+
+def _dense_gc_reserve_gib(
+    default: float = 13.0,
+    *,
+    total_vram_bytes: int | None = None,
+    is_fsdp: bool = False,
+    device: torch.device | None = None,
+) -> float:
+    """Single-GPU dense HBM-budgeted GC safety reserve (GiB), overridable via ``HALO_DENSE_GC_RESERVE_GIB``.
+
+    On ``>= 135 GiB`` single-GPU / non-FSDP devices (e.g. H200 141 GiB), lowers the default reserve from ``13.0``
+    to ``9.5`` GiB so ~2-4 more layers stay uncheckpointed while keeping safe HBM margin at 16k and 32k; retains
+    ``13.0`` GiB on ``< 135 GiB`` GPUs, FSDP2, or multi-GPU setups.
+    """
+    effective_default = float(default)
+    is_multi_gpu = dist.is_initialized() and dist.get_world_size() > 1
+    if not is_fsdp and not is_multi_gpu and effective_default == 13.0:
+        vram = total_vram_bytes
+        if vram is None and torch.cuda.is_available():
+            try:
+                dev = (
+                    torch.device(device)
+                    if device is not None
+                    else torch.device("cuda", torch.cuda.current_device())
+                )
+                vram = _device_total_vram_bytes(dev)
+            except Exception:
+                vram = None
+        if vram is not None and int(vram) >= _H200_SINGLE_GPU_VRAM_THRESHOLD_BYTES:
+            effective_default = _H200_SINGLE_GPU_DEFAULT_RESERVE_GIB
+    return env_float("HALO_DENSE_GC_RESERVE_GIB", effective_default)
 
 
 def estimate_dense_layer_activation_bytes(
@@ -1139,12 +1171,10 @@ def _make_dense_budget_checkpoint_func(
                             host_budget = default_host_offload_budget_bytes(local_world_size=local_ws)
                             if host_budget > 0:
                                 eb = hs.element_size()
-                                if state.supports_selective_attn_ckpt and use_fused_lora:
-                                    est_offload_bytes = max(1, num_tokens) * (2 * inter_size + hidden_size) * eb
-                                    min_tensor_bytes = max(
-                                        64 * 1024 * 1024,
-                                        int(0.75 * num_tokens * hidden_size * eb),
-                                    )
+                                gu_only_mode = state.supports_selective_attn_ckpt and use_fused_lora
+                                if gu_only_mode:
+                                    est_offload_bytes = max(1, num_tokens) * (2 * inter_size) * eb
+                                    min_tensor_bytes = gu_only_min_tensor_bytes(num_tokens, hidden_size, eb)
                                 else:
                                     est_offload_bytes = estimate_dense_layer_activation_bytes(
                                         num_tokens,
@@ -1159,7 +1189,6 @@ def _make_dense_budget_checkpoint_func(
                                 max_possible_offload = min(
                                     state.num_layers, host_budget // max(1, est_offload_bytes)
                                 )
-                                small_residual_bytes = max_possible_offload * 64 * 1024 * 1024
                                 avail_hbm = max(
                                     0,
                                     total_vram
@@ -1167,76 +1196,135 @@ def _make_dense_budget_checkpoint_func(
                                     - (state.fsdp_overhead_bytes if state.is_fsdp else 0)
                                     - int(effective_reserve * (1024**3)),
                                 )
-                                if avail_hbm > prefetch_hbm_need + small_residual_bytes:
-                                    k_full_hbm, k_mlp_hbm, _ = compute_dense_layer_budget(
-                                        state.num_layers,
+                                k_full_hbm = 0
+                                k_mlp_hbm = 0
+                                n_offload = 0
+                                if gu_only_mode and max_possible_offload > 0:
+                                    use_memopt = muse_glimmer_memopt_swiglu_enabled()
+                                    per_full = estimate_dense_layer_activation_bytes(
                                         num_tokens,
                                         hidden_size,
                                         inter_size,
                                         q_dim,
-                                        total_vram,
-                                        alloc_now,
-                                        reserve_gib=effective_reserve
-                                        + (prefetch_hbm_need + small_residual_bytes) / (1024**3),
                                         elem_bytes=eb,
-                                        fused_lora=use_fused_lora,
-                                        extra_overhead_bytes=state.fsdp_overhead_bytes if state.is_fsdp else 0,
-                                        is_fsdp=state.is_fsdp,
-                                        supports_selective_attn_ckpt=state.supports_selective_attn_ckpt,
+                                        fused_lora=True,
+                                        memopt_swiglu=use_memopt,
                                     )
-                                    n_rem = max(0, state.num_layers - k_full_hbm - k_mlp_hbm)
-                                    n_offload = min(n_rem, host_budget // max(1, est_offload_bytes))
-                                    if n_offload > 0:
-                                        if state.offload_controller is None:
-                                            state.offload_controller = AsyncPinnedOffloadController(
-                                                device=hs.device,
-                                                host_budget_bytes=host_budget,
-                                                min_tensor_bytes=min_tensor_bytes,
+                                    per_mlp = estimate_dense_mlp_only_activation_bytes(
+                                        num_tokens,
+                                        hidden_size,
+                                        inter_size,
+                                        elem_bytes=eb,
+                                        memopt_swiglu=use_memopt,
+                                        fused_lora=True,
+                                    )
+                                    ckpt_input_bytes = max(1, num_tokens) * max(1, hidden_size) * eb
+                                    fixed_bytes = state.num_layers * ckpt_input_bytes + per_full
+                                    delta_full = max(1, per_full - ckpt_input_bytes)
+                                    delta_mlp = max(1, per_mlp - ckpt_input_bytes)
+                                    delta_offload_hbm = max(
+                                        64 * 1024 * 1024,
+                                        per_mlp - est_offload_bytes - ckpt_input_bytes,
+                                    )
+                                    avail_after_fixed = avail_hbm - fixed_bytes - prefetch_hbm_need
+                                    best_plan: tuple[tuple[int, int, int], int, int, int] | None = None
+                                    if avail_after_fixed > 0:
+                                        for cand_off in range(1, max_possible_offload + 1):
+                                            rem_hbm = avail_after_fixed - cand_off * delta_offload_hbm
+                                            if rem_hbm < 0:
+                                                break
+                                            n_hbm_cap = min(state.num_layers - cand_off, rem_hbm // delta_mlp)
+                                            leftover = rem_hbm - n_hbm_cap * delta_mlp
+                                            delta_upgrade = max(1, delta_full - delta_mlp)
+                                            cand_full = (
+                                                min(n_hbm_cap, leftover // delta_upgrade)
+                                                if delta_mlp < delta_full
+                                                else 0
                                             )
-                                        else:
-                                            state.offload_controller.set_host_budget(host_budget)
-                                            state.offload_controller.set_min_tensor_bytes(min_tensor_bytes)
-                                        state.offload_controller.reset_step()
-                                        (
-                                            state.full_direct_indices,
-                                            state.mlp_direct_indices,
-                                            state.offload_mlp_indices,
-                                        ) = _select_interleaved_offload_sets(
+                                            cand_mlp = n_hbm_cap - cand_full
+                                            cand_total = cand_full + cand_mlp + cand_off
+                                            if cand_total < (k_full + k_mlp) and not upgrade_attn:
+                                                continue
+                                            if cand_total == (k_full + k_mlp) and not upgrade_attn:
+                                                continue
+                                            # Maximize non-checkpointed layers, then minimize PCIe offload count.
+                                            rank_key = (cand_total, -cand_off, cand_full)
+                                            if best_plan is None or rank_key > best_plan[0]:
+                                                best_plan = (rank_key, cand_full, cand_mlp, cand_off)
+                                    if best_plan is not None:
+                                        _, k_full_hbm, k_mlp_hbm, n_offload = best_plan
+                                else:
+                                    small_residual_bytes = max_possible_offload * 64 * 1024 * 1024
+                                    if avail_hbm > prefetch_hbm_need + small_residual_bytes:
+                                        k_full_hbm, k_mlp_hbm, _ = compute_dense_layer_budget(
                                             state.num_layers,
-                                            k_full_hbm,
-                                            k_mlp_hbm,
-                                            n_offload,
-                                            state.full_attn_indices,
+                                            num_tokens,
+                                            hidden_size,
+                                            inter_size,
+                                            q_dim,
+                                            total_vram,
+                                            alloc_now,
+                                            reserve_gib=effective_reserve
+                                            + (prefetch_hbm_need + small_residual_bytes) / (1024**3),
+                                            elem_bytes=eb,
+                                            fused_lora=use_fused_lora,
+                                            extra_overhead_bytes=state.fsdp_overhead_bytes if state.is_fsdp else 0,
+                                            is_fsdp=state.is_fsdp,
+                                            supports_selective_attn_ckpt=state.supports_selective_attn_ckpt,
                                         )
-                                        state.offload_trigger_layer = min(
-                                            state.num_layers - 1, max(state.offload_mlp_indices) + 2
+                                        n_rem = max(0, state.num_layers - k_full_hbm - k_mlp_hbm)
+                                        n_offload = min(n_rem, host_budget // max(1, est_offload_bytes))
+                                if n_offload > 0:
+                                    if state.offload_controller is None:
+                                        state.offload_controller = AsyncPinnedOffloadController(
+                                            device=hs.device,
+                                            host_budget_bytes=host_budget,
+                                            min_tensor_bytes=min_tensor_bytes,
                                         )
-                                        state.direct_start_idx = state.num_layers - len(state.full_direct_indices)
-                                        state.offload_start_idx = max(
-                                            0, state.direct_start_idx - len(state.offload_mlp_indices)
+                                    else:
+                                        state.offload_controller.set_host_budget(host_budget)
+                                        state.offload_controller.set_min_tensor_bytes(min_tensor_bytes)
+                                    state.offload_controller.reset_step()
+                                    (
+                                        state.full_direct_indices,
+                                        state.mlp_direct_indices,
+                                        state.offload_mlp_indices,
+                                    ) = _select_interleaved_offload_sets(
+                                        state.num_layers,
+                                        k_full_hbm,
+                                        k_mlp_hbm,
+                                        n_offload,
+                                        state.full_attn_indices,
+                                    )
+                                    state.offload_trigger_layer = min(
+                                        state.num_layers - 1, max(state.offload_mlp_indices) + 2
+                                    )
+                                    state.direct_start_idx = state.num_layers - len(state.full_direct_indices)
+                                    state.offload_start_idx = max(
+                                        0, state.direct_start_idx - len(state.offload_mlp_indices)
+                                    )
+                                    state.mlp_direct_start_idx = max(
+                                        0, state.offload_start_idx - len(state.mlp_direct_indices)
+                                    )
+                                    if num_tokens != state.budget_logged_tokens:
+                                        state.budget_logged_tokens = num_tokens
+                                        state.offload_logged = True
+                                        logger.info(
+                                            "Dense interleaved activation_offload armed: num_layers=%d tokens=%d "
+                                            "full_direct=%d mlp_direct=%d offload_mlp=%d ckpt=%d min_mb=%.0f "
+                                            "host_budget=%.1fGiB",
+                                            state.num_layers,
+                                            num_tokens,
+                                            len(state.full_direct_indices),
+                                            len(state.mlp_direct_indices),
+                                            len(state.offload_mlp_indices),
+                                            state.num_layers
+                                            - len(state.full_direct_indices)
+                                            - len(state.mlp_direct_indices)
+                                            - len(state.offload_mlp_indices),
+                                            min_tensor_bytes / (1024 * 1024),
+                                            host_budget / (1024**3),
                                         )
-                                        state.mlp_direct_start_idx = max(
-                                            0, state.offload_start_idx - len(state.mlp_direct_indices)
-                                        )
-                                        if num_tokens != state.budget_logged_tokens:
-                                            state.budget_logged_tokens = num_tokens
-                                            state.offload_logged = True
-                                            logger.info(
-                                                "Dense interleaved activation_offload armed: num_layers=%d tokens=%d "
-                                                "full_direct=%d mlp_direct=%d offload_mlp=%d ckpt=%d min_mb=%.0f "
-                                                "host_budget=%.1fGiB",
-                                                state.num_layers,
-                                                num_tokens,
-                                                len(state.full_direct_indices),
-                                                len(state.mlp_direct_indices),
-                                                len(state.offload_mlp_indices),
-                                                state.num_layers
-                                                - len(state.full_direct_indices)
-                                                - len(state.mlp_direct_indices)
-                                                - len(state.offload_mlp_indices),
-                                                min_tensor_bytes / (1024 * 1024),
-                                                host_budget / (1024**3),
-                                            )
                         if not state.offload_mlp_indices and state.offload_controller is not None:
                             state.offload_controller.reset_step()
                         if not state.offload_mlp_indices and num_tokens != state.budget_logged_tokens:

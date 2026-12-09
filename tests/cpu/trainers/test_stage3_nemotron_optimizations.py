@@ -244,7 +244,7 @@ def test_deepep_backend_needs_capacity_allreduce_and_prefetch_skip(monkeypatch):
 
 
 def test_deepep_legacy_24_sm_and_async_large_dispatch_defaults(monkeypatch):
-    """HALO_DEEPEP_HOPPER_LEGACY_SMS defaults to 24 and HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH defaults to True."""
+    """HALO_DEEPEP_HOPPER_LEGACY_SMS defaults to 64 and HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH defaults to False."""
     sms_calls: list[int] = []
     dispatch_kwargs: list[dict[str, Any]] = []
 
@@ -291,33 +291,33 @@ def test_deepep_legacy_24_sm_and_async_large_dispatch_defaults(monkeypatch):
     disp = SimpleNamespace(ep_size=8, num_experts=16, dispatch_group=object(), spans_domains=False, hidden_dim=2688)
     backend = backends_mod._LegacyBackend(disp)  # type: ignore[arg-type]
     backend.ensure(4096, 6, deterministic=False)
-    assert sms_calls == [24]
-    assert backend.resolved_num_sms == 24
+    assert sms_calls == [64]
+    assert backend.resolved_num_sms == 64
 
     # Env override still works (odd rounds down to even).
     monkeypatch.setattr(backends_mod._Arena, "_registry", {})
     monkeypatch.setenv("HALO_DEEPEP_HOPPER_LEGACY_SMS", "32")
     backend_override = backends_mod._LegacyBackend(disp)  # type: ignore[arg-type]
     backend_override.ensure(4096, 6, deterministic=False)
-    assert sms_calls == [24, 32]
+    assert sms_calls == [64, 32]
     assert backend_override.resolved_num_sms == 32
 
-    # Large-batch dispatch_forward_async defaults to async_finish=True.
+    # Large-batch dispatch_forward_async defaults to sync (async_finish omitted).
     x = torch.zeros(4, 16)
     ti = torch.zeros(4, 6, dtype=torch.long)
     tw = torch.ones(4, 6, dtype=torch.float32)
     _, _, _, _, rc_default, evt_default = backend.dispatch_forward_async(x, ti, tw)
     assert rc_default == (4, 4)
-    assert evt_default == "fake_async_evt"
+    assert evt_default is None
+    assert "async_finish" not in dispatch_kwargs[-1]
+
+    # Opt-in HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH=1 enables async path.
+    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", "1")
+    _, _, _, _, rc_async, evt_async = backend.dispatch_forward_async(x, ti, tw)
+    assert rc_async == (4, 4)
+    assert evt_async == "fake_async_evt"
     assert dispatch_kwargs[-1].get("async_finish") is True
     assert dispatch_kwargs[-1].get("previous_event") == "fake_cap_evt"
-
-    # Opt-out HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH=0 restores sync path.
-    monkeypatch.setenv("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", "0")
-    _, _, _, _, rc_sync, evt_sync = backend.dispatch_forward_async(x, ti, tw)
-    assert rc_sync == (4, 4)
-    assert evt_sync is None
-    assert "async_finish" not in dispatch_kwargs[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -326,11 +326,11 @@ def test_deepep_legacy_24_sm_and_async_large_dispatch_defaults(monkeypatch):
 
 
 def test_fsdp2_stage3_defaults_and_static_all_gather_buffers(monkeypatch):
-    """MAX_PENDING_ASYNC_RS defaults to 2, DEFER_LM_HEAD_RS defaults to True, and static AG buffers retain/release cleanly."""
+    """MAX_PENDING_ASYNC_RS defaults to 1, DEFER_LM_HEAD_RS & STATIC_ALLGATHER_BUF default False; opt-in retains/releases cleanly."""
     src_rs = inspect.getsource(fsdp_mod._install_async_reduce_scatter)
-    assert 'HALO_FSDP_MAX_PENDING_ASYNC_RS", 2' in src_rs
+    assert 'HALO_FSDP_MAX_PENDING_ASYNC_RS", 1' in src_rs
     src_apply = inspect.getsource(fsdp_mod.apply_fsdp2_per_layer)
-    assert 'HALO_FSDP_DEFER_LM_HEAD_RS", True' in src_apply
+    assert 'HALO_FSDP_DEFER_LM_HEAD_RS", False' in src_apply
 
     monkeypatch.delenv("HALO_FSDP_STATIC_ALLGATHER_BUF", raising=False)
     fsdp_mod.reset_fsdp_static_all_gather_stats()
@@ -347,6 +347,14 @@ def test_fsdp2_stage3_defaults_and_static_all_gather_buffers(monkeypatch):
             for t in self._all_gather_outputs:
                 t.untyped_storage().resize_(0)
 
+    # Default False disables wrapping.
+    off_param = _FakeFSDPParam()
+    off_group = SimpleNamespace(post_forward_mesh_info=None, fsdp_params=[off_param], is_unsharded=False)
+    assert fsdp_mod._install_static_all_gather_buffers(off_group) == 0  # type: ignore[arg-type]
+
+    # Opt-in =1 enables static AG buffer guards and wrapping.
+    monkeypatch.setenv("HALO_FSDP_STATIC_ALLGATHER_BUF", "1")
+
     # ZeRO-3 (post_forward_mesh_info != None) must NOT be wrapped.
     z3_param = _FakeFSDPParam()
     z3_group = SimpleNamespace(post_forward_mesh_info=object(), fsdp_params=[z3_param], is_unsharded=False)
@@ -356,13 +364,6 @@ def test_fsdp2_stage3_defaults_and_static_all_gather_buffers(monkeypatch):
     offload_param = _FakeFSDPParam(offload_to_cpu=True)
     offload_group = SimpleNamespace(post_forward_mesh_info=None, fsdp_params=[offload_param], is_unsharded=False)
     assert fsdp_mod._install_static_all_gather_buffers(offload_group) == 0  # type: ignore[arg-type]
-
-    # Kill-switch =0 disables wrapping.
-    monkeypatch.setenv("HALO_FSDP_STATIC_ALLGATHER_BUF", "0")
-    off_param = _FakeFSDPParam()
-    off_group = SimpleNamespace(post_forward_mesh_info=None, fsdp_params=[off_param], is_unsharded=False)
-    assert fsdp_mod._install_static_all_gather_buffers(off_group) == 0  # type: ignore[arg-type]
-    monkeypatch.delenv("HALO_FSDP_STATIC_ALLGATHER_BUF", raising=False)
 
     # SHARD_GRAD_OP group wraps cleanly and preserves storage data_ptr() across free_unsharded_param().
     p_plain = _FakeFSDPParam()
@@ -453,7 +454,7 @@ def test_mamba_graph_defaults_cpu_ineligible_and_lifecycle(monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
 
-    assert mamba_graph_mod.nemotron_mamba_cuda_graph_enabled() is True
+    assert mamba_graph_mod.nemotron_mamba_cuda_graph_enabled() is False
     assert mamba_graph_mod.nemotron_mamba_graph_max_tokens() == 8192
     assert mamba_graph_mod.nemotron_mamba_graph_warmup_calls() == 2
     assert mamba_graph_mod.nemotron_mamba_graph_max_rebuilds() == 2
@@ -463,6 +464,8 @@ def test_mamba_graph_defaults_cpu_ineligible_and_lifecycle(monkeypatch):
     prev_res = torch.randn(1, 8, 16, requires_grad=True)
     hs = torch.randn(1, 8, 16, requires_grad=True)
 
+    # Opt-in =1 exercises the CPU ineligible skip and capture/replay state machine.
+    monkeypatch.setenv("HALO_NEMOTRON_MAMBA_CUDA_GRAPH", "1")
     # On CPU, maybe_run_graphed_add_rmsnorm_mamba_memopt cleanly returns None and increments ineligible_skips.
     assert mamba_graph_mod.maybe_run_graphed_add_rmsnorm_mamba_memopt(mixer, prev_res, hs, block_norm_w, 1e-5) is None
     assert mamba_graph_mod.get_nemotron_mamba_graph_stats()["ineligible_skips"] == 1

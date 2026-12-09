@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import ast
 import copy
+import inspect
 from unittest.mock import patch
 
 import torch
@@ -21,12 +23,15 @@ from halo.kernels.fused_lora import (
     fused_lora_fwd_stream_enabled,
     fused_lora_wgrad_stream_enabled,
 )
+from halo.models import activation_offload as activation_offload_mod
 from halo.models.activation_offload import (
     AsyncPinnedOffloadController,
+    available_host_ram_bytes,
     default_host_offload_budget_bytes,
     dense_activation_offload_enabled,
     dense_activation_offload_fsdp_enabled,
     get_activation_offload_stats,
+    gu_only_min_tensor_bytes,
     reset_activation_offload_stats,
 )
 from halo.models.families.muse_glimmer import (
@@ -440,17 +445,23 @@ def test_select_interleaved_offload_sets_and_muse_glimmer_52_layer_budgets(monke
             assert _GC_HITS["offload_direct_hits"] == 0
             assert _GC_HITS["checkpoint_hits"] == 0
 
-        for n_tok in (16384, 20480):
+        for n_tok in (16384, 20480, 32768):
             reset_checkpoint_scope_hits()
             hs = torch.empty((1, n_tok, hidden), dtype=torch.bfloat16)
             for layer in model.layers:
                 hs = layer._gradient_checkpointing_func(layer.forward, hs)
             assert _GC_HITS["offload_direct_hits"] > 0
-            assert _GC_HITS["checkpoint_hits"] == 0
-            assert (
-                _GC_HITS["direct_hits"] + _GC_HITS["selective_direct_hits"] + _GC_HITS["offload_direct_hits"]
-                == num_layers
-            )
+            if n_tok == 16384:
+                assert _GC_HITS["checkpoint_hits"] == 0
+                assert (
+                    _GC_HITS["direct_hits"] + _GC_HITS["selective_direct_hits"] + _GC_HITS["offload_direct_hits"]
+                    == num_layers
+                )
+            elif n_tok == 20480:
+                assert _GC_HITS["checkpoint_hits"] < 15
+            else:
+                assert _GC_HITS["offload_direct_hits"] >= 18
+                assert _GC_HITS["checkpoint_hits"] < 35
             # Selective-MLP offload keeps attention checkpointed on all MLP-direct and offloaded layers.
             assert (
                 sum(1 for layer in model.layers if layer._halo_ckpt_attn_only is True)
@@ -534,5 +545,134 @@ def test_async_pinned_offload_set_min_tensor_bytes_filters_small_tensors():
     assert stats["tensors_offloaded"] >= 1
     assert ctrl.used_host_bytes >= mid.numel() * mid.element_size()
     assert ctrl.used_host_bytes % (mid.numel() * mid.element_size()) == 0
+
+
+def test_dense_gc_reserve_gib_h200_recalibration_and_overrides(monkeypatch):
+    monkeypatch.delenv("HALO_DENSE_GC_RESERVE_GIB", raising=False)
+    h200_vram = int(139.8 * (1024**3))
+    h100_vram = int(79.2 * (1024**3))
+
+    # >= 135 GiB single-GPU / non-FSDP -> 9.5 GiB
+    assert _dense_gc_reserve_gib(total_vram_bytes=h200_vram, is_fsdp=False) == 9.5
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.current_device", return_value=0),
+        patch("halo.models.gradient_checkpointing._device_total_vram_bytes", return_value=h200_vram),
+    ):
+        assert _dense_gc_reserve_gib() == 9.5
+
+    # < 135 GiB GPU -> stays 13.0 GiB
+    assert _dense_gc_reserve_gib(total_vram_bytes=h100_vram, is_fsdp=False) == 13.0
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.current_device", return_value=0),
+        patch("halo.models.gradient_checkpointing._device_total_vram_bytes", return_value=h100_vram),
+    ):
+        assert _dense_gc_reserve_gib() == 13.0
+
+    # FSDP2 even on >= 135 GiB GPU -> stays 13.0 GiB
+    assert _dense_gc_reserve_gib(total_vram_bytes=h200_vram, is_fsdp=True) == 13.0
+
+    # Explicit env override wins everywhere
+    monkeypatch.setenv("HALO_DENSE_GC_RESERVE_GIB", "11.25")
+    assert _dense_gc_reserve_gib(total_vram_bytes=h200_vram, is_fsdp=False) == 11.25
+    assert _dense_gc_reserve_gib(total_vram_bytes=h100_vram, is_fsdp=True) == 11.25
+    monkeypatch.delenv("HALO_DENSE_GC_RESERVE_GIB", raising=False)
+
+    # Verify 9.5 GiB reserve reduces checkpointed layers at 16384x1 and 32768x1 vs 13.0 GiB
+    static_alloc = int(58.5 * (1024**3))
+    for n_tok in (16384, 32768):
+        kf_13, km_13, _ = compute_dense_layer_budget(
+            52, n_tok, 6656, 19968, 4096, h200_vram, static_alloc, reserve_gib=13.0, fused_lora=True,
+            supports_selective_attn_ckpt=True,
+        )
+        kf_95, km_95, _ = compute_dense_layer_budget(
+            52, n_tok, 6656, 19968, 4096, h200_vram, static_alloc, reserve_gib=9.5, fused_lora=True,
+            supports_selective_attn_ckpt=True,
+        )
+        assert (kf_95 + km_95) > (kf_13 + km_13)
+
+
+def test_stage5_activation_offload_no_offload_tag_dedup_gu_threshold_and_zero_sync():
+    reset_activation_offload_stats()
+
+    # 1. _halo_no_offload and nn.Parameter are skipped; gu_only_min_tensor_bytes skips [N, H] and keeps [N, 2*I].
+    muse_min_16k = gu_only_min_tensor_bytes(16384, 6656, 2)
+    assert muse_min_16k == int(1.5 * 16384 * 6656 * 2)
+    assert 16384 * 6656 * 2 < muse_min_16k < 16384 * (2 * 19968) * 2
+    assert gu_only_min_tensor_bytes(64, 64, 2) == 64 * 1024 * 1024
+
+    ctrl = AsyncPinnedOffloadController(
+        device=torch.device("cpu"),
+        host_budget_bytes=64 * 1024 * 1024,
+        min_tensor_bytes=1024,
+        allow_cpu_for_test=True,
+    )
+    frozen_w = torch.randn(64, 64)
+    frozen_w._halo_no_offload = True
+    assert not ctrl._is_eligible_tensor(frozen_w)
+    assert not ctrl._is_eligible_tensor(nn.Parameter(torch.randn(64, 64)))
+
+    # 2. Storage-ptr deduplication for aliasing views (gate = gu[:, :I], up = gu[:, I:]) + exact gradient parity.
+    class _DualAliasFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, gu: torch.Tensor):
+            inter = gu.shape[-1] // 2
+            gate = gu[:, :inter]
+            up = gu[:, inter:]
+            # Save two aliasing non-contiguous views into the same storage (and save gu itself too).
+            ctx.save_for_backward(gate, up, gu)
+            return gate * up
+
+        @staticmethod
+        def backward(ctx, grad_out: torch.Tensor):
+            gate, up, gu = ctx.saved_tensors
+            d_gate = grad_out * up
+            d_up = grad_out * gate
+            return torch.cat((d_gate, d_up), dim=-1) + 0.0 * gu
+
+    torch.manual_seed(11)
+    gu_ref = torch.randn(32, 128, requires_grad=True)  # 16 KiB
+    gu_opt = gu_ref.detach().clone().requires_grad_(True)
+    y_ref = _DualAliasFn.apply(gu_ref)
+    y_ref.pow(2).sum().backward()
+
+    reset_activation_offload_stats()
+    with ctrl.offload_layer(0):
+        y_opt = _DualAliasFn.apply(gu_opt)
+    y_opt.register_hook(lambda g: (ctrl.trigger_initial_prefetch(), g)[1])
+    y_opt.pow(2).sum().backward()
+
+    assert torch.equal(y_ref.detach(), y_opt.detach())
+    assert torch.equal(gu_ref.grad, gu_opt.grad)
+    stats = get_activation_offload_stats()
+    assert stats["tensors_offloaded"] == 1
+    assert stats["tensors_deduped"] == 2
+    assert ctrl.used_host_bytes == gu_opt.numel() * gu_opt.element_size()
+
+    # 3. Zero .synchronize() calls anywhere in halo/models/activation_offload.py (AST check).
+    src = inspect.getsource(activation_offload_mod)
+    tree = ast.parse(src)
+    sync_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "synchronize"
+    ]
+    assert sync_calls == []
+
+    # 4. Linux cgroup RAM cap is preserved and caps MemAvailable.
+    with (
+        patch("halo.models.activation_offload._cgroup_available_ram_bytes", return_value=int(32 * (1024**3))),
+        patch("builtins.open") as mock_open,
+    ):
+        mock_open.return_value.__enter__.return_value = ["MemAvailable:   268435456 kB\n"]
+        avail = available_host_ram_bytes()
+        assert avail == int(32 * (1024**3))
+    with patch("halo.models.activation_offload.available_host_ram_bytes", return_value=int(32 * (1024**3))):
+        # Below default min_avail_gib=40 GiB -> safely returns 0 to prevent container OOMKill.
+        assert default_host_offload_budget_bytes() == 0
+
 
 

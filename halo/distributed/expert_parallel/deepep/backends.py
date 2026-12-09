@@ -581,7 +581,7 @@ class _LegacyBackend(DeepEPBackend):
             resolved_sms = DEEPEP_NUM_SMS
             buffer_cls.set_num_sms(resolved_sms)
         elif torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0):
-            hopper_sms = env_non_negative_int("HALO_DEEPEP_HOPPER_LEGACY_SMS", 24)
+            hopper_sms = env_non_negative_int("HALO_DEEPEP_HOPPER_LEGACY_SMS", 64)
             if hopper_sms > 0 and hasattr(buffer_cls, "set_num_sms"):
                 resolved_sms = max(2, hopper_sms - (hopper_sms % 2))
                 buffer_cls.set_num_sms(resolved_sms)
@@ -598,6 +598,17 @@ class _LegacyBackend(DeepEPBackend):
                 f"(token-count-independent buffer)"
             )
 
+    @staticmethod
+    def _default_async_max_tokens(device: torch.device) -> int:
+        """Default token ceiling for zero-CPU-sync intranode fixed-capacity dispatch: ``12288`` on ``>=100 GiB``
+        CUDA GPUs (keeps Offline GRPO ~4k-8k packed batches sync-free while 45k+ SFT batches stay at 0), ``4096``
+        elsewhere."""
+        if device.type == "cuda" and torch.cuda.is_available():
+            dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+            if torch.cuda.get_device_properties(dev_idx).total_memory >= 100 * 1024**3:
+                return 12288
+        return 4096
+
     def _resolve_async_worst_tokens(self, num_tokens: int, num_topk: int, device: torch.device) -> int:
         """Return ``ep_size * max_tokens_per_rank`` for zero-CPU-sync intranode dispatch at small batches, else 0."""
         if not (
@@ -608,7 +619,10 @@ class _LegacyBackend(DeepEPBackend):
             and EP_CAPACITY_DEDUP
         ):
             return 0
-        max_allowed = env_non_negative_int("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", 4096)
+        max_allowed = env_non_negative_int(
+            "HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS",
+            self._default_async_max_tokens(device),
+        )
         if max_allowed <= 0:
             return 0
         gid = id(self._d.dispatch_group)
@@ -658,7 +672,7 @@ class _LegacyBackend(DeepEPBackend):
         When ``num_worst_tokens > 0`` (small-batch zero-CPU-sync fixed-capacity mode), returns
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, None, event)``.
         When ``num_worst_tokens == 0`` (large-batch exact-allocation mode, e.g. ``49k`` tokens) and
-        ``HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH`` is enabled (default ``True``), still launches the data transfer
+        ``HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH`` is enabled (default ``False``), still launches the data transfer
         asynchronously with ``previous_event`` and ``async_finish=True`` and returns
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts), event)`` so Window F1 overlaps
         ``SharedMLP up+relu2`` behind the NVLink dispatch with zero worst-case HBM overhead."""
@@ -683,7 +697,7 @@ class _LegacyBackend(DeepEPBackend):
             self._allow_sync_free_counts = True
             return recv_x, recv_topk_idx, recv_topk_weights, handle, None, event
         self._allow_sync_free_counts = False
-        if env_flag("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", True):
+        if env_flag("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", False):
             prev_event = deep_ep().Buffer.capture()
             recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, event = self.buffer.dispatch(
                 x,

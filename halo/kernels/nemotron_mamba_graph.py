@@ -62,7 +62,7 @@ _WARNED_CAPTURE_FAILURE = False
 
 def nemotron_mamba_cuda_graph_enabled() -> bool:
     """Gate per-layer CUDA graphs for Nemotron-H Mamba-2 ``mode='full'``."""
-    return env_flag("HALO_NEMOTRON_MAMBA_CUDA_GRAPH", True)
+    return env_flag("HALO_NEMOTRON_MAMBA_CUDA_GRAPH", False)
 
 
 def nemotron_mamba_graph_max_tokens() -> int:

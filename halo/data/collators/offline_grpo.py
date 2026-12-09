@@ -1,5 +1,6 @@
 """Offline GRPO batch collation to the layout ``OfflineGRPOTrainer.compute_loss`` expects."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,6 +25,85 @@ PROMPT_TEXT_COLUMN = "prompt_text"
 IMAGE_DIGEST_COLUMN = "image_digest"
 # The batch key holding an image run's processor tensors, which the forward passes to the model as they are.
 VISION_INPUTS_KEY = "vision_inputs"
+# Non-tensor host-side precomputed dense row spans; survives pin_memory, send_to_device, and digests untouched on CPU.
+OFFLINE_ROW_SPANS_KEY = "_halo_offline_row_spans"
+
+
+@dataclass(frozen=True)
+class OfflineRowSpans:
+    """Host-side dense row spans precomputed at collation so ``OfflineGRPOTrainer`` avoids per-step GPU
+    ``row_spans_on_device(...).cpu()`` stream stalls. Stored as plain Python tuples/ints (not a ``torch.Tensor``) so
+    DataLoader pinning, ``send_to_device``, ``Trainer._prepare_inputs``, and benchmark digests leave it on CPU."""
+
+    spans: tuple[tuple[int, int], ...]
+    completions: tuple[int, ...]
+    prompt_width: int
+    completion_width: int
+
+    def as_dense_spans(self) -> tuple[list[tuple[int, int]], list[int]]:
+        return list(self.spans), list(self.completions)
+
+
+def offline_row_spans_table(
+    prompt_lengths: Sequence[int],
+    completion_lengths: Sequence[int],
+    prompt_width: int,
+    completion_width: int,
+) -> torch.Tensor:
+    """CPU ``[B, 4]`` int64 table ``(lo, hi, completion, malformed)`` matching ``row_spans_on_device`` bit-for-bit
+    for left-padded prompts of width ``prompt_width`` concatenated with right-padded completions of width
+    ``completion_width``."""
+    width = prompt_width + completion_width
+    rows: list[list[int]] = []
+    for p_len, c_len in zip(prompt_lengths, completion_lengths, strict=True):
+        if p_len == 0 and c_len == 0:
+            lo, hi, malformed = width, 0, 1
+        elif p_len > 0:
+            lo, hi, malformed = prompt_width - p_len, prompt_width + c_len, 0
+        else:
+            lo, hi, malformed = prompt_width, prompt_width + c_len, 0
+        if hi - lo < 2:
+            if lo > 0:
+                lo -= 1
+            else:
+                hi += 1
+        comp_count = c_len if completion_width > 0 else 0
+        rows.append([lo, hi, comp_count, malformed])
+    if not rows:
+        return torch.empty((0, 4), dtype=torch.int64)
+    return torch.tensor(rows, dtype=torch.int64)
+
+
+def compute_offline_row_spans(
+    prompt_lengths: Sequence[int],
+    completion_lengths: Sequence[int],
+    prompt_width: int,
+    completion_width: int,
+) -> OfflineRowSpans | None:
+    """Return :class:`OfflineRowSpans` when every row has a valid contiguous span, else ``None`` so the scorer falls
+    back to ``dense_row_spans`` (which raises on malformed masks)."""
+    if not prompt_lengths:
+        return None
+    spans: list[tuple[int, int]] = []
+    completions: list[int] = []
+    for p_len, c_len in zip(prompt_lengths, completion_lengths, strict=True):
+        if p_len == 0 and c_len == 0:
+            return None
+        lo = (prompt_width - p_len) if p_len > 0 else prompt_width
+        hi = prompt_width + c_len
+        if hi - lo < 2:
+            if lo > 0:
+                lo -= 1
+            else:
+                hi += 1
+        spans.append((lo, hi))
+        completions.append(c_len if completion_width > 0 else 0)
+    return OfflineRowSpans(
+        spans=tuple(spans),
+        completions=tuple(completions),
+        prompt_width=prompt_width,
+        completion_width=completion_width,
+    )
 
 
 def _group_tensors(features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
@@ -87,6 +167,12 @@ class OfflineGRPODataCollatorWithPadding:
             for input_ids, substituted in zip(completion_input_ids, substituted_completion, strict=True)
         ]
 
+        prompt_lengths = [int(t.numel()) for t in prompt_input_ids]
+        completion_lengths = [
+            0 if substituted else int(t.numel())
+            for t, substituted in zip(completion_input_ids, substituted_completion, strict=True)
+        ]
+
         output = {
             "prompt_input_ids": pad(prompt_input_ids, padding_value=self.pad_token_id, padding_side="left"),
             "prompt_attention_mask": pad(prompt_attention_mask, padding_value=0, padding_side="left"),
@@ -94,6 +180,14 @@ class OfflineGRPODataCollatorWithPadding:
             "completion_attention_mask": pad(completion_attention_mask, padding_value=0),
             **_group_tensors(features),
         }
+        row_spans = compute_offline_row_spans(
+            prompt_lengths,
+            completion_lengths,
+            int(output["prompt_input_ids"].size(1)),
+            int(output["completion_input_ids"].size(1)),
+        )
+        if row_spans is not None:
+            output[OFFLINE_ROW_SPANS_KEY] = row_spans
         if has_ref_logps:
             output[REF_PER_TOKEN_LOGPS_COLUMN] = pad(ref_logps, padding_value=0)
 

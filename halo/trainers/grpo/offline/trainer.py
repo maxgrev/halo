@@ -15,6 +15,7 @@ step's denominator."""
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any, Union
 
 import datasets
@@ -38,11 +39,13 @@ from trl.trainer.utils import disable_dropout_in_model, selective_log_softmax
 from halo.callbacks.variable_scheduler import VariableSchedulerCallback
 from halo.configs.grpo_offline import OfflineGRPOConfig
 from halo.data.collators.offline_grpo import (
+    OFFLINE_ROW_SPANS_KEY,
     REF_PER_TOKEN_LOGPS_COLUMN,
     VISION_INPUTS_KEY,
     OfflineGRPOCPDataCollatorWithPadding,
     OfflineGRPODataCollatorWithPadding,
     OfflineGRPOVLMDataCollatorWithPadding,
+    OfflineRowSpans,
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -377,19 +380,27 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep, vision_inputs = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
+        precomputed_spans = self._precomputed_row_spans(
+            inputs,
+            prompt_width=int(inputs["prompt_input_ids"].size(1)),
+            completion_width=logits_to_keep,
+            batch_rows=int(input_ids.size(0)),
+        )
+        span_ctx = self._scoring_with_row_spans(precomputed_spans) if precomputed_spans is not None else nullcontext()
+        with span_ctx:
+            logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, vision_inputs)
 
-        ref_logps = None
-        if self.beta != 0.0:
-            if self._precompute_reference:
-                ref_logps = inputs.get(REF_PER_TOKEN_LOGPS_COLUMN)
-                if ref_logps is None:
-                    raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
-            else:
-                with torch.no_grad(), self._reference_policy() as reference:
-                    ref_logps = self._get_per_token_logps(
-                        reference, input_ids, attention_mask, logits_to_keep, vision_inputs
-                    )
+            ref_logps = None
+            if self.beta != 0.0:
+                if self._precompute_reference:
+                    ref_logps = inputs.get(REF_PER_TOKEN_LOGPS_COLUMN)
+                    if ref_logps is None:
+                        raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
+                else:
+                    with torch.no_grad(), self._reference_policy() as reference:
+                        ref_logps = self._get_per_token_logps(
+                            reference, input_ids, attention_mask, logits_to_keep, vision_inputs
+                        )
         per_token_loss, sample_values = self._token_objective(
             logps, advantages, ref_logps, self._live_min_log_prob
         )  # [B, T]
@@ -442,6 +453,27 @@ class OfflineGRPOTrainer(
         )
         self._record_sign_metrics(sample_values, advantages, supervised)
         return loss
+
+    @staticmethod
+    def _precomputed_row_spans(
+        batch: dict[str, Any],
+        *,
+        prompt_width: int,
+        completion_width: int,
+        batch_rows: int,
+    ) -> tuple[list[tuple[int, int]], list[int]] | None:
+        """Host-side row spans stashed by :class:`OfflineGRPODataCollatorWithPadding`, validated against the batch's
+        current dimensions so manually reshaped or uncollated batches fall back to ``dense_row_spans``."""
+        row_spans = batch.get(OFFLINE_ROW_SPANS_KEY)
+        if (
+            isinstance(row_spans, OfflineRowSpans)
+            and row_spans.prompt_width == prompt_width
+            and row_spans.completion_width == completion_width
+            and len(row_spans.spans) == batch_rows
+            and len(row_spans.completions) == batch_rows
+        ):
+            return row_spans.as_dense_spans()
+        return None
 
     @staticmethod
     def _joined_rows(
@@ -549,9 +581,18 @@ class OfflineGRPOTrainer(
             return self._cp_score_reference_batch(batch)
         if self._pp_runner is not None:
             return self._pp_score_reference_batch(batch)
-        logps = self._get_per_token_logps(
-            self.ref_model if self.ref_model is not None else self.model, *self._joined_rows(batch)
+        joined = self._joined_rows(batch)
+        precomputed_spans = self._precomputed_row_spans(
+            batch,
+            prompt_width=int(batch["prompt_input_ids"].size(1)),
+            completion_width=joined[2],
+            batch_rows=int(joined[0].size(0)),
         )
+        span_ctx = self._scoring_with_row_spans(precomputed_spans) if precomputed_spans is not None else nullcontext()
+        with span_ctx:
+            logps = self._get_per_token_logps(
+                self.ref_model if self.ref_model is not None else self.model, *joined
+            )
         return [
             values[valid.bool()].float().cpu()
             for values, valid in zip(logps, batch["completion_attention_mask"], strict=True)

@@ -83,7 +83,7 @@ def _install_static_all_gather_buffers(group: FSDPParamGroup) -> int:
     peak forward/backward HBM. Freed cleanly by :func:`release_fsdp2_static_all_gather_buffers` and
     :func:`reshard_fsdp2_modules`."""
     global _FSDP_STATIC_AG_WRAPPED_PARAMS
-    if not env_flag("HALO_FSDP_STATIC_ALLGATHER_BUF", True):
+    if not env_flag("HALO_FSDP_STATIC_ALLGATHER_BUF", False):
         return 0
     if getattr(group, "post_forward_mesh_info", None) is not None:
         return 0
@@ -906,7 +906,7 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
         with record_function(group._with_fqn("FSDP::post_backward_async_reduce")), torch.no_grad():
             _drain_completed_async_rs(comm_ctx)
             pending_existing = getattr(comm_ctx, "_halo_pending_rs", None)
-            max_pending = max(1, env_non_negative_int("HALO_FSDP_MAX_PENDING_ASYNC_RS", 2))
+            max_pending = max(1, env_non_negative_int("HALO_FSDP_MAX_PENDING_ASYNC_RS", 1))
             if pending_existing:
                 while len(pending_existing) >= max_pending:
                     _finalize_async_rs_entry(pending_existing.pop(0))
@@ -1434,7 +1434,7 @@ def apply_fsdp2_per_layer(
             sharded += 1
             if explicit_prefetch and unit_roots:
                 _set_forward_prefetch(unit_roots[-1], [lm_head], async_prefetch=async_prefetch)
-            defer_lm_head_rs = not reshard_after_forward and env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", True)
+            defer_lm_head_rs = not reshard_after_forward and env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", False)
             _install_lm_head_backbone_hook(embed_backbone, lm_head, defer_post_backward=defer_lm_head_rs)
             if defer_lm_head_rs:
                 _defer_lm_head_post_backward(lm_head)
@@ -1470,7 +1470,7 @@ def apply_fsdp2_per_layer(
         for group in fsdp2_param_groups(model):
             _install_async_reduce_scatter(group)
 
-    if device_type == "cuda" and not reshard_after_forward and env_flag("HALO_FSDP_STATIC_ALLGATHER_BUF", True):
+    if device_type == "cuda" and not reshard_after_forward and env_flag("HALO_FSDP_STATIC_ALLGATHER_BUF", False):
         vision_group_ids = {
             id(vmod._get_fsdp_state()._fsdp_param_group)
             for vmod in isolated_vision_groups

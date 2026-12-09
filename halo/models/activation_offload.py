@@ -17,6 +17,7 @@ Safety invariants:
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import logging
 from collections.abc import Iterator
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 _OFFLOAD_STATS: dict[str, int] = {
     "layers_offloaded": 0,
     "tensors_offloaded": 0,
+    "tensors_deduped": 0,
     "tensors_prefetched": 0,
     "tensors_sync_fallback": 0,
     "tensors_budget_skipped": 0,
@@ -66,6 +68,14 @@ def activation_offload_min_bytes() -> int:
     """Minimum tensor size (bytes) eligible for async CPU offload (default 24 MiB)."""
     min_mb = max(1, env_int("HALO_ACTIVATION_OFFLOAD_MIN_MB", 24))
     return min_mb * 1024 * 1024
+
+
+def gu_only_min_tensor_bytes(num_tokens: int, hidden_size: int, elem_bytes: int = 2) -> int:
+    """Minimum tensor size (bytes) that skips ``[N, H]`` activations and targets only ``gu = [N, 2*I]``."""
+    return max(
+        64 * 1024 * 1024,
+        int(1.5 * max(1, int(num_tokens)) * max(1, int(hidden_size)) * max(1, int(elem_bytes))),
+    )
 
 
 def _cgroup_available_ram_bytes() -> int | None:
@@ -138,13 +148,26 @@ class _OffloadHandle:
     cpu_buf: torch.Tensor
     d2h_done: torch.cuda.Event | None = None
     h2d_done: torch.cuda.Event | None = None
+    release_evt: torch.cuda.Event | None = None
     gpu_buf: torch.Tensor | None = None
+    unpacked_gpu_buf: torch.Tensor | None = None
     prefetched: bool = False
     unpacked: bool = False
+    released: bool = False
+    is_full_storage: bool = False
+    refcount: int = 1
+
+
+@dataclass
+class _OffloadAlias:
+    handle: _OffloadHandle
+    shape: torch.Size
+    stride: tuple[int, ...]
+    storage_offset: int
 
 
 class AsyncPinnedOffloadController:
-    """Per-stack controller managing pinned CPU slabs, async D2H offload, and 2-layer H2D prefetch."""
+    """Per-stack controller managing pinned CPU ring-buffer slabs, async D2H offload, and 2-layer H2D prefetch."""
 
     def __init__(
         self,
@@ -153,6 +176,8 @@ class AsyncPinnedOffloadController:
         host_budget_bytes: int,
         min_tensor_bytes: int | None = None,
         prefetch_depth: int = 2,
+        max_inflight_d2h: int = 2,
+        min_ring_slabs: int = 4,
         allow_cpu_for_test: bool = False,
     ):
         self.device = torch.device(device)
@@ -163,6 +188,8 @@ class AsyncPinnedOffloadController:
             max(1, int(min_tensor_bytes)) if min_tensor_bytes is not None else activation_offload_min_bytes()
         )
         self.prefetch_depth = max(1, int(prefetch_depth))
+        self.max_inflight_d2h = max(1, int(max_inflight_d2h))
+        self.min_ring_slabs = max(4, int(min_ring_slabs))
 
         self.d2h_stream: torch.cuda.Stream | None = (
             torch.cuda.Stream(device=self.device) if self.is_cuda else None
@@ -178,8 +205,11 @@ class AsyncPinnedOffloadController:
         self._layer_d2h_done: dict[int, torch.cuda.Event] = {}
         self._offloaded_layers: list[int] = []
         self._layer_pos: dict[int, int] = {}
-        # Keyed by (dtype, numel) -> list of (cpu_buf, last_used_step)
-        self._pinned_pool: dict[tuple[torch.dtype, int], list[tuple[torch.Tensor, int]]] = {}
+        # FIFO ring pool keyed by (dtype, numel) -> deque of (cpu_buf, last_used_step, ready_event)
+        self._pinned_pool: dict[
+            tuple[torch.dtype, int], collections.deque[tuple[torch.Tensor, int, torch.cuda.Event | None]]
+        ] = {}
+        self._allocated_slabs: dict[tuple[torch.dtype, int], int] = {}
 
     def set_host_budget(self, host_budget_bytes: int) -> None:
         self.host_budget_bytes = max(0, int(host_budget_bytes))
@@ -189,12 +219,16 @@ class AsyncPinnedOffloadController:
 
     def reset_step(self) -> None:
         """Reset per-step handles while keeping recently used pinned CPU buffers warm."""
-        # Return any still-held buffers (e.g. if backward was skipped) cleanly to the pool.
+        # Return any still-held buffers (e.g. if backward was skipped) cleanly to the ring pool.
         for handles in self._layer_handles.values():
             for handle in handles:
                 handle.gpu_buf = None
-                if not handle.unpacked and handle.cpu_buf is not None:
-                    self._release_cpu_buf(handle.cpu_buf)
+                handle.unpacked_gpu_buf = None
+                if not handle.released and handle.cpu_buf is not None:
+                    ready_evt = handle.release_evt or handle.h2d_done or handle.d2h_done
+                    self._release_cpu_buf(handle.cpu_buf, ready_event=ready_evt)
+                    handle.release_evt = None
+                    handle.released = True
                     handle.unpacked = True
         self._layer_handles.clear()
         self._layer_d2h_done.clear()
@@ -207,46 +241,65 @@ class AsyncPinnedOffloadController:
         if self._pinned_pool:
             stale_keys: list[tuple[torch.dtype, int]] = []
             for key, entries in self._pinned_pool.items():
-                kept = [item for item in entries if (self._step_idx - item[1]) <= 3]
+                kept = collections.deque(item for item in entries if (self._step_idx - item[1]) <= 3)
                 dropped = len(entries) - len(kept)
                 if dropped > 0:
                     dtype, numel = key
                     elem_bytes = torch.empty((), dtype=dtype).element_size()
                     self.pool_bytes = max(0, self.pool_bytes - dropped * numel * elem_bytes)
+                    self._allocated_slabs[key] = max(0, self._allocated_slabs.get(key, 0) - dropped)
                 if kept:
                     self._pinned_pool[key] = kept
                 else:
                     stale_keys.append(key)
             for key in stale_keys:
                 del self._pinned_pool[key]
+                self._allocated_slabs.pop(key, None)
 
-    def _acquire_cpu_buf(self, shape: torch.Size, dtype: torch.dtype, nbytes: int) -> torch.Tensor:
+    def _acquire_cpu_buf(
+        self, shape: torch.Size, dtype: torch.dtype, nbytes: int
+    ) -> tuple[torch.Tensor, torch.cuda.Event | None]:
         numel = int(shape.numel())
         key = (dtype, numel)
         entries = self._pinned_pool.get(key)
         if entries:
-            buf, _ = entries.pop()
-            self.pool_bytes = max(0, self.pool_bytes - nbytes)
-            _OFFLOAD_STATS["pool_hits"] += 1
-            return buf.view(shape)
+            oldest_evt = entries[0][2]
+            should_grow_ring = (
+                self.is_cuda
+                and oldest_evt is not None
+                and not oldest_evt.query()
+                and self._allocated_slabs.get(key, 0) < self.min_ring_slabs
+                and (self.used_host_bytes + self.pool_bytes + nbytes) <= self.host_budget_bytes
+            )
+            if not should_grow_ring:
+                buf, _, ready_evt = entries.popleft()
+                self.pool_bytes = max(0, self.pool_bytes - nbytes)
+                _OFFLOAD_STATS["pool_hits"] += 1
+                return buf.view(shape), ready_evt
         _OFFLOAD_STATS["pool_misses"] += 1
+        self._allocated_slabs[key] = self._allocated_slabs.get(key, 0) + 1
         if self.is_cuda:
-            return torch.empty(numel, dtype=dtype, device="cpu", pin_memory=True).view(shape)
-        return torch.empty(numel, dtype=dtype, device="cpu").view(shape)
+            return torch.empty(numel, dtype=dtype, device="cpu", pin_memory=True).view(shape), None
+        return torch.empty(numel, dtype=dtype, device="cpu").view(shape), None
 
-    def _release_cpu_buf(self, cpu_buf: torch.Tensor) -> None:
+    def _release_cpu_buf(
+        self, cpu_buf: torch.Tensor, *, ready_event: torch.cuda.Event | None = None
+    ) -> None:
         flat = cpu_buf.reshape(-1)
         nbytes = flat.numel() * flat.element_size()
-        if self.pool_bytes + nbytes > self.host_budget_bytes:
-            return
         key = (flat.dtype, flat.numel())
-        self._pinned_pool.setdefault(key, []).append((flat, self._step_idx))
+        if self.pool_bytes + nbytes > self.host_budget_bytes:
+            self._allocated_slabs[key] = max(0, self._allocated_slabs.get(key, 0) - 1)
+            return
+        self._pinned_pool.setdefault(key, collections.deque()).append((flat, self._step_idx, ready_event))
         self.pool_bytes += nbytes
 
     def _is_eligible_tensor(self, tensor: object) -> bool:
         if not isinstance(tensor, torch.Tensor):
             return False
         if isinstance(tensor, (nn.Parameter, DTensor)) or hasattr(tensor, "_local_tensor"):
+            return False
+        if getattr(tensor, "_halo_no_offload", False):
             return False
         if not tensor.is_floating_point():
             return False
@@ -294,6 +347,61 @@ class AsyncPinnedOffloadController:
         for target_idx in reversed(self._offloaded_layers[-self.prefetch_depth :]):
             self.prefetch_layer(target_idx)
 
+    def _unpack_handle(self, packed: _OffloadHandle) -> torch.Tensor:
+        if not packed.unpacked:
+            # Trigger lookahead H2D prefetch for preceding offloaded layers behind current backward GEMMs.
+            pos = self._layer_pos.get(packed.layer_idx)
+            if pos is not None:
+                for offset in range(1, self.prefetch_depth + 1):
+                    if pos - offset >= 0:
+                        self.prefetch_layer(self._offloaded_layers[pos - offset])
+            else:
+                for offset in range(1, self.prefetch_depth + 1):
+                    self.prefetch_layer(packed.layer_idx - offset)
+
+        if packed.unpacked_gpu_buf is not None:
+            gpu_buf = packed.unpacked_gpu_buf
+        else:
+            if self.is_cuda:
+                compute_stream = torch.cuda.current_stream(self.device)
+                if packed.gpu_buf is not None:
+                    gpu_buf = packed.gpu_buf
+                    if packed.h2d_done is not None:
+                        compute_stream.wait_event(packed.h2d_done)
+                        packed.release_evt = packed.h2d_done
+                    gpu_buf.record_stream(compute_stream)
+                else:
+                    _OFFLOAD_STATS["tensors_sync_fallback"] += 1
+                    if packed.d2h_done is not None:
+                        compute_stream.wait_event(packed.d2h_done)
+                    gpu_buf = torch.empty(packed.shape, dtype=packed.dtype, device=packed.device)
+                    gpu_buf.copy_(packed.cpu_buf, non_blocking=True)
+                    done_evt = torch.cuda.Event()
+                    done_evt.record(compute_stream)
+                    packed.release_evt = done_evt
+            else:
+                if packed.gpu_buf is not None:
+                    gpu_buf = packed.gpu_buf
+                else:
+                    _OFFLOAD_STATS["tensors_sync_fallback"] += 1
+                    gpu_buf = packed.cpu_buf.clone()
+
+            packed.gpu_buf = None
+            packed.h2d_done = None
+            packed.d2h_done = None
+            packed.unpacked = True
+            if packed.refcount > 1:
+                packed.unpacked_gpu_buf = gpu_buf
+
+        packed.refcount = max(0, packed.refcount - 1)
+        if packed.refcount == 0:
+            packed.unpacked_gpu_buf = None
+            if not packed.released:
+                self._release_cpu_buf(packed.cpu_buf, ready_event=packed.release_evt)
+                packed.release_evt = None
+                packed.released = True
+        return gpu_buf
+
     @contextlib.contextmanager
     def offload_layer(self, layer_idx: int) -> Iterator[None]:
         """Autograd saved-tensor hook context that asynchronously offloads large saved tensors for ``layer_idx``."""
@@ -301,25 +409,73 @@ class AsyncPinnedOffloadController:
             yield
             return
 
-        # Bound in-flight GPU D2H buffers to at most 2 offloaded layers (4+ full compute layers when interleaved).
-        if self.is_cuda and len(self._offloaded_layers) >= 2:
-            prev_evt = self._layer_d2h_done.get(self._offloaded_layers[-2])
-            if prev_evt is not None and not prev_evt.query():
-                prev_evt.synchronize()
+        # Bound in-flight GPU D2H source buffers via a non-blocking GPU stream wait (zero host .synchronize()).
+        if self.is_cuda and len(self._offloaded_layers) >= self.max_inflight_d2h:
+            prev_evt = self._layer_d2h_done.get(self._offloaded_layers[-self.max_inflight_d2h])
+            if prev_evt is not None:
+                torch.cuda.current_stream(self.device).wait_event(prev_evt)
 
         layer_offloaded_any = False
+        seen_storages: dict[int, _OffloadHandle] = {}
+        seen_views: dict[tuple, _OffloadHandle] = {}
 
         def _pack(tensor: torch.Tensor):
             nonlocal layer_offloaded_any
             if not self._is_eligible_tensor(tensor):
                 return tensor
-            nbytes = tensor.numel() * tensor.element_size()
+
+            storage = tensor.untyped_storage()
+            sptr = storage.data_ptr()
+            view_key = (sptr, tensor.storage_offset(), tensor.shape, tensor.stride(), tensor.dtype)
+            existing_view = seen_views.get(view_key)
+            if existing_view is not None:
+                existing_view.refcount += 1
+                _OFFLOAD_STATS["tensors_deduped"] += 1
+                return existing_view
+
+            existing_storage = seen_storages.get(sptr)
+            if (
+                existing_storage is not None
+                and existing_storage.is_full_storage
+                and existing_storage.dtype == tensor.dtype
+            ):
+                existing_storage.refcount += 1
+                _OFFLOAD_STATS["tensors_deduped"] += 1
+                return _OffloadAlias(
+                    handle=existing_storage,
+                    shape=tensor.shape,
+                    stride=tensor.stride(),
+                    storage_offset=tensor.storage_offset(),
+                )
+
+            elem_size = tensor.element_size()
+            tensor_nbytes = tensor.numel() * elem_size
+            storage_nbytes = storage.nbytes()
+            is_full_storage = False
+            return_alias = False
+            if tensor.is_contiguous() and tensor.storage_offset() == 0 and tensor_nbytes == storage_nbytes:
+                src = tensor
+                is_full_storage = True
+            elif (
+                storage_nbytes > 0
+                and (storage_nbytes % elem_size) == 0
+                and storage_nbytes <= 2 * tensor_nbytes
+                and (self.used_host_bytes + storage_nbytes) <= self.host_budget_bytes
+            ):
+                src = torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(
+                    storage, 0, (storage_nbytes // elem_size,)
+                )
+                is_full_storage = True
+                return_alias = True
+            else:
+                src = tensor if tensor.is_contiguous() else tensor.contiguous()
+
+            nbytes = src.numel() * src.element_size()
             if self.used_host_bytes + nbytes > self.host_budget_bytes:
                 _OFFLOAD_STATS["tensors_budget_skipped"] += 1
                 return tensor
 
-            src = tensor if tensor.is_contiguous() else tensor.contiguous()
-            cpu_buf = self._acquire_cpu_buf(src.shape, src.dtype, nbytes)
+            cpu_buf, slab_ready_evt = self._acquire_cpu_buf(src.shape, src.dtype, nbytes)
             d2h_done: torch.cuda.Event | None = None
             if self.is_cuda:
                 assert self.d2h_stream is not None
@@ -328,10 +484,14 @@ class AsyncPinnedOffloadController:
                 fwd_evt.record(compute_stream)
                 with torch.cuda.stream(self.d2h_stream):
                     self.d2h_stream.wait_event(fwd_evt)
+                    if slab_ready_evt is not None:
+                        self.d2h_stream.wait_event(slab_ready_evt)
                     cpu_buf.copy_(src, non_blocking=True)
                     d2h_done = torch.cuda.Event()
                     d2h_done.record(self.d2h_stream)
                 src.record_stream(self.d2h_stream)
+                if src is not tensor:
+                    tensor.record_stream(self.d2h_stream)
             else:
                 cpu_buf.copy_(src)
 
@@ -343,9 +503,13 @@ class AsyncPinnedOffloadController:
                 nbytes=nbytes,
                 cpu_buf=cpu_buf,
                 d2h_done=d2h_done,
+                is_full_storage=is_full_storage,
+                refcount=1,
             )
             self.used_host_bytes += nbytes
             self._layer_handles.setdefault(layer_idx, []).append(handle)
+            if is_full_storage:
+                seen_storages[sptr] = handle
             if not layer_offloaded_any:
                 layer_offloaded_any = True
                 if layer_idx not in self._layer_pos:
@@ -353,48 +517,23 @@ class AsyncPinnedOffloadController:
                     self._offloaded_layers.append(layer_idx)
                 _OFFLOAD_STATS["layers_offloaded"] += 1
             _OFFLOAD_STATS["tensors_offloaded"] += 1
+            if return_alias:
+                return _OffloadAlias(
+                    handle=handle,
+                    shape=tensor.shape,
+                    stride=tensor.stride(),
+                    storage_offset=tensor.storage_offset(),
+                )
+            seen_views[view_key] = handle
             return handle
 
         def _unpack(packed):
-            if not isinstance(packed, _OffloadHandle):
-                return packed
-            # Trigger lookahead H2D prefetch for preceding offloaded layers behind current backward GEMMs.
-            pos = self._layer_pos.get(packed.layer_idx)
-            if pos is not None:
-                for offset in range(1, self.prefetch_depth + 1):
-                    if pos - offset >= 0:
-                        self.prefetch_layer(self._offloaded_layers[pos - offset])
-            else:
-                for offset in range(1, self.prefetch_depth + 1):
-                    self.prefetch_layer(packed.layer_idx - offset)
-
-            if self.is_cuda:
-                compute_stream = torch.cuda.current_stream(self.device)
-                if packed.gpu_buf is not None:
-                    gpu_buf = packed.gpu_buf
-                    if packed.h2d_done is not None:
-                        compute_stream.wait_event(packed.h2d_done)
-                    gpu_buf.record_stream(compute_stream)
-                else:
-                    _OFFLOAD_STATS["tensors_sync_fallback"] += 1
-                    if packed.d2h_done is not None:
-                        compute_stream.wait_event(packed.d2h_done)
-                    gpu_buf = torch.empty(packed.shape, dtype=packed.dtype, device=packed.device)
-                    gpu_buf.copy_(packed.cpu_buf, non_blocking=True)
-            else:
-                if packed.gpu_buf is not None:
-                    gpu_buf = packed.gpu_buf
-                else:
-                    _OFFLOAD_STATS["tensors_sync_fallback"] += 1
-                    gpu_buf = packed.cpu_buf.clone()
-
-            packed.gpu_buf = None
-            packed.h2d_done = None
-            packed.d2h_done = None
-            if not packed.unpacked:
-                self._release_cpu_buf(packed.cpu_buf)
-                packed.unpacked = True
-            return gpu_buf
+            if isinstance(packed, _OffloadAlias):
+                gpu_base = self._unpack_handle(packed.handle)
+                return gpu_base.as_strided(packed.shape, packed.stride, packed.storage_offset)
+            if isinstance(packed, _OffloadHandle):
+                return self._unpack_handle(packed)
+            return packed
 
         with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
             yield

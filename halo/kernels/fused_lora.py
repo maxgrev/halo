@@ -151,6 +151,23 @@ def fused_lora_matmul_enabled() -> bool:
     return env_flag("HALO_FUSED_LORA_MATMUL", False)
 
 
+def fused_lora_kconcat_enabled() -> bool:
+    """Dynamic toggle for LoRA-B K-concatenation ``[x, h] @ [W, B]^T`` (default True; ``=0`` kill-switch)."""
+    return env_flag("HALO_FUSED_LORA_KCONCAT", True)
+
+
+def _is_fused_lora_device_ok(tensor: torch.Tensor) -> bool:
+    """Device gate for fused LoRA entrypoints (CUDA in production; monkeypatchable for CPU unit tests)."""
+    return bool(tensor.is_cuda)
+
+
+def _cpu_philox_keep_mask(numel: int, p: float, seed: int) -> torch.Tensor:
+    """Deterministic CPU Bernoulli(1 - p) mask keyed by ``seed`` so forward and backward masks match bit-for-bit."""
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(int(seed) & 0x7FFFFFFF)
+    return torch.rand(numel, generator=gen, dtype=torch.float32) >= float(p)
+
+
 def muse_glimmer_memopt_swiglu_enabled() -> bool:
     """Dynamic toggle for fused MemOpt SwiGLU + ``down_proj`` LoRA (drops saved ``swiglu_out``)."""
     return env_flag("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU", True)
@@ -1463,12 +1480,171 @@ if _HAS_TRITON:
         tl.store(dx_ptrs, dx_acc.to(dx_ptr.dtype.element_ty), mask=mask_mk)
 
     @triton.jit
+    def _philox_dropout_bwd_add_strided_kernel(
+        dx_in_ptr,
+        d1_ptr,
+        dx_out_ptr,
+        dx_in_row_stride,
+        d1_row_stride,
+        dx_out_row_stride,
+        k_cols,
+        n_rows,
+        thresh1_i64,
+        inv1,
+        s1,
+        BLOCK: tl.constexpr,
+        QUARTER: tl.constexpr,
+        ROWS_PER_PROGRAM: tl.constexpr,
+        N_ROUNDS: tl.constexpr,
+    ):
+        row_base = tl.program_id(0).to(tl.int64) * ROWS_PER_PROGRAM
+        col_block = tl.program_id(1).to(tl.int64)
+        lane = tl.arange(0, QUARTER)
+        sub = tl.arange(0, 4)
+        col = col_block * BLOCK + (lane[:, None] * 4 + sub[None, :])
+        col_mask = col < k_cols
+        k_quads = k_cols // 4
+        t1 = thresh1_i64.to(tl.uint32)
+
+        for r_off in tl.static_range(ROWS_PER_PROGRAM):
+            row = row_base + r_off
+            mask = (row < n_rows) & col_mask
+            dx = tl.load(dx_in_ptr + row * dx_in_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+            d1 = tl.load(d1_ptr + row * d1_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+            counter = row * k_quads + col_block * QUARTER + lane
+            k1 = _philox_keep_4x(s1, counter, t1, QUARTER=QUARTER, N_ROUNDS=N_ROUNDS)
+            dx = dx + tl.where(k1, d1 * inv1, 0.0)
+            tl.store(dx_out_ptr + row * dx_out_row_stride + col, dx.to(dx_out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _philox_dual_dropout_bwd_add_strided_kernel(
+        dx_in_ptr,
+        d1_ptr,
+        thresh1_i64,
+        inv1,
+        s1,
+        d2_ptr,
+        thresh2_i64,
+        inv2,
+        s2,
+        dx_out_ptr,
+        dx_in_row_stride,
+        d1_row_stride,
+        d2_row_stride,
+        dx_out_row_stride,
+        k_cols,
+        n_rows,
+        HAS_DROP1: tl.constexpr,
+        HAS_DROP2: tl.constexpr,
+        BLOCK: tl.constexpr,
+        QUARTER: tl.constexpr,
+        ROWS_PER_PROGRAM: tl.constexpr,
+        N_ROUNDS: tl.constexpr,
+    ):
+        row_base = tl.program_id(0).to(tl.int64) * ROWS_PER_PROGRAM
+        col_block = tl.program_id(1).to(tl.int64)
+        lane = tl.arange(0, QUARTER)
+        sub = tl.arange(0, 4)
+        col = col_block * BLOCK + (lane[:, None] * 4 + sub[None, :])
+        col_mask = col < k_cols
+        k_quads = k_cols // 4
+        t1 = thresh1_i64.to(tl.uint32)
+        t2 = thresh2_i64.to(tl.uint32)
+
+        for r_off in tl.static_range(ROWS_PER_PROGRAM):
+            row = row_base + r_off
+            mask = (row < n_rows) & col_mask
+            counter = row * k_quads + col_block * QUARTER + lane
+            dx = tl.load(dx_in_ptr + row * dx_in_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+            d1 = tl.load(d1_ptr + row * d1_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+            d2 = tl.load(d2_ptr + row * d2_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+            if HAS_DROP1:
+                k1 = _philox_keep_4x(s1, counter, t1, QUARTER=QUARTER, N_ROUNDS=N_ROUNDS)
+                dx = dx + tl.where(k1, d1 * inv1, 0.0)
+            else:
+                dx = dx + d1
+            if HAS_DROP2:
+                k2 = _philox_keep_4x(s2, counter, t2, QUARTER=QUARTER, N_ROUNDS=N_ROUNDS)
+                dx = dx + tl.where(k2, d2 * inv2, 0.0)
+            else:
+                dx = dx + d2
+            tl.store(dx_out_ptr + row * dx_out_row_stride + col, dx.to(dx_out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _philox_triple_dropout_bwd_add_strided_kernel(
+        dx_in_ptr,
+        d1_ptr,
+        thresh1_i64,
+        inv1,
+        s1,
+        d2_ptr,
+        thresh2_i64,
+        inv2,
+        s2,
+        d3_ptr,
+        thresh3_i64,
+        inv3,
+        s3,
+        dx_out_ptr,
+        dx_in_row_stride,
+        d1_row_stride,
+        d2_row_stride,
+        d3_row_stride,
+        dx_out_row_stride,
+        k_cols,
+        n_rows,
+        HAS_DROP1: tl.constexpr,
+        HAS_DROP2: tl.constexpr,
+        HAS_DROP3: tl.constexpr,
+        BLOCK: tl.constexpr,
+        QUARTER: tl.constexpr,
+        ROWS_PER_PROGRAM: tl.constexpr,
+        N_ROUNDS: tl.constexpr,
+    ):
+        row_base = tl.program_id(0).to(tl.int64) * ROWS_PER_PROGRAM
+        col_block = tl.program_id(1).to(tl.int64)
+        lane = tl.arange(0, QUARTER)
+        sub = tl.arange(0, 4)
+        col = col_block * BLOCK + (lane[:, None] * 4 + sub[None, :])
+        col_mask = col < k_cols
+        k_quads = k_cols // 4
+        t1 = thresh1_i64.to(tl.uint32)
+        t2 = thresh2_i64.to(tl.uint32)
+        t3 = thresh3_i64.to(tl.uint32)
+
+        for r_off in tl.static_range(ROWS_PER_PROGRAM):
+            row = row_base + r_off
+            mask = (row < n_rows) & col_mask
+            counter = row * k_quads + col_block * QUARTER + lane
+            dx = tl.load(dx_in_ptr + row * dx_in_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+            d1 = tl.load(d1_ptr + row * d1_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+            d2 = tl.load(d2_ptr + row * d2_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+            d3 = tl.load(d3_ptr + row * d3_row_stride + col, mask=mask, other=0.0).to(tl.float32)
+            if HAS_DROP1:
+                k1 = _philox_keep_4x(s1, counter, t1, QUARTER=QUARTER, N_ROUNDS=N_ROUNDS)
+                dx = dx + tl.where(k1, d1 * inv1, 0.0)
+            else:
+                dx = dx + d1
+            if HAS_DROP2:
+                k2 = _philox_keep_4x(s2, counter, t2, QUARTER=QUARTER, N_ROUNDS=N_ROUNDS)
+                dx = dx + tl.where(k2, d2 * inv2, 0.0)
+            else:
+                dx = dx + d2
+            if HAS_DROP3:
+                k3 = _philox_keep_4x(s3, counter, t3, QUARTER=QUARTER, N_ROUNDS=N_ROUNDS)
+                dx = dx + tl.where(k3, d3 * inv3, 0.0)
+            else:
+                dx = dx + d3
+            tl.store(dx_out_ptr + row * dx_out_row_stride + col, dx.to(dx_out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
     def _mg_swiglu_packed_philox_fwd_kernel(
         gu_ptr,
         y_ptr,
         xdrop_ptr,
         gu_row_stride,
-        out_row_stride,
+        y_row_stride,
+        xdrop_row_stride,
         inter,
         n_rows,
         prob_u32,
@@ -1500,14 +1676,13 @@ if _HAS_TRITON:
             s = (g * tl.sigmoid(g)) * u
             s_cast = s.to(y_ptr.dtype.element_ty)
 
-            out_offs = row * out_row_stride + col
             if WRITE_Y:
-                tl.store(y_ptr + out_offs, s_cast, mask=mask)
+                tl.store(y_ptr + row * y_row_stride + col, s_cast, mask=mask)
             if WRITE_XDROP:
                 counter = row * inter_quads + col_block * QUARTER + lane
                 keep = _philox_keep_4x(seed, counter, thresh_u32, QUARTER=QUARTER, N_ROUNDS=N_ROUNDS)
                 x_drop = tl.where(keep, s_cast.to(tl.float32) * inv_keep_scaled, 0.0)
-                tl.store(xdrop_ptr + out_offs, x_drop.to(xdrop_ptr.dtype.element_ty), mask=mask)
+                tl.store(xdrop_ptr + row * xdrop_row_stride + col, x_drop.to(xdrop_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit
     def _mg_swiglu_packed_philox_bwd_kernel(
@@ -1564,13 +1739,16 @@ if _HAS_TRITON:
 
 
 def _philox_dropout(x: torch.Tensor, p: float, seed: int, scale: float = 1.0) -> torch.Tensor:
-    """Apply vectorized 4-wide stateless Triton Philox dropout (with optional folded ``scale``) on CUDA."""
+    """Apply vectorized 4-wide stateless Triton Philox dropout (with optional folded ``scale``) on CUDA (CPU fallback for tests)."""
     x_c = x if x.is_contiguous() else x.contiguous()
-    out = torch.empty_like(x_c)
     n = x_c.numel()
     if n == 0:
-        return out
+        return torch.empty_like(x_c)
     inv_keep = float(scale) / (1.0 - float(p))
+    if not x_c.is_cuda:
+        mask = _cpu_philox_keep_mask(n, p, seed).view(x_c.shape)
+        return torch.where(mask, x_c.float() * inv_keep, 0.0).to(x_c.dtype)
+    out = torch.empty_like(x_c)
     _philox_dropout_fwd_kernel[(triton.cdiv(n, _ELEMS_PER_PROGRAM),)](
         x_c,
         out,
@@ -1598,11 +1776,13 @@ def _philox_dropout_2x(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Read ``x`` once and emit two independently seeded Philox-dropped tensors (with optional folded scales)."""
     x_c = x if x.is_contiguous() else x.contiguous()
-    out1 = torch.empty_like(x_c)
-    out2 = torch.empty_like(x_c)
     n = x_c.numel()
     if n == 0:
-        return out1, out2
+        return torch.empty_like(x_c), torch.empty_like(x_c)
+    if not x_c.is_cuda:
+        return _philox_dropout(x_c, p1, s1, scale=scale1), _philox_dropout(x_c, p2, s2, scale=scale2)
+    out1 = torch.empty_like(x_c)
+    out2 = torch.empty_like(x_c)
     _philox_dropout_2x_fwd_kernel[(triton.cdiv(n, _ELEMS_PER_PROGRAM),)](
         x_c,
         out1,
@@ -1637,12 +1817,18 @@ def _philox_dropout_3x(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Read ``x`` once and emit three independently seeded Philox-dropped tensors (with optional folded scales)."""
     x_c = x if x.is_contiguous() else x.contiguous()
+    n = x_c.numel()
+    if n == 0:
+        return torch.empty_like(x_c), torch.empty_like(x_c), torch.empty_like(x_c)
+    if not x_c.is_cuda:
+        return (
+            _philox_dropout(x_c, p1, s1, scale=scale1),
+            _philox_dropout(x_c, p2, s2, scale=scale2),
+            _philox_dropout(x_c, p3, s3, scale=scale3),
+        )
     out1 = torch.empty_like(x_c)
     out2 = torch.empty_like(x_c)
     out3 = torch.empty_like(x_c)
-    n = x_c.numel()
-    if n == 0:
-        return out1, out2, out3
     _philox_dropout_3x_fwd_kernel[(triton.cdiv(n, _ELEMS_PER_PROGRAM),)](
         x_c,
         out1,
@@ -1670,9 +1856,12 @@ def _philox_dropout_3x(
 def _philox_dropout_bwd_add_inplace(
     dx: torch.Tensor, d_drop: torch.Tensor, p: float, seed: int, scale: float = 1.0
 ) -> None:
-    """In-place ``dx += scale * philox_dropout_bwd(d_drop, p, seed)`` on contiguous CUDA tensors."""
+    """In-place ``dx += scale * philox_dropout_bwd(d_drop, p, seed)`` on contiguous tensors."""
     n = dx.numel()
     if n == 0:
+        return
+    if not dx.is_cuda:
+        dx.add_(_philox_dropout(d_drop, p, seed, scale=scale))
         return
     inv_keep = float(scale) / (1.0 - float(p))
     d_drop_c = d_drop if d_drop.is_contiguous() else d_drop.contiguous()
@@ -1702,9 +1891,14 @@ def _philox_dual_dropout_bwd_add_inplace(
     scale1: float = 1.0,
     scale2: float = 1.0,
 ) -> None:
-    """In-place ``dx += scale1 * drop_bwd(d1, p1, s1) + scale2 * drop_bwd(d2, p2, s2)`` in one Triton launch."""
+    """In-place ``dx += scale1 * drop_bwd(d1, p1, s1) + scale2 * drop_bwd(d2, p2, s2)`` in one launch."""
     n = dx.numel()
     if n == 0:
+        return
+    if not dx.is_cuda:
+        t1 = _philox_dropout(d1, p1, s1, scale=scale1) if s1 >= 0 else d1
+        t2 = _philox_dropout(d2, p2, s2, scale=scale2) if s2 >= 0 else d2
+        dx.copy_((dx.float() + t1.float() + t2.float()).to(dx.dtype))
         return
     inv1 = (float(scale1) / (1.0 - float(p1))) if s1 >= 0 else 1.0
     inv2 = (float(scale2) / (1.0 - float(p2))) if s2 >= 0 else 1.0
@@ -1750,6 +1944,12 @@ def _philox_triple_dropout_bwd_add_inplace(
     n = dx.numel()
     if n == 0:
         return
+    if not dx.is_cuda:
+        t1 = _philox_dropout(d1, p1, s1, scale=scale1) if s1 >= 0 else d1
+        t2 = _philox_dropout(d2, p2, s2, scale=scale2) if s2 >= 0 else d2
+        t3 = _philox_dropout(d3, p3, s3, scale=scale3) if s3 >= 0 else d3
+        dx.copy_((dx.float() + t1.float() + t2.float() + t3.float()).to(dx.dtype))
+        return
     inv1 = (float(scale1) / (1.0 - float(p1))) if s1 >= 0 else 1.0
     inv2 = (float(scale2) / (1.0 - float(p2))) if s2 >= 0 else 1.0
     inv3 = (float(scale3) / (1.0 - float(p3))) if s3 >= 0 else 1.0
@@ -1780,6 +1980,267 @@ def _philox_triple_dropout_bwd_add_inplace(
         N_ROUNDS=_PHILOX_ROUNDS,
         num_warps=_NUM_WARPS,
     )
+
+
+def _philox_dropout_bwd_add_out(
+    dx_in: torch.Tensor, d_drop: torch.Tensor, p: float, seed: int, scale: float = 1.0
+) -> torch.Tensor:
+    """Out-of-place strided-input ``dx_out = dx_in + scale * drop_bwd(d_drop, p, seed)`` returning contiguous ``[M, K]``."""
+    n_rows, k_cols = dx_in.shape
+    if n_rows == 0 or k_cols == 0:
+        return torch.empty((n_rows, k_cols), device=dx_in.device, dtype=dx_in.dtype)
+    if _HAS_TRITON and dx_in.is_cuda and dx_in.stride(1) == 1 and (k_cols % 4) == 0:
+        dx_out = torch.empty((n_rows, k_cols), device=dx_in.device, dtype=dx_in.dtype)
+        d_c = d_drop if d_drop.stride(1) == 1 else d_drop.contiguous()
+        inv_keep = float(scale) / (1.0 - float(p))
+        grid = (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(k_cols, _SWIGLU_BLOCK))
+        _philox_dropout_bwd_add_strided_kernel[grid](
+            dx_in,
+            d_c,
+            dx_out,
+            dx_in.stride(0),
+            d_c.stride(0),
+            dx_out.stride(0),
+            k_cols,
+            n_rows,
+            _prob_to_u32(p),
+            float(inv_keep),
+            int(seed),
+            BLOCK=_SWIGLU_BLOCK,
+            QUARTER=_SWIGLU_QUARTER,
+            ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
+            N_ROUNDS=_PHILOX_ROUNDS,
+            num_warps=_SWIGLU_NUM_WARPS,
+        )
+        return dx_out
+    dx_out = dx_in.contiguous()
+    _philox_dropout_bwd_add_inplace(dx_out, d_drop, p, seed, scale=scale)
+    return dx_out
+
+
+def _philox_dual_dropout_bwd_add_out(
+    dx_in: torch.Tensor,
+    d1: torch.Tensor,
+    p1: float,
+    s1: int,
+    d2: torch.Tensor,
+    p2: float,
+    s2: int,
+    scale1: float = 1.0,
+    scale2: float = 1.0,
+) -> torch.Tensor:
+    """Out-of-place strided-input dual dropout-backward add returning contiguous ``[M, K]``."""
+    n_rows, k_cols = dx_in.shape
+    if n_rows == 0 or k_cols == 0:
+        return torch.empty((n_rows, k_cols), device=dx_in.device, dtype=dx_in.dtype)
+    if _HAS_TRITON and dx_in.is_cuda and dx_in.stride(1) == 1 and (k_cols % 4) == 0:
+        dx_out = torch.empty((n_rows, k_cols), device=dx_in.device, dtype=dx_in.dtype)
+        d1_c = d1 if d1.stride(1) == 1 else d1.contiguous()
+        d2_c = d2 if d2.stride(1) == 1 else d2.contiguous()
+        inv1 = (float(scale1) / (1.0 - float(p1))) if s1 >= 0 else 1.0
+        inv2 = (float(scale2) / (1.0 - float(p2))) if s2 >= 0 else 1.0
+        grid = (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(k_cols, _SWIGLU_BLOCK))
+        _philox_dual_dropout_bwd_add_strided_kernel[grid](
+            dx_in,
+            d1_c,
+            _prob_to_u32(p1) if s1 >= 0 else 0,
+            float(inv1),
+            int(s1),
+            d2_c,
+            _prob_to_u32(p2) if s2 >= 0 else 0,
+            float(inv2),
+            int(s2),
+            dx_out,
+            dx_in.stride(0),
+            d1_c.stride(0),
+            d2_c.stride(0),
+            dx_out.stride(0),
+            k_cols,
+            n_rows,
+            HAS_DROP1=s1 >= 0,
+            HAS_DROP2=s2 >= 0,
+            BLOCK=_SWIGLU_BLOCK,
+            QUARTER=_SWIGLU_QUARTER,
+            ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
+            N_ROUNDS=_PHILOX_ROUNDS,
+            num_warps=_SWIGLU_NUM_WARPS,
+        )
+        return dx_out
+    dx_out = dx_in.contiguous()
+    _philox_dual_dropout_bwd_add_inplace(dx_out, d1, p1, s1, d2, p2, s2, scale1=scale1, scale2=scale2)
+    return dx_out
+
+
+def _philox_triple_dropout_bwd_add_out(
+    dx_in: torch.Tensor,
+    d1: torch.Tensor,
+    p1: float,
+    s1: int,
+    d2: torch.Tensor,
+    p2: float,
+    s2: int,
+    d3: torch.Tensor,
+    p3: float,
+    s3: int,
+    scale1: float = 1.0,
+    scale2: float = 1.0,
+    scale3: float = 1.0,
+) -> torch.Tensor:
+    """Out-of-place strided-input triple dropout-backward add returning contiguous ``[M, K]``."""
+    n_rows, k_cols = dx_in.shape
+    if n_rows == 0 or k_cols == 0:
+        return torch.empty((n_rows, k_cols), device=dx_in.device, dtype=dx_in.dtype)
+    if _HAS_TRITON and dx_in.is_cuda and dx_in.stride(1) == 1 and (k_cols % 4) == 0:
+        dx_out = torch.empty((n_rows, k_cols), device=dx_in.device, dtype=dx_in.dtype)
+        d1_c = d1 if d1.stride(1) == 1 else d1.contiguous()
+        d2_c = d2 if d2.stride(1) == 1 else d2.contiguous()
+        d3_c = d3 if d3.stride(1) == 1 else d3.contiguous()
+        inv1 = (float(scale1) / (1.0 - float(p1))) if s1 >= 0 else 1.0
+        inv2 = (float(scale2) / (1.0 - float(p2))) if s2 >= 0 else 1.0
+        inv3 = (float(scale3) / (1.0 - float(p3))) if s3 >= 0 else 1.0
+        grid = (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(k_cols, _SWIGLU_BLOCK))
+        _philox_triple_dropout_bwd_add_strided_kernel[grid](
+            dx_in,
+            d1_c,
+            _prob_to_u32(p1) if s1 >= 0 else 0,
+            float(inv1),
+            int(s1),
+            d2_c,
+            _prob_to_u32(p2) if s2 >= 0 else 0,
+            float(inv2),
+            int(s2),
+            d3_c,
+            _prob_to_u32(p3) if s3 >= 0 else 0,
+            float(inv3),
+            int(s3),
+            dx_out,
+            dx_in.stride(0),
+            d1_c.stride(0),
+            d2_c.stride(0),
+            d3_c.stride(0),
+            dx_out.stride(0),
+            k_cols,
+            n_rows,
+            HAS_DROP1=s1 >= 0,
+            HAS_DROP2=s2 >= 0,
+            HAS_DROP3=s3 >= 0,
+            BLOCK=_SWIGLU_BLOCK,
+            QUARTER=_SWIGLU_QUARTER,
+            ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
+            N_ROUNDS=_PHILOX_ROUNDS,
+            num_warps=_SWIGLU_NUM_WARPS,
+        )
+        return dx_out
+    dx_out = dx_in.contiguous()
+    _philox_triple_dropout_bwd_add_inplace(
+        dx_out, d1, p1, s1, d2, p2, s2, d3, p3, s3, scale1=scale1, scale2=scale2, scale3=scale3
+    )
+    return dx_out
+
+
+def _swiglu_packed_philox_fwd(
+    gu2d: torch.Tensor,
+    y_out: torch.Tensor,
+    xdrop_out: torch.Tensor,
+    inter: int,
+    n_rows: int,
+    dropout_p: float,
+    inv_keep_scaled: float,
+    seed: int,
+    *,
+    write_y: bool,
+    write_xdrop: bool,
+) -> None:
+    """Compute packed SwiGLU and/or Philox-dropped SwiGLU into ``y_out`` / ``xdrop_out`` (CUDA Triton or CPU fallback)."""
+    if n_rows == 0:
+        return
+    if gu2d.is_cuda:
+        _mg_swiglu_packed_philox_fwd_kernel[
+            (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
+        ](
+            gu2d,
+            y_out,
+            xdrop_out,
+            gu2d.stride(0),
+            y_out.stride(0),
+            xdrop_out.stride(0),
+            inter,
+            n_rows,
+            _prob_to_u32(dropout_p) if write_xdrop else 0,
+            float(inv_keep_scaled),
+            int(seed),
+            BLOCK=_SWIGLU_BLOCK,
+            QUARTER=_SWIGLU_QUARTER,
+            ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
+            N_ROUNDS=_PHILOX_ROUNDS,
+            WRITE_Y=write_y,
+            WRITE_XDROP=write_xdrop,
+            num_warps=_SWIGLU_NUM_WARPS,
+        )
+        return
+    g = gu2d[:, :inter].float()
+    u = gu2d[:, inter:].float()
+    s_cast = ((g * torch.sigmoid(g)) * u).to(y_out.dtype)
+    if write_y:
+        y_out.copy_(s_cast)
+    if write_xdrop:
+        mask = _cpu_philox_keep_mask(n_rows * inter, dropout_p, seed).view(n_rows, inter)
+        x_drop = torch.where(mask, s_cast.float() * float(inv_keep_scaled), 0.0).to(xdrop_out.dtype)
+        xdrop_out.copy_(x_drop)
+
+
+def _swiglu_packed_philox_bwd(
+    gu2d: torch.Tensor,
+    d_swiglu: torch.Tensor,
+    d_drop: torch.Tensor,
+    dgu2d: torch.Tensor,
+    inter: int,
+    n_rows: int,
+    dropout_p: float,
+    inv_keep_scaled: float,
+    seed: int,
+    *,
+    has_drop: bool,
+) -> None:
+    """Compute packed SwiGLU backward (optionally fusing Philox dropout backward) on CUDA Triton or CPU fallback."""
+    if n_rows == 0:
+        return
+    if gu2d.is_cuda:
+        grid = (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
+        _mg_swiglu_packed_philox_bwd_kernel[grid](
+            gu2d,
+            d_swiglu,
+            d_drop,
+            dgu2d,
+            gu2d.stride(0),
+            d_swiglu.stride(0),
+            d_drop.stride(0),
+            dgu2d.stride(0),
+            inter,
+            n_rows,
+            _prob_to_u32(dropout_p) if has_drop else 0,
+            float(inv_keep_scaled),
+            int(seed),
+            BLOCK=_SWIGLU_BLOCK,
+            QUARTER=_SWIGLU_QUARTER,
+            ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
+            N_ROUNDS=_PHILOX_ROUNDS,
+            HAS_DROP=has_drop,
+            num_warps=_SWIGLU_NUM_WARPS,
+        )
+        return
+    g = gu2d[:, :inter].float()
+    u = gu2d[:, inter:].float()
+    ds = d_swiglu.float()
+    if has_drop:
+        mask = _cpu_philox_keep_mask(n_rows * inter, dropout_p, seed).view(n_rows, inter)
+        ds = ds + torch.where(mask, d_drop.float() * float(inv_keep_scaled), 0.0)
+    sig = torch.sigmoid(g)
+    silu = g * sig
+    du = ds * silu
+    dg = ds * u * sig * (1.0 + g * (1.0 - sig))
+    dgu2d[:, :inter].copy_(dg.to(dgu2d.dtype))
+    dgu2d[:, inter:].copy_(du.to(dgu2d.dtype))
 
 
 def _block_r_for_rank(r: int) -> int:
@@ -2343,7 +2804,7 @@ def _extract_single_lora(
     w = base.weight
     if (
         w.ndim != 2
-        or not w.is_cuda
+        or not _is_fused_lora_device_ok(w)
         or w.requires_grad
         or isinstance(w, DTensor)
         or w.is_meta
@@ -2362,8 +2823,8 @@ def _extract_single_lora(
     if (
         a.ndim != 2
         or b.ndim != 2
-        or not a.is_cuda
-        or not b.is_cuda
+        or not _is_fused_lora_device_ok(a)
+        or not _is_fused_lora_device_ok(b)
         or a.dtype != w.dtype
         or b.dtype != w.dtype
         or a.device != w.device
@@ -2396,6 +2857,7 @@ def _get_or_pack_weights(
     base_weights: tuple[torch.Tensor, ...],
     *,
     require_cuda: bool = True,
+    stale_kconcat_attr: str | None = None,
 ) -> tuple[torch.Tensor, tuple[int, ...]] | None:
     """Lazily concatenate frozen 2D base weights into one contiguous buffer with zero extra HBM.
 
@@ -2409,8 +2871,9 @@ def _get_or_pack_weights(
         w0.ndim != 2
         or w0.requires_grad
         or isinstance(w0, DTensor)
+        or hasattr(w0, "_local_tensor")
         or w0.is_meta
-        or (require_cuda and not w0.is_cuda)
+        or (require_cuda and not _is_fused_lora_device_ok(w0))
     ):
         return None
     device = w0.device
@@ -2421,6 +2884,7 @@ def _get_or_pack_weights(
             w.ndim != 2
             or w.requires_grad
             or isinstance(w, DTensor)
+            or hasattr(w, "_local_tensor")
             or w.is_meta
             or w.device != device
             or w.dtype != dtype
@@ -2451,9 +2915,140 @@ def _get_or_pack_weights(
             s, e = offsets[idx], offsets[idx + 1]
             packed[s:e].copy_(w)
             w.data = packed[s:e]
+        packed._halo_no_offload = True
         expected_ptrs = tuple(w.data_ptr() for w in base_weights)
+    if stale_kconcat_attr is not None and hasattr(owner, stale_kconcat_attr):
+        setattr(owner, stale_kconcat_attr, None)
     setattr(owner, cache_attr, (packed, offsets, expected_ptrs))
     return packed, offsets
+
+
+def _get_or_build_kconcat_weights(
+    owner: nn.Module,
+    cache_attr: str,
+    base_weights: tuple[torch.Tensor, ...],
+    lora_b_specs: tuple[tuple[int, torch.Tensor], ...],
+    *,
+    require_cuda: bool = True,
+    stale_pack_attr: str | None = None,
+) -> tuple[torch.Tensor, tuple[int, ...], tuple[int, ...]] | None:
+    """Lazily build ``W_ext = [W_packed, B_block_diag]`` of shape ``[Out, In + r_total]`` with zero base-weight doubling.
+
+    Storage-sharing invariant:
+    - Re-binds every frozen plain ``base_weights[i].data`` to its view ``w_ext[s:e, :In]`` so the original standalone
+      ``W`` storage is immediately freed. Across all 52 Muse-Glimmer 30B layers (``r=64``, BF16), the total extra HBM
+      is only the narrow LoRA-B columns (~0.74 GiB) rather than a second ~53 GiB copy of the frozen weights.
+    - Strictly refuses ``requires_grad=True``, ``DTensor``, ``_local_tensor``, meta, or custom tensor subclasses.
+    - Tags ``w_ext._halo_no_offload = True`` so activation offloading never offloads frozen weights.
+    - Refreshes only the narrow LoRA-B columns on every forward outside autograd backward/recompute (or whenever any
+      ``(id(b), b.data_ptr(), b._version)`` changes), guaranteeing exact freshness under both PyTorch optimizers and
+      Triton in-place optimizers (e.g. ``AdamWBF16``) while doing zero redundant copies during checkpoint recompute.
+    """
+    if not base_weights or not lora_b_specs:
+        return None
+    w0 = base_weights[0]
+    if (
+        w0.ndim != 2
+        or w0.requires_grad
+        or type(w0) not in (torch.Tensor, nn.Parameter)
+        or type(w0.data) is not torch.Tensor
+        or isinstance(w0, DTensor)
+        or hasattr(w0, "_local_tensor")
+        or w0.is_meta
+        or (require_cuda and not _is_fused_lora_device_ok(w0))
+    ):
+        return None
+    device = w0.device
+    dtype = w0.dtype
+    in_features = int(w0.shape[1])
+    for w in base_weights[1:]:
+        if (
+            w.ndim != 2
+            or w.requires_grad
+            or type(w) not in (torch.Tensor, nn.Parameter)
+            or type(w.data) is not torch.Tensor
+            or isinstance(w, DTensor)
+            or hasattr(w, "_local_tensor")
+            or w.is_meta
+            or w.device != device
+            or w.dtype != dtype
+            or int(w.shape[1]) != in_features
+        ):
+            return None
+
+    r_offsets_list: list[int] = [0]
+    seen_w_idx: set[int] = set()
+    for w_idx, b in lora_b_specs:
+        if (
+            w_idx < 0
+            or w_idx >= len(base_weights)
+            or w_idx in seen_w_idx
+            or b.ndim != 2
+            or b.device != device
+            or b.dtype != dtype
+            or isinstance(b, DTensor)
+            or hasattr(b, "_local_tensor")
+            or b.is_meta
+            or int(b.shape[0]) != int(base_weights[w_idx].shape[0])
+            or int(b.shape[1]) <= 0
+        ):
+            return None
+        seen_w_idx.add(w_idx)
+        r_offsets_list.append(r_offsets_list[-1] + int(b.shape[1]))
+
+    r_offsets = tuple(r_offsets_list)
+    r_total = r_offsets[-1]
+    k_ext = in_features + r_total
+    if w0.is_cuda and (k_ext % 8) != 0:
+        return None
+
+    offsets_list: list[int] = [0]
+    for w in base_weights:
+        offsets_list.append(offsets_list[-1] + int(w.shape[0]))
+    total_out = offsets_list[-1]
+    offsets = tuple(offsets_list)
+
+    cur_b_meta = tuple((id(b), b.data_ptr(), b._version) for _, b in lora_b_specs)
+    cached = getattr(owner, cache_attr, None)
+    if cached is not None:
+        w_ext, c_offsets, c_r_offsets, expected_w_ptrs, expected_b_meta = cached
+        if (
+            len(expected_w_ptrs) == len(base_weights)
+            and c_offsets == offsets
+            and c_r_offsets == r_offsets
+            and w_ext.device == device
+            and w_ext.dtype == dtype
+            and w_ext.shape == (total_out, k_ext)
+            and all(w.data_ptr() == ptr for w, ptr in zip(base_weights, expected_w_ptrs, strict=True))
+        ):
+            in_recompute = torch._C._current_graph_task_id() != -1
+            if not (in_recompute and cur_b_meta == expected_b_meta):
+                with torch.no_grad():
+                    for b_idx, (w_idx, b) in enumerate(lora_b_specs):
+                        s, e = offsets[w_idx], offsets[w_idx + 1]
+                        cs, ce = in_features + r_offsets[b_idx], in_features + r_offsets[b_idx + 1]
+                        w_ext[s:e, cs:ce].copy_(b)
+                if cur_b_meta != expected_b_meta:
+                    setattr(owner, cache_attr, (w_ext, offsets, r_offsets, expected_w_ptrs, cur_b_meta))
+            return w_ext, offsets, r_offsets
+
+    with torch.no_grad():
+        w_ext = torch.empty((total_out, k_ext), device=device, dtype=dtype)
+        w_ext[:, in_features:].zero_()
+        for idx, w in enumerate(base_weights):
+            s, e = offsets[idx], offsets[idx + 1]
+            w_ext[s:e, :in_features].copy_(w)
+            w.data = w_ext[s:e, :in_features]
+        for b_idx, (w_idx, b) in enumerate(lora_b_specs):
+            s, e = offsets[w_idx], offsets[w_idx + 1]
+            cs, ce = in_features + r_offsets[b_idx], in_features + r_offsets[b_idx + 1]
+            w_ext[s:e, cs:ce].copy_(b)
+        w_ext._halo_no_offload = True
+        expected_w_ptrs = tuple(w.data_ptr() for w in base_weights)
+    if stale_pack_attr is not None and hasattr(owner, stale_pack_attr):
+        setattr(owner, stale_pack_attr, None)
+    setattr(owner, cache_attr, (w_ext, offsets, r_offsets, expected_w_ptrs, cur_b_meta))
+    return w_ext, offsets, r_offsets
 
 
 class _FusedLoRALinearFn(torch.autograd.Function):
@@ -2526,13 +3121,15 @@ class _FusedLoRALinearFn(torch.autograd.Function):
                 y2d.addmm_(h, b.t(), beta=1.0, alpha=scaling)
 
         _COUNTS["single_linear"] += 1
-        ctx.save_for_backward(x2d, w, a, b, h, saved_x_drop)
+        ctx._w = w
+        ctx.save_for_backward(x2d, a, b, h, saved_x_drop)
         ctx.meta = (orig_shape, n, float(scaling), float(dropout_p), seed, use_fused_mm)
         return y2d.view(*orig_shape[:-1], n)
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
-        x2d, w, a, b, h, saved_x_drop = ctx.saved_tensors
+        x2d, a, b, h, saved_x_drop = ctx.saved_tensors
+        w = ctx._w
         orig_shape, n, scaling, dropout_p, seed, used_fused_mm = ctx.meta
         dy2d = dy.reshape(-1, n)
         if dy2d.stride(1) != 1:
@@ -2643,9 +3240,150 @@ class _FusedLoRALinearFn(torch.autograd.Function):
         return dx, None, da, db, None, None, None
 
 
+class _FusedLoRALinearKConcatFn(torch.autograd.Function):
+    """Exact BF16 LoRA-B K-concatenation: ``Y = [x, h] @ [W, B]^T`` and ``[dX, dH] = dY @ [W, B]``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_ext: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        scaling: float,
+        dropout_p: float,
+        training: bool,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        k = orig_shape[-1]
+        n = w_ext.shape[0]
+        r = a.shape[0]
+        x2d = x.reshape(-1, k)
+        if not x2d.is_contiguous():
+            x2d = x2d.contiguous()
+        m = x2d.shape[0]
+
+        seed = _next_philox_seed() if (training and dropout_p > 0.0) else -1
+        saved_x_drop: torch.Tensor | None = None
+        if m == 0:
+            y2d = torch.empty((0, n), device=x2d.device, dtype=x2d.dtype)
+            h = torch.empty((0, r), device=x2d.device, dtype=x2d.dtype)
+        else:
+            if seed >= 0:
+                x_drop = _philox_dropout(x2d, dropout_p, seed, scale=scaling)
+                h = torch.mm(x_drop, a.t())
+                if _should_save_xdrop():
+                    saved_x_drop = x_drop
+                    _COUNTS["xdrop_saved"] += 1
+                else:
+                    del x_drop
+            else:
+                h = torch.mm(x2d, a.t())
+                if scaling != 1.0:
+                    h.mul_(scaling)
+            x_ext = torch.cat((x2d, h), dim=-1)
+            y2d = torch.mm(x_ext, w_ext.t())
+            del x_ext
+
+        _COUNTS["single_linear"] += 1
+        ctx._w_ext = w_ext
+        ctx.save_for_backward(x2d, a, b, h, saved_x_drop)
+        ctx.meta = (orig_shape, k, n, r, float(scaling), float(dropout_p), seed)
+        return y2d.view(*orig_shape[:-1], n)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        x2d, a, b, h, saved_x_drop = ctx.saved_tensors
+        w_ext = ctx._w_ext
+        orig_shape, k, n, _r, scaling, dropout_p, seed = ctx.meta
+        dy2d = dy.reshape(-1, n)
+        if dy2d.stride(1) != 1:
+            dy2d = dy2d.contiguous()
+        m = dy2d.shape[0]
+
+        needs_x = ctx.needs_input_grad[0]
+        needs_a = ctx.needs_input_grad[2]
+        needs_b = ctx.needs_input_grad[3]
+
+        if m == 0:
+            dx = torch.empty(orig_shape, device=dy2d.device, dtype=dy2d.dtype) if needs_x else None
+            da = torch.zeros_like(a) if needs_a else None
+            db = torch.zeros_like(b) if needs_b else None
+            return dx, None, da, db, None, None, None
+
+        if needs_x:
+            wgrad_stream = _get_lora_wgrad_stream(dy2d.device, m) if needs_b else None
+            if wgrad_stream is not None:
+                main_stream = torch.cuda.current_stream(dy2d.device)
+                ready_evt, done_evt = _next_lora_stream_events(dy2d.device)
+                ready_evt.record(main_stream)
+                dx_ext = torch.mm(dy2d, w_ext)
+                with torch.cuda.stream(wgrad_stream):
+                    wgrad_stream.wait_event(ready_evt)
+                    dy2d.record_stream(wgrad_stream)
+                    h.record_stream(wgrad_stream)
+                    db = torch.mm(dy2d.t(), h)
+                    done_evt.record(wgrad_stream)
+            else:
+                dx_ext = torch.mm(dy2d, w_ext)
+                db = torch.mm(dy2d.t(), h) if needs_b else None
+
+            dh_raw = dx_ext[:, k:]
+            dh = dh_raw.contiguous() if (seed >= 0 or scaling == 1.0) else (dh_raw * scaling)
+
+            da = None
+            if needs_a:
+                if saved_x_drop is not None:
+                    da = torch.mm(dh.t(), saved_x_drop)
+                elif seed >= 0:
+                    x_drop = _philox_dropout(x2d, dropout_p, seed, scale=scaling)
+                    da = torch.mm(dh.t(), x_drop)
+                    del x_drop
+                else:
+                    da = torch.mm(dh.t(), x2d)
+
+            if seed >= 0:
+                d_drop = torch.mm(dh, a)
+                dx2d = _philox_dropout_bwd_add_out(dx_ext[:, :k], d_drop, dropout_p, seed, scale=scaling)
+                del d_drop, dx_ext
+            else:
+                dx2d = dx_ext[:, :k].contiguous()
+                del dx_ext
+                dx2d.addmm_(dh, a, beta=1.0, alpha=1.0)
+            dx = dx2d.view(orig_shape)
+
+            if wgrad_stream is not None:
+                main_stream.wait_event(done_evt)
+                db.record_stream(main_stream)
+                _COUNTS["wgrad_stream_overlaps"] += 1
+            return dx, None, da, db, None, None, None
+
+        db = torch.mm(dy2d.t(), h) if needs_b else None
+        da = None
+        if needs_a:
+            dh = torch.mm(dy2d, b)
+            if seed < 0 and scaling != 1.0:
+                dh.mul_(scaling)
+            if saved_x_drop is not None:
+                da = torch.mm(dh.t(), saved_x_drop)
+            elif seed >= 0:
+                x_drop = _philox_dropout(x2d, dropout_p, seed, scale=scaling)
+                da = torch.mm(dh.t(), x_drop)
+                del x_drop
+            else:
+                da = torch.mm(dh.t(), x2d)
+        return None, None, da, db, None, None, None
+
+
 def fused_lora_linear(mod: nn.Module, x: torch.Tensor) -> torch.Tensor:
-    """Run a single PEFT LoRA linear via stateless Philox dropout + in-place ``addmm_``, or fall back to ``mod(x)``."""
-    if not (_HAS_TRITON and fused_lora_enabled() and x.is_cuda and torch.is_grad_enabled() and not isinstance(x, DTensor)):
+    """Run a single PEFT LoRA linear via stateless Philox dropout + K-concat (or ``addmm_``), or fall back to ``mod(x)``."""
+    if not (
+        _HAS_TRITON
+        and fused_lora_enabled()
+        and _is_fused_lora_device_ok(x)
+        and torch.is_grad_enabled()
+        and not isinstance(x, DTensor)
+    ):
         return mod(x)
     extracted = _extract_single_lora(mod)
     if extracted is None:
@@ -2653,6 +3391,11 @@ def fused_lora_linear(mod: nn.Module, x: torch.Tensor) -> torch.Tensor:
     w, a, b, scaling, dropout_p, training = extracted
     if x.dtype != w.dtype or x.device != w.device or x.shape[-1] != w.shape[1]:
         return mod(x)
+    if fused_lora_kconcat_enabled() and not fused_lora_matmul_enabled():
+        kc = _get_or_build_kconcat_weights(mod, "_halo_kconcat_linear", (w,), ((0, b),))
+        if kc is not None:
+            w_ext, _offsets, _r_offsets = kc
+            return _FusedLoRALinearKConcatFn.apply(x, w_ext, a, b, scaling, dropout_p, training)
     return _FusedLoRALinearFn.apply(x, w, a, b, scaling, dropout_p, training)
 
 
@@ -2800,13 +3543,15 @@ class _FusedPackedGateUpLoRAFn(torch.autograd.Function):
                         gu[:, inter_size:].addmm_(h_u, b_u.t(), beta=1.0, alpha=s_u)
 
         _COUNTS["packed_gate_up"] += 1
-        ctx.save_for_backward(x2d, w_packed, a_g, b_g, h_g, a_u, b_u, h_u, saved_xdg, saved_xdu)
+        ctx._w_packed = w_packed
+        ctx.save_for_backward(x2d, a_g, b_g, h_g, a_u, b_u, h_u, saved_xdg, saved_xdu)
         ctx.meta = (orig_shape, inter_size, float(s_g), float(p_g), seed_g, float(s_u), float(p_u), seed_u, use_fused_mm)
         return gu.view(*orig_shape[:-1], 2 * inter_size)
 
     @staticmethod
     def backward(ctx, dgu: torch.Tensor):
-        x2d, w_packed, a_g, b_g, h_g, a_u, b_u, h_u, saved_xdg, saved_xdu = ctx.saved_tensors
+        x2d, a_g, b_g, h_g, a_u, b_u, h_u, saved_xdg, saved_xdu = ctx.saved_tensors
+        w_packed = ctx._w_packed
         orig_shape, inter_size, s_g, p_g, seed_g, s_u, p_u, seed_u, used_fused_mm = ctx.meta
         dgu2d = dgu.reshape(-1, 2 * inter_size)
         if dgu2d.stride(1) != 1:
@@ -2991,13 +3736,227 @@ class _FusedPackedGateUpLoRAFn(torch.autograd.Function):
         return dx, None, da_g, db_g, None, None, None, da_u, db_u, None, None, None, None
 
 
+class _FusedPackedGateUpLoRAKConcatFn(torch.autograd.Function):
+    """Exact BF16 packed Gate+Up LoRA-B K-concatenation eliminating 2× ``[N, I]`` RMW ``addmm_`` & ``dH`` GEMMs."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_ext: torch.Tensor,
+        a_g: torch.Tensor,
+        b_g: torch.Tensor,
+        s_g: float,
+        p_g: float,
+        tr_g: bool,
+        a_u: torch.Tensor,
+        b_u: torch.Tensor,
+        s_u: float,
+        p_u: float,
+        tr_u: bool,
+        inter_size: int,
+    ) -> torch.Tensor:
+        orig_shape = x.shape
+        k = orig_shape[-1]
+        r_g = a_g.shape[0]
+        r_u = a_u.shape[0]
+        x2d = x.reshape(-1, k)
+        if not x2d.is_contiguous():
+            x2d = x2d.contiguous()
+        m = x2d.shape[0]
+
+        seed_g = _next_philox_seed() if (tr_g and p_g > 0.0) else -1
+        seed_u = _next_philox_seed() if (tr_u and p_u > 0.0) else -1
+        saved_xdg: torch.Tensor | None = None
+        saved_xdu: torch.Tensor | None = None
+
+        if m == 0:
+            gu = torch.empty((0, 2 * inter_size), device=x2d.device, dtype=x2d.dtype)
+            h_g = torch.empty((0, r_g), device=x2d.device, dtype=x2d.dtype)
+            h_u = torch.empty((0, r_u), device=x2d.device, dtype=x2d.dtype)
+        else:
+            save_xdrop = _should_save_xdrop()
+            if seed_g >= 0 and seed_u >= 0:
+                x_dg, x_du = _philox_dropout_2x(x2d, p_g, seed_g, p_u, seed_u, s_g, s_u)
+                h_g = torch.mm(x_dg, a_g.t())
+                if save_xdrop:
+                    saved_xdg = x_dg
+                    _COUNTS["xdrop_saved"] += 1
+                else:
+                    del x_dg
+                h_u = torch.mm(x_du, a_u.t())
+                if save_xdrop:
+                    saved_xdu = x_du
+                    _COUNTS["xdrop_saved"] += 1
+                else:
+                    del x_du
+            else:
+                if seed_g >= 0:
+                    x_dg = _philox_dropout(x2d, p_g, seed_g, scale=s_g)
+                    h_g = torch.mm(x_dg, a_g.t())
+                    if save_xdrop:
+                        saved_xdg = x_dg
+                        _COUNTS["xdrop_saved"] += 1
+                    else:
+                        del x_dg
+                else:
+                    h_g = torch.mm(x2d, a_g.t())
+                    if s_g != 1.0:
+                        h_g.mul_(s_g)
+
+                if seed_u >= 0:
+                    x_du = _philox_dropout(x2d, p_u, seed_u, scale=s_u)
+                    h_u = torch.mm(x_du, a_u.t())
+                    if save_xdrop:
+                        saved_xdu = x_du
+                        _COUNTS["xdrop_saved"] += 1
+                    else:
+                        del x_du
+                else:
+                    h_u = torch.mm(x2d, a_u.t())
+                    if s_u != 1.0:
+                        h_u.mul_(s_u)
+
+            x_ext = torch.cat((x2d, h_g, h_u), dim=-1)
+            gu = torch.mm(x_ext, w_ext.t())
+            del x_ext
+
+        _COUNTS["packed_gate_up"] += 1
+        ctx._w_ext = w_ext
+        ctx.save_for_backward(x2d, a_g, b_g, h_g, a_u, b_u, h_u, saved_xdg, saved_xdu)
+        ctx.meta = (orig_shape, k, inter_size, r_g, r_u, float(s_g), float(p_g), seed_g, float(s_u), float(p_u), seed_u)
+        return gu.view(*orig_shape[:-1], 2 * inter_size)
+
+    @staticmethod
+    def backward(ctx, dgu: torch.Tensor):
+        x2d, a_g, b_g, h_g, a_u, b_u, h_u, saved_xdg, saved_xdu = ctx.saved_tensors
+        w_ext = ctx._w_ext
+        orig_shape, k, inter_size, r_g, r_u, s_g, p_g, seed_g, s_u, p_u, seed_u = ctx.meta
+        dgu2d = dgu.reshape(-1, 2 * inter_size)
+        if dgu2d.stride(1) != 1:
+            dgu2d = dgu2d.contiguous()
+        m = dgu2d.shape[0]
+        dg = dgu2d[:, :inter_size]
+        du = dgu2d[:, inter_size:]
+
+        needs_x = ctx.needs_input_grad[0]
+        needs_ag = ctx.needs_input_grad[2]
+        needs_bg = ctx.needs_input_grad[3]
+        needs_au = ctx.needs_input_grad[7]
+        needs_bu = ctx.needs_input_grad[8]
+
+        if m == 0:
+            dx = torch.empty(orig_shape, device=dgu2d.device, dtype=dgu2d.dtype) if needs_x else None
+            da_g = torch.zeros_like(a_g) if needs_ag else None
+            db_g = torch.zeros_like(b_g) if needs_bg else None
+            da_u = torch.zeros_like(a_u) if needs_au else None
+            db_u = torch.zeros_like(b_u) if needs_bu else None
+            return dx, None, da_g, db_g, None, None, None, da_u, db_u, None, None, None, None
+
+        if needs_x:
+            wgrad_stream = _get_lora_wgrad_stream(dgu2d.device, m) if (needs_bg or needs_bu) else None
+            if wgrad_stream is not None:
+                main_stream = torch.cuda.current_stream(dgu2d.device)
+                ready_evt, done_evt = _next_lora_stream_events(dgu2d.device)
+                ready_evt.record(main_stream)
+                dx_ext = torch.mm(dgu2d, w_ext)
+                with torch.cuda.stream(wgrad_stream):
+                    wgrad_stream.wait_event(ready_evt)
+                    dgu2d.record_stream(wgrad_stream)
+                    h_g.record_stream(wgrad_stream)
+                    h_u.record_stream(wgrad_stream)
+                    db_g = torch.mm(dg.t(), h_g) if needs_bg else None
+                    db_u = torch.mm(du.t(), h_u) if needs_bu else None
+                    done_evt.record(wgrad_stream)
+            else:
+                dx_ext = torch.mm(dgu2d, w_ext)
+                db_g = torch.mm(dg.t(), h_g) if needs_bg else None
+                db_u = torch.mm(du.t(), h_u) if needs_bu else None
+
+            d_hg_raw = dx_ext[:, k : k + r_g]
+            d_hu_raw = dx_ext[:, k + r_g : k + r_g + r_u]
+            d_hg = d_hg_raw.contiguous() if (seed_g >= 0 or s_g == 1.0) else (d_hg_raw * s_g)
+            d_hu = d_hu_raw.contiguous() if (seed_u >= 0 or s_u == 1.0) else (d_hu_raw * s_u)
+
+            da_g = torch.mm(d_hg.t(), saved_xdg) if (needs_ag and saved_xdg is not None) else None
+            da_u = torch.mm(d_hu.t(), saved_xdu) if (needs_au and saved_xdu is not None) else None
+            need_recomp_g = needs_ag and da_g is None
+            need_recomp_u = needs_au and da_u is None
+            if need_recomp_g and need_recomp_u and seed_g >= 0 and seed_u >= 0:
+                x_dg, x_du = _philox_dropout_2x(x2d, p_g, seed_g, p_u, seed_u, s_g, s_u)
+                da_g = torch.mm(d_hg.t(), x_dg)
+                del x_dg
+                da_u = torch.mm(d_hu.t(), x_du)
+                del x_du
+            else:
+                if need_recomp_g:
+                    x_dg = _philox_dropout(x2d, p_g, seed_g, scale=s_g) if seed_g >= 0 else x2d
+                    da_g = torch.mm(d_hg.t(), x_dg)
+                    if seed_g >= 0:
+                        del x_dg
+                if need_recomp_u:
+                    x_du = _philox_dropout(x2d, p_u, seed_u, scale=s_u) if seed_u >= 0 else x2d
+                    da_u = torch.mm(d_hu.t(), x_du)
+                    if seed_u >= 0:
+                        del x_du
+
+            if seed_g >= 0 or seed_u >= 0:
+                d_drop_g = torch.mm(d_hg, a_g)
+                d_drop_u = torch.mm(d_hu, a_u)
+                dx2d = _philox_dual_dropout_bwd_add_out(
+                    dx_ext[:, :k], d_drop_g, p_g, seed_g, d_drop_u, p_u, seed_u, s_g, s_u
+                )
+                del d_drop_g, d_drop_u, dx_ext
+            else:
+                dx2d = dx_ext[:, :k].contiguous()
+                del dx_ext
+                dx2d.addmm_(d_hg, a_g, beta=1.0, alpha=1.0)
+                dx2d.addmm_(d_hu, a_u, beta=1.0, alpha=1.0)
+            dx = dx2d.view(orig_shape)
+
+            if wgrad_stream is not None:
+                main_stream.wait_event(done_evt)
+                for t in (db_g, db_u):
+                    if t is not None:
+                        t.record_stream(main_stream)
+                _COUNTS["wgrad_stream_overlaps"] += 1
+            return dx, None, da_g, db_g, None, None, None, da_u, db_u, None, None, None, None
+
+        db_g = torch.mm(dg.t(), h_g) if needs_bg else None
+        db_u = torch.mm(du.t(), h_u) if needs_bu else None
+        d_hg = (torch.mm(dg, b_g) if (seed_g >= 0 or s_g == 1.0) else torch.mm(dg, b_g).mul_(s_g)) if needs_ag else None
+        d_hu = (torch.mm(du, b_u) if (seed_u >= 0 or s_u == 1.0) else torch.mm(du, b_u).mul_(s_u)) if needs_au else None
+        da_g = torch.mm(d_hg.t(), saved_xdg) if (needs_ag and saved_xdg is not None) else None
+        da_u = torch.mm(d_hu.t(), saved_xdu) if (needs_au and saved_xdu is not None) else None
+        need_recomp_g = needs_ag and da_g is None
+        need_recomp_u = needs_au and da_u is None
+        if need_recomp_g and need_recomp_u and seed_g >= 0 and seed_u >= 0:
+            x_dg, x_du = _philox_dropout_2x(x2d, p_g, seed_g, p_u, seed_u, s_g, s_u)
+            da_g = torch.mm(d_hg.t(), x_dg)
+            del x_dg
+            da_u = torch.mm(d_hu.t(), x_du)
+            del x_du
+        else:
+            if need_recomp_g:
+                x_dg = _philox_dropout(x2d, p_g, seed_g, scale=s_g) if seed_g >= 0 else x2d
+                da_g = torch.mm(d_hg.t(), x_dg)
+                if seed_g >= 0:
+                    del x_dg
+            if need_recomp_u:
+                x_du = _philox_dropout(x2d, p_u, seed_u, scale=s_u) if seed_u >= 0 else x2d
+                da_u = torch.mm(d_hu.t(), x_du)
+                if seed_u >= 0:
+                    del x_du
+        return None, None, da_g, db_g, None, None, None, da_u, db_u, None, None, None, None
+
+
 def fused_packed_gate_up_lora(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor | None:
     """Compute packed ``[gate_proj(x), up_proj(x)]`` in one base GEMM + dual LoRA adapters, or return ``None``."""
     if not (
         _HAS_TRITON
         and fused_lora_enabled()
         and env_flag("HALO_MUSE_GLIMMER_PACKED_LORA", True)
-        and x.is_cuda
+        and _is_fused_lora_device_ok(x)
         and torch.is_grad_enabled()
         and not isinstance(x, DTensor)
     ):
@@ -3023,7 +3982,38 @@ def fused_packed_gate_up_lora(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor |
     ):
         return None
 
-    packed_res = _get_or_pack_weights(mlp, "_halo_packed_gate_up", (w_g, w_u))
+    if fused_lora_kconcat_enabled() and not fused_lora_matmul_enabled():
+        kc = _get_or_build_kconcat_weights(
+            mlp,
+            "_halo_kconcat_gate_up",
+            (w_g, w_u),
+            ((0, b_g), (1, b_u)),
+            stale_pack_attr="_halo_packed_gate_up",
+        )
+        if kc is not None:
+            w_ext, offsets, _r_offsets = kc
+            return _FusedPackedGateUpLoRAKConcatFn.apply(
+                x,
+                w_ext,
+                a_g,
+                b_g,
+                s_g,
+                p_g,
+                tr_g,
+                a_u,
+                b_u,
+                s_u,
+                p_u,
+                tr_u,
+                offsets[1],
+            )
+
+    packed_res = _get_or_pack_weights(
+        mlp,
+        "_halo_packed_gate_up",
+        (w_g, w_u),
+        stale_kconcat_attr="_halo_kconcat_gate_up",
+    )
     if packed_res is None:
         return None
     w_packed, offsets = packed_res
@@ -3243,8 +4233,9 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
                         qkvg[:, o2:o3].addmm_(h_v, b_v.t(), beta=1.0, alpha=s_v)
 
         _COUNTS["packed_qkv_gate"] += 1
+        ctx._w_packed = w_packed
         ctx.save_for_backward(
-            x2d, w_packed, a_q, b_q, h_q, a_k, b_k, h_k, a_v, b_v, h_v, saved_xdq, saved_xdk, saved_xdv
+            x2d, a_q, b_q, h_q, a_k, b_k, h_k, a_v, b_v, h_v, saved_xdq, saved_xdk, saved_xdv
         )
         ctx.meta = (
             orig_shape,
@@ -3276,7 +4267,6 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
     ):
         (
             x2d,
-            w_packed,
             a_q,
             b_q,
             h_q,
@@ -3290,6 +4280,7 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
             saved_xdk,
             saved_xdv,
         ) = ctx.saved_tensors
+        w_packed = ctx._w_packed
         (
             orig_shape,
             o1,
@@ -3726,6 +4717,434 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
         )
 
 
+class _FusedPackedQKVGateLoRAKConcatFn(torch.autograd.Function):
+    """Exact BF16 packed QKV+Gate LoRA-B K-concatenation eliminating 3× RMW ``addmm_`` & 3× ``dH`` GEMMs."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_ext: torch.Tensor,
+        a_q: torch.Tensor,
+        b_q: torch.Tensor,
+        s_q: float,
+        p_q: float,
+        tr_q: bool,
+        a_k: torch.Tensor,
+        b_k: torch.Tensor,
+        s_k: float,
+        p_k: float,
+        tr_k: bool,
+        a_v: torch.Tensor,
+        b_v: torch.Tensor,
+        s_v: float,
+        p_v: float,
+        tr_v: bool,
+        o1: int,
+        o2: int,
+        o3: int,
+        o4: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        orig_shape = x.shape
+        k = orig_shape[-1]
+        r_q = a_q.shape[0]
+        r_k = a_k.shape[0]
+        r_v = a_v.shape[0]
+        x2d = x.reshape(-1, k)
+        if not x2d.is_contiguous():
+            x2d = x2d.contiguous()
+        m = x2d.shape[0]
+
+        seed_q = _next_philox_seed() if (tr_q and p_q > 0.0) else -1
+        seed_k = _next_philox_seed() if (tr_k and p_k > 0.0) else -1
+        seed_v = _next_philox_seed() if (tr_v and p_v > 0.0) else -1
+        saved_xdq: torch.Tensor | None = None
+        saved_xdk: torch.Tensor | None = None
+        saved_xdv: torch.Tensor | None = None
+
+        if m == 0:
+            qkvg = torch.empty((0, o4), device=x2d.device, dtype=x2d.dtype)
+            h_q = torch.empty((0, r_q), device=x2d.device, dtype=x2d.dtype)
+            h_k = torch.empty((0, r_k), device=x2d.device, dtype=x2d.dtype)
+            h_v = torch.empty((0, r_v), device=x2d.device, dtype=x2d.dtype)
+        else:
+            save_xdrop = _should_save_xdrop()
+            if seed_q >= 0 and seed_k >= 0 and seed_v >= 0:
+                x_dq, x_dk, x_dv = _philox_dropout_3x(x2d, p_q, seed_q, p_k, seed_k, p_v, seed_v, s_q, s_k, s_v)
+                h_q = torch.mm(x_dq, a_q.t())
+                if save_xdrop:
+                    saved_xdq = x_dq
+                    _COUNTS["xdrop_saved"] += 1
+                else:
+                    del x_dq
+                h_k = torch.mm(x_dk, a_k.t())
+                if save_xdrop:
+                    saved_xdk = x_dk
+                    _COUNTS["xdrop_saved"] += 1
+                else:
+                    del x_dk
+                h_v = torch.mm(x_dv, a_v.t())
+                if save_xdrop:
+                    saved_xdv = x_dv
+                    _COUNTS["xdrop_saved"] += 1
+                else:
+                    del x_dv
+            else:
+                if seed_q >= 0:
+                    x_dq = _philox_dropout(x2d, p_q, seed_q, scale=s_q)
+                    h_q = torch.mm(x_dq, a_q.t())
+                    if save_xdrop:
+                        saved_xdq = x_dq
+                        _COUNTS["xdrop_saved"] += 1
+                    else:
+                        del x_dq
+                else:
+                    h_q = torch.mm(x2d, a_q.t())
+                    if s_q != 1.0:
+                        h_q.mul_(s_q)
+
+                if seed_k >= 0:
+                    x_dk = _philox_dropout(x2d, p_k, seed_k, scale=s_k)
+                    h_k = torch.mm(x_dk, a_k.t())
+                    if save_xdrop:
+                        saved_xdk = x_dk
+                        _COUNTS["xdrop_saved"] += 1
+                    else:
+                        del x_dk
+                else:
+                    h_k = torch.mm(x2d, a_k.t())
+                    if s_k != 1.0:
+                        h_k.mul_(s_k)
+
+                if seed_v >= 0:
+                    x_dv = _philox_dropout(x2d, p_v, seed_v, scale=s_v)
+                    h_v = torch.mm(x_dv, a_v.t())
+                    if save_xdrop:
+                        saved_xdv = x_dv
+                        _COUNTS["xdrop_saved"] += 1
+                    else:
+                        del x_dv
+                else:
+                    h_v = torch.mm(x2d, a_v.t())
+                    if s_v != 1.0:
+                        h_v.mul_(s_v)
+
+            x_ext = torch.cat((x2d, h_q, h_k, h_v), dim=-1)
+            qkvg = torch.mm(x_ext, w_ext.t())
+            del x_ext
+
+        _COUNTS["packed_qkv_gate"] += 1
+        ctx._w_ext = w_ext
+        ctx.save_for_backward(
+            x2d, a_q, b_q, h_q, a_k, b_k, h_k, a_v, b_v, h_v, saved_xdq, saved_xdk, saved_xdv
+        )
+        ctx.meta = (
+            orig_shape,
+            k,
+            r_q,
+            r_k,
+            r_v,
+            o1,
+            o2,
+            o3,
+            o4,
+            float(s_q),
+            float(p_q),
+            seed_q,
+            float(s_k),
+            float(p_k),
+            seed_k,
+            float(s_v),
+            float(p_v),
+            seed_v,
+        )
+        qkvg_nd = qkvg.view(*orig_shape[:-1], o4)
+        return qkvg_nd[..., :o1], qkvg_nd[..., o1:o2], qkvg_nd[..., o2:o3], qkvg_nd[..., o3:o4]
+
+    @staticmethod
+    def backward(
+        ctx,
+        dq: torch.Tensor | None,
+        dk: torch.Tensor | None,
+        dv: torch.Tensor | None,
+        dg: torch.Tensor | None,
+    ):
+        (
+            x2d,
+            a_q,
+            b_q,
+            h_q,
+            a_k,
+            b_k,
+            h_k,
+            a_v,
+            b_v,
+            h_v,
+            saved_xdq,
+            saved_xdk,
+            saved_xdv,
+        ) = ctx.saved_tensors
+        w_ext = ctx._w_ext
+        (
+            orig_shape,
+            k_dim,
+            r_q,
+            r_k,
+            r_v,
+            o1,
+            o2,
+            o3,
+            o4,
+            s_q,
+            p_q,
+            seed_q,
+            s_k,
+            p_k,
+            seed_k,
+            s_v,
+            p_v,
+            seed_v,
+        ) = ctx.meta
+
+        m = x2d.shape[0]
+        needs_x = ctx.needs_input_grad[0]
+        needs_aq, needs_bq = ctx.needs_input_grad[2], ctx.needs_input_grad[3]
+        needs_ak, needs_bk = ctx.needs_input_grad[7], ctx.needs_input_grad[8]
+        needs_av, needs_bv = ctx.needs_input_grad[12], ctx.needs_input_grad[13]
+
+        if m == 0:
+            dx = torch.empty(orig_shape, device=x2d.device, dtype=x2d.dtype) if needs_x else None
+            da_q = torch.zeros_like(a_q) if needs_aq else None
+            db_q = torch.zeros_like(b_q) if needs_bq else None
+            da_k = torch.zeros_like(a_k) if needs_ak else None
+            db_k = torch.zeros_like(b_k) if needs_bk else None
+            da_v = torch.zeros_like(a_v) if needs_av else None
+            db_v = torch.zeros_like(b_v) if needs_bv else None
+            return (
+                dx, None, da_q, db_q, None, None, None, da_k, db_k, None, None, None, da_v, db_v,
+                None, None, None, None, None, None, None,
+            )
+
+        has_dq = dq is not None
+        has_dk = dk is not None
+        has_dv = dv is not None
+        no_cat = fused_lora_no_cat_bwd_enabled()
+        if no_cat:
+            dq_s = _as_mm_2d(dq, m, o1)
+            dk_s = _as_mm_2d(dk, m, o2 - o1)
+            dv_s = _as_mm_2d(dv, m, o3 - o2)
+            dg_s = _as_mm_2d(dg, m, o4 - o3)
+            dqkvg = None
+        else:
+            dq2d = dq.reshape(m, o1) if has_dq else torch.zeros((m, o1), device=x2d.device, dtype=x2d.dtype)
+            dk2d = (
+                dk.reshape(m, o2 - o1) if has_dk else torch.zeros((m, o2 - o1), device=x2d.device, dtype=x2d.dtype)
+            )
+            dv2d = (
+                dv.reshape(m, o3 - o2) if has_dv else torch.zeros((m, o3 - o2), device=x2d.device, dtype=x2d.dtype)
+            )
+            dg2d = (
+                dg.reshape(m, o4 - o3)
+                if dg is not None
+                else torch.zeros((m, o4 - o3), device=x2d.device, dtype=x2d.dtype)
+            )
+            dqkvg = torch.cat((dq2d, dk2d, dv2d, dg2d), dim=-1)
+            dq_s = dqkvg[:, :o1] if has_dq else None
+            dk_s = dqkvg[:, o1:o2] if has_dk else None
+            dv_s = dqkvg[:, o2:o3] if has_dv else None
+            dg_s = None
+
+        if needs_x:
+            wgrad_stream = _get_lora_wgrad_stream(x2d.device, m) if (needs_bq or needs_bk or needs_bv) else None
+            k_ext = k_dim + r_q + r_k + r_v
+            if wgrad_stream is not None:
+                main_stream = torch.cuda.current_stream(x2d.device)
+                ready_evt, done_evt = _next_lora_stream_events(x2d.device)
+                ready_evt.record(main_stream)
+                dx_ext = (
+                    _qkvg_base_dx_no_cat(m, k_ext, w_ext, dq_s, dk_s, dv_s, dg_s, o1, o2, o3, o4)
+                    if no_cat
+                    else torch.mm(dqkvg, w_ext)
+                )
+                with torch.cuda.stream(wgrad_stream):
+                    wgrad_stream.wait_event(ready_evt)
+                    for src_t in (dqkvg, dq_s, dk_s, dv_s, h_q, h_k, h_v):
+                        if src_t is not None:
+                            src_t.record_stream(wgrad_stream)
+                    db_q = torch.mm(dq_s.t(), h_q) if (needs_bq and dq_s is not None) else None
+                    db_k = torch.mm(dk_s.t(), h_k) if (needs_bk and dk_s is not None) else None
+                    db_v = torch.mm(dv_s.t(), h_v) if (needs_bv and dv_s is not None) else None
+                    done_evt.record(wgrad_stream)
+            else:
+                dx_ext = (
+                    _qkvg_base_dx_no_cat(m, k_ext, w_ext, dq_s, dk_s, dv_s, dg_s, o1, o2, o3, o4)
+                    if no_cat
+                    else torch.mm(dqkvg, w_ext)
+                )
+                db_q = torch.mm(dq_s.t(), h_q) if (needs_bq and dq_s is not None) else None
+                db_k = torch.mm(dk_s.t(), h_k) if (needs_bk and dk_s is not None) else None
+                db_v = torch.mm(dv_s.t(), h_v) if (needs_bv and dv_s is not None) else None
+
+            c1 = k_dim + r_q
+            c2 = c1 + r_k
+            c3 = c2 + r_v
+            d_hq = (
+                (dx_ext[:, k_dim:c1].contiguous() if (seed_q >= 0 or s_q == 1.0) else (dx_ext[:, k_dim:c1] * s_q))
+                if has_dq
+                else None
+            )
+            d_hk = (
+                (dx_ext[:, c1:c2].contiguous() if (seed_k >= 0 or s_k == 1.0) else (dx_ext[:, c1:c2] * s_k))
+                if has_dk
+                else None
+            )
+            d_hv = (
+                (dx_ext[:, c2:c3].contiguous() if (seed_v >= 0 or s_v == 1.0) else (dx_ext[:, c2:c3] * s_v))
+                if has_dv
+                else None
+            )
+
+            da_q = torch.mm(d_hq.t(), saved_xdq) if (needs_aq and d_hq is not None and saved_xdq is not None) else None
+            da_k = torch.mm(d_hk.t(), saved_xdk) if (needs_ak and d_hk is not None and saved_xdk is not None) else None
+            da_v = torch.mm(d_hv.t(), saved_xdv) if (needs_av and d_hv is not None and saved_xdv is not None) else None
+            need_recomp_q = needs_aq and d_hq is not None and da_q is None
+            need_recomp_k = needs_ak and d_hk is not None and da_k is None
+            need_recomp_v = needs_av and d_hv is not None and da_v is None
+            if need_recomp_q and need_recomp_k and need_recomp_v and seed_q >= 0 and seed_k >= 0 and seed_v >= 0:
+                x_dq, x_dk, x_dv = _philox_dropout_3x(x2d, p_q, seed_q, p_k, seed_k, p_v, seed_v, s_q, s_k, s_v)
+                da_q = torch.mm(d_hq.t(), x_dq)
+                del x_dq
+                da_k = torch.mm(d_hk.t(), x_dk)
+                del x_dk
+                da_v = torch.mm(d_hv.t(), x_dv)
+                del x_dv
+            else:
+                if need_recomp_q:
+                    x_dq = _philox_dropout(x2d, p_q, seed_q, scale=s_q) if seed_q >= 0 else x2d
+                    da_q = torch.mm(d_hq.t(), x_dq)
+                    if seed_q >= 0:
+                        del x_dq
+                if need_recomp_k:
+                    x_dk = _philox_dropout(x2d, p_k, seed_k, scale=s_k) if seed_k >= 0 else x2d
+                    da_k = torch.mm(d_hk.t(), x_dk)
+                    if seed_k >= 0:
+                        del x_dk
+                if need_recomp_v:
+                    x_dv = _philox_dropout(x2d, p_v, seed_v, scale=s_v) if seed_v >= 0 else x2d
+                    da_v = torch.mm(d_hv.t(), x_dv)
+                    if seed_v >= 0:
+                        del x_dv
+
+            if d_hq is not None and d_hk is not None and d_hv is not None:
+                if seed_q >= 0 or seed_k >= 0 or seed_v >= 0:
+                    d_drop_q = torch.mm(d_hq, a_q)
+                    d_drop_k = torch.mm(d_hk, a_k)
+                    d_drop_v = torch.mm(d_hv, a_v)
+                    dx2d = _philox_triple_dropout_bwd_add_out(
+                        dx_ext[:, :k_dim],
+                        d_drop_q,
+                        p_q,
+                        seed_q,
+                        d_drop_k,
+                        p_k,
+                        seed_k,
+                        d_drop_v,
+                        p_v,
+                        seed_v,
+                        s_q,
+                        s_k,
+                        s_v,
+                    )
+                    del d_drop_q, d_drop_k, d_drop_v, dx_ext
+                else:
+                    dx2d = dx_ext[:, :k_dim].contiguous()
+                    del dx_ext
+                    dx2d.addmm_(d_hq, a_q, beta=1.0, alpha=1.0)
+                    dx2d.addmm_(d_hk, a_k, beta=1.0, alpha=1.0)
+                    dx2d.addmm_(d_hv, a_v, beta=1.0, alpha=1.0)
+            else:
+                dx2d = dx_ext[:, :k_dim].contiguous()
+                del dx_ext
+                for dh_b, a_b, p_b, seed_b, s_b in (
+                    (d_hq, a_q, p_q, seed_q, s_q),
+                    (d_hk, a_k, p_k, seed_k, s_k),
+                    (d_hv, a_v, p_v, seed_v, s_v),
+                ):
+                    if dh_b is None:
+                        continue
+                    if seed_b >= 0:
+                        d_drop = torch.mm(dh_b, a_b)
+                        _philox_dropout_bwd_add_inplace(dx2d, d_drop, p_b, seed_b, scale=s_b)
+                        del d_drop
+                    else:
+                        dx2d.addmm_(dh_b, a_b, beta=1.0, alpha=1.0)
+            dx = dx2d.view(orig_shape)
+
+            if wgrad_stream is not None:
+                main_stream.wait_event(done_evt)
+                for t in (db_q, db_k, db_v):
+                    if t is not None:
+                        t.record_stream(main_stream)
+                _COUNTS["wgrad_stream_overlaps"] += 1
+            return (
+                dx, None, da_q, db_q, None, None, None, da_k, db_k, None, None, None, da_v, db_v,
+                None, None, None, None, None, None, None,
+            )
+
+        db_q = torch.mm(dq_s.t(), h_q) if (needs_bq and dq_s is not None) else None
+        db_k = torch.mm(dk_s.t(), h_k) if (needs_bk and dk_s is not None) else None
+        db_v = torch.mm(dv_s.t(), h_v) if (needs_bv and dv_s is not None) else None
+        d_hq = (
+            (torch.mm(dq_s, b_q) if (seed_q >= 0 or s_q == 1.0) else torch.mm(dq_s, b_q).mul_(s_q))
+            if (needs_aq and dq_s is not None)
+            else None
+        )
+        d_hk = (
+            (torch.mm(dk_s, b_k) if (seed_k >= 0 or s_k == 1.0) else torch.mm(dk_s, b_k).mul_(s_k))
+            if (needs_ak and dk_s is not None)
+            else None
+        )
+        d_hv = (
+            (torch.mm(dv_s, b_v) if (seed_v >= 0 or s_v == 1.0) else torch.mm(dv_s, b_v).mul_(s_v))
+            if (needs_av and dv_s is not None)
+            else None
+        )
+        da_q = torch.mm(d_hq.t(), saved_xdq) if (needs_aq and d_hq is not None and saved_xdq is not None) else None
+        da_k = torch.mm(d_hk.t(), saved_xdk) if (needs_ak and d_hk is not None and saved_xdk is not None) else None
+        da_v = torch.mm(d_hv.t(), saved_xdv) if (needs_av and d_hv is not None and saved_xdv is not None) else None
+        need_recomp_q = needs_aq and d_hq is not None and da_q is None
+        need_recomp_k = needs_ak and d_hk is not None and da_k is None
+        need_recomp_v = needs_av and d_hv is not None and da_v is None
+        if need_recomp_q and need_recomp_k and need_recomp_v and seed_q >= 0 and seed_k >= 0 and seed_v >= 0:
+            x_dq, x_dk, x_dv = _philox_dropout_3x(x2d, p_q, seed_q, p_k, seed_k, p_v, seed_v, s_q, s_k, s_v)
+            da_q = torch.mm(d_hq.t(), x_dq)
+            del x_dq
+            da_k = torch.mm(d_hk.t(), x_dk)
+            del x_dk
+            da_v = torch.mm(d_hv.t(), x_dv)
+            del x_dv
+        else:
+            if need_recomp_q:
+                x_dq = _philox_dropout(x2d, p_q, seed_q, scale=s_q) if seed_q >= 0 else x2d
+                da_q = torch.mm(d_hq.t(), x_dq)
+                if seed_q >= 0:
+                    del x_dq
+            if need_recomp_k:
+                x_dk = _philox_dropout(x2d, p_k, seed_k, scale=s_k) if seed_k >= 0 else x2d
+                da_k = torch.mm(d_hk.t(), x_dk)
+                if seed_k >= 0:
+                    del x_dk
+            if need_recomp_v:
+                x_dv = _philox_dropout(x2d, p_v, seed_v, scale=s_v) if seed_v >= 0 else x2d
+                da_v = torch.mm(d_hv.t(), x_dv)
+                if seed_v >= 0:
+                    del x_dv
+        return (
+            None, None, da_q, db_q, None, None, None, da_k, db_k, None, None, None, da_v, db_v,
+            None, None, None, None, None, None, None,
+        )
+
+
 def fused_packed_qkv_gate_lora(
     attn: nn.Module, x: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
@@ -3734,7 +5153,7 @@ def fused_packed_qkv_gate_lora(
         _HAS_TRITON
         and fused_lora_enabled()
         and env_flag("HALO_MUSE_GLIMMER_PACKED_LORA", True)
-        and x.is_cuda
+        and _is_fused_lora_device_ok(x)
         and torch.is_grad_enabled()
         and not isinstance(x, DTensor)
     ):
@@ -3750,7 +5169,7 @@ def fused_packed_qkv_gate_lora(
     w_gate = gate_proj.weight
     if (
         w_gate.ndim != 2
-        or not w_gate.is_cuda
+        or not _is_fused_lora_device_ok(w_gate)
         or w_gate.requires_grad
         or isinstance(w_gate, DTensor)
         or w_gate.is_meta
@@ -3773,7 +5192,46 @@ def fused_packed_qkv_gate_lora(
         if w.dtype != x.dtype or w.device != x.device or w.shape[1] != x.shape[-1]:
             return None
 
-    packed_res = _get_or_pack_weights(attn, "_halo_packed_qkv_gate", (w_q, w_k, w_v, w_gate))
+    if fused_lora_kconcat_enabled() and not fused_lora_matmul_enabled():
+        kc = _get_or_build_kconcat_weights(
+            attn,
+            "_halo_kconcat_qkv_gate",
+            (w_q, w_k, w_v, w_gate),
+            ((0, b_q), (1, b_k), (2, b_v)),
+            stale_pack_attr="_halo_packed_qkv_gate",
+        )
+        if kc is not None:
+            w_ext, offsets, _r_offsets = kc
+            return _FusedPackedQKVGateLoRAKConcatFn.apply(
+                x,
+                w_ext,
+                a_q,
+                b_q,
+                s_q,
+                p_q,
+                tr_q,
+                a_k,
+                b_k,
+                s_k,
+                p_k,
+                tr_k,
+                a_v,
+                b_v,
+                s_v,
+                p_v,
+                tr_v,
+                offsets[1],
+                offsets[2],
+                offsets[3],
+                offsets[4],
+            )
+
+    packed_res = _get_or_pack_weights(
+        attn,
+        "_halo_packed_qkv_gate",
+        (w_q, w_k, w_v, w_gate),
+        stale_kconcat_attr="_halo_kconcat_qkv_gate",
+    )
     if packed_res is None:
         return None
     w_packed, offsets = packed_res
@@ -3832,26 +5290,17 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
             swiglu_out = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
             x_drop = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
             inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
-            _mg_swiglu_packed_philox_fwd_kernel[
-                (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
-            ](
+            _swiglu_packed_philox_fwd(
                 gu2d,
                 swiglu_out,
                 x_drop,
-                gu2d.stride(0),
-                swiglu_out.stride(0),
                 inter,
                 n_rows,
-                _prob_to_u32(dropout_p),
+                dropout_p,
                 inv_keep_scaled,
-                int(seed),
-                BLOCK=_SWIGLU_BLOCK,
-                QUARTER=_SWIGLU_QUARTER,
-                ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
-                N_ROUNDS=_PHILOX_ROUNDS,
-                WRITE_Y=True,
-                WRITE_XDROP=True,
-                num_warps=_SWIGLU_NUM_WARPS,
+                seed,
+                write_y=True,
+                write_xdrop=True,
             )
             fwd_stream = _get_lora_fwd_stream(gu2d.device, n_rows)
             if fwd_stream is not None:
@@ -3890,26 +5339,17 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
                 y2d.addmm_(h, b_down.t(), beta=1.0, alpha=1.0)
         else:
             swiglu_out = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
-            _mg_swiglu_packed_philox_fwd_kernel[
-                (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
-            ](
+            _swiglu_packed_philox_fwd(
                 gu2d,
                 swiglu_out,
                 swiglu_out,
-                gu2d.stride(0),
-                swiglu_out.stride(0),
                 inter,
                 n_rows,
-                0,
+                0.0,
                 1.0,
                 0,
-                BLOCK=_SWIGLU_BLOCK,
-                QUARTER=_SWIGLU_QUARTER,
-                ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
-                N_ROUNDS=_PHILOX_ROUNDS,
-                WRITE_Y=True,
-                WRITE_XDROP=False,
-                num_warps=_SWIGLU_NUM_WARPS,
+                write_y=True,
+                write_xdrop=False,
             )
             fwd_stream = _get_lora_fwd_stream(gu2d.device, n_rows)
             if fwd_stream is not None:
@@ -3935,13 +5375,15 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
                 y2d.addmm_(h, b_down.t(), beta=1.0, alpha=scaling)
 
         _COUNTS["swiglu_down_lora"] += 1
-        ctx.save_for_backward(gu2d, w_down, a_down, b_down, h, saved_x_drop)
+        ctx._w_down = w_down
+        ctx.save_for_backward(gu2d, a_down, b_down, h, saved_x_drop)
         ctx.meta = (orig_shape, inter, n_out, float(scaling), float(dropout_p), seed)
         return y2d.view(*orig_shape[:-1], n_out)
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
-        gu2d, w_down, a_down, b_down, h, saved_x_drop = ctx.saved_tensors
+        gu2d, a_down, b_down, h, saved_x_drop = ctx.saved_tensors
+        w_down = ctx._w_down
         orig_shape, inter, n_out, scaling, dropout_p, seed = ctx.meta
         dy2d = dy.reshape(-1, n_out)
         if dy2d.stride(1) != 1:
@@ -3989,52 +5431,34 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
                         gu2d.record_stream(wgrad_stream)
                         x_drop = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
                         inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
-                        _mg_swiglu_packed_philox_fwd_kernel[
-                            (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
-                        ](
+                        _swiglu_packed_philox_fwd(
                             gu2d,
                             x_drop,
                             x_drop,
-                            gu2d.stride(0),
-                            x_drop.stride(0),
                             inter,
                             n_rows,
-                            _prob_to_u32(dropout_p),
+                            dropout_p,
                             inv_keep_scaled,
-                            int(seed),
-                            BLOCK=_SWIGLU_BLOCK,
-                            QUARTER=_SWIGLU_QUARTER,
-                            ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
-                            N_ROUNDS=_PHILOX_ROUNDS,
-                            WRITE_Y=False,
-                            WRITE_XDROP=True,
-                            num_warps=_SWIGLU_NUM_WARPS,
+                            seed,
+                            write_y=False,
+                            write_xdrop=True,
                         )
                         da = torch.mm(dh.t(), x_drop)
                         del x_drop
                     else:
                         gu2d.record_stream(wgrad_stream)
                         swiglu_recomp = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
-                        _mg_swiglu_packed_philox_fwd_kernel[
-                            (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
-                        ](
+                        _swiglu_packed_philox_fwd(
                             gu2d,
                             swiglu_recomp,
                             swiglu_recomp,
-                            gu2d.stride(0),
-                            swiglu_recomp.stride(0),
                             inter,
                             n_rows,
-                            0,
+                            0.0,
                             1.0,
                             0,
-                            BLOCK=_SWIGLU_BLOCK,
-                            QUARTER=_SWIGLU_QUARTER,
-                            ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
-                            N_ROUNDS=_PHILOX_ROUNDS,
-                            WRITE_Y=True,
-                            WRITE_XDROP=False,
-                            num_warps=_SWIGLU_NUM_WARPS,
+                            write_y=True,
+                            write_xdrop=False,
                         )
                         da = torch.mm(dh.t(), swiglu_recomp)
                         del swiglu_recomp
@@ -4057,53 +5481,34 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
             _COUNTS["wgrad_stream_overlaps"] += 1
 
             dgu2d = torch.empty((n_rows, 2 * inter), device=gu2d.device, dtype=gu2d.dtype)
-            grid = (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
             if seed >= 0:
                 inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
-                _mg_swiglu_packed_philox_bwd_kernel[grid](
+                _swiglu_packed_philox_bwd(
                     gu2d,
                     d_swiglu,
                     d_drop,
                     dgu2d,
-                    gu2d.stride(0),
-                    d_swiglu.stride(0),
-                    d_drop.stride(0),
-                    dgu2d.stride(0),
                     inter,
                     n_rows,
-                    _prob_to_u32(dropout_p),
+                    dropout_p,
                     inv_keep_scaled,
-                    int(seed),
-                    BLOCK=_SWIGLU_BLOCK,
-                    QUARTER=_SWIGLU_QUARTER,
-                    ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
-                    N_ROUNDS=_PHILOX_ROUNDS,
-                    HAS_DROP=True,
-                    num_warps=_SWIGLU_NUM_WARPS,
+                    seed,
+                    has_drop=True,
                 )
                 del d_drop
             else:
                 d_swiglu.addmm_(dh, a_down, beta=1.0, alpha=1.0)
-                _mg_swiglu_packed_philox_bwd_kernel[grid](
+                _swiglu_packed_philox_bwd(
                     gu2d,
                     d_swiglu,
                     d_swiglu,
                     dgu2d,
-                    gu2d.stride(0),
-                    d_swiglu.stride(0),
-                    d_swiglu.stride(0),
-                    dgu2d.stride(0),
                     inter,
                     n_rows,
-                    0,
+                    0.0,
                     1.0,
                     0,
-                    BLOCK=_SWIGLU_BLOCK,
-                    QUARTER=_SWIGLU_QUARTER,
-                    ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
-                    N_ROUNDS=_PHILOX_ROUNDS,
-                    HAS_DROP=False,
-                    num_warps=_SWIGLU_NUM_WARPS,
+                    has_drop=False,
                 )
             del d_swiglu
             dgu = dgu2d.view(orig_shape)
@@ -4123,51 +5528,33 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
             elif seed >= 0:
                 x_drop = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
                 inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
-                _mg_swiglu_packed_philox_fwd_kernel[
-                    (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
-                ](
+                _swiglu_packed_philox_fwd(
                     gu2d,
                     x_drop,
                     x_drop,
-                    gu2d.stride(0),
-                    x_drop.stride(0),
                     inter,
                     n_rows,
-                    _prob_to_u32(dropout_p),
+                    dropout_p,
                     inv_keep_scaled,
-                    int(seed),
-                    BLOCK=_SWIGLU_BLOCK,
-                    QUARTER=_SWIGLU_QUARTER,
-                    ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
-                    N_ROUNDS=_PHILOX_ROUNDS,
-                    WRITE_Y=False,
-                    WRITE_XDROP=True,
-                    num_warps=_SWIGLU_NUM_WARPS,
+                    seed,
+                    write_y=False,
+                    write_xdrop=True,
                 )
                 da = torch.mm(dh.t(), x_drop)
                 del x_drop
             else:
                 swiglu_recomp = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
-                _mg_swiglu_packed_philox_fwd_kernel[
-                    (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
-                ](
+                _swiglu_packed_philox_fwd(
                     gu2d,
                     swiglu_recomp,
                     swiglu_recomp,
-                    gu2d.stride(0),
-                    swiglu_recomp.stride(0),
                     inter,
                     n_rows,
-                    0,
+                    0.0,
                     1.0,
                     0,
-                    BLOCK=_SWIGLU_BLOCK,
-                    QUARTER=_SWIGLU_QUARTER,
-                    ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
-                    N_ROUNDS=_PHILOX_ROUNDS,
-                    WRITE_Y=True,
-                    WRITE_XDROP=False,
-                    num_warps=_SWIGLU_NUM_WARPS,
+                    write_y=True,
+                    write_xdrop=False,
                 )
                 da = torch.mm(dh.t(), swiglu_recomp)
                 del swiglu_recomp
@@ -4181,61 +5568,288 @@ class _FusedSwiGLUDownLoRAFn(torch.autograd.Function):
                 if d_swiglu.stride(1) != 1:
                     d_swiglu = d_swiglu.contiguous()
                 dgu2d = torch.empty((n_rows, 2 * inter), device=gu2d.device, dtype=gu2d.dtype)
-                grid = (triton.cdiv(n_rows, _SWIGLU_ROWS_PER_PROGRAM), triton.cdiv(inter, _SWIGLU_BLOCK))
                 if seed >= 0:
                     d_drop = torch.mm(dh, a_down)
                     if d_drop.stride(1) != 1:
                         d_drop = d_drop.contiguous()
                     inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
-                    _mg_swiglu_packed_philox_bwd_kernel[grid](
+                    _swiglu_packed_philox_bwd(
                         gu2d,
                         d_swiglu,
                         d_drop,
                         dgu2d,
-                        gu2d.stride(0),
-                        d_swiglu.stride(0),
-                        d_drop.stride(0),
-                        dgu2d.stride(0),
                         inter,
                         n_rows,
-                        _prob_to_u32(dropout_p),
+                        dropout_p,
                         inv_keep_scaled,
-                        int(seed),
-                        BLOCK=_SWIGLU_BLOCK,
-                        QUARTER=_SWIGLU_QUARTER,
-                        ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
-                        N_ROUNDS=_PHILOX_ROUNDS,
-                        HAS_DROP=True,
-                        num_warps=_SWIGLU_NUM_WARPS,
+                        seed,
+                        has_drop=True,
                     )
                     del d_drop
                 else:
                     d_swiglu.addmm_(dh, a_down, beta=1.0, alpha=1.0)
-                    _mg_swiglu_packed_philox_bwd_kernel[grid](
+                    _swiglu_packed_philox_bwd(
                         gu2d,
                         d_swiglu,
                         d_swiglu,
                         dgu2d,
-                        gu2d.stride(0),
-                        d_swiglu.stride(0),
-                        d_swiglu.stride(0),
-                        dgu2d.stride(0),
                         inter,
                         n_rows,
-                        0,
+                        0.0,
                         1.0,
                         0,
-                        BLOCK=_SWIGLU_BLOCK,
-                        QUARTER=_SWIGLU_QUARTER,
-                        ROWS_PER_PROGRAM=_SWIGLU_ROWS_PER_PROGRAM,
-                        N_ROUNDS=_PHILOX_ROUNDS,
-                        HAS_DROP=False,
-                        num_warps=_SWIGLU_NUM_WARPS,
+                        has_drop=False,
                     )
                 del d_swiglu
                 dgu = dgu2d.view(orig_shape)
 
         return dgu, None, da, db, None, None, None
+
+
+class _FusedSwiGLUDownLoRAKConcatFn(torch.autograd.Function):
+    """Exact BF16 MemOpt SwiGLU + ``down_proj`` LoRA-B K-concatenation with zero ``swiglu_out`` copy."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        gate_up: torch.Tensor,
+        w_ext: torch.Tensor,
+        a_down: torch.Tensor,
+        b_down: torch.Tensor,
+        scaling: float,
+        dropout_p: float,
+        training: bool,
+    ) -> torch.Tensor:
+        orig_shape = gate_up.shape
+        two_inter = orig_shape[-1]
+        inter = two_inter // 2
+        n_out = w_ext.shape[0]
+        r = a_down.shape[0]
+        gu2d = gate_up.reshape(-1, two_inter)
+        if gu2d.stride(1) != 1:
+            gu2d = gu2d.contiguous()
+        n_rows = gu2d.shape[0]
+
+        seed = _next_philox_seed() if (training and dropout_p > 0.0) else -1
+        saved_x_drop: torch.Tensor | None = None
+        if n_rows == 0:
+            y2d = torch.empty((0, n_out), device=gu2d.device, dtype=gu2d.dtype)
+            h = torch.empty((0, r), device=gu2d.device, dtype=gu2d.dtype)
+        else:
+            # Write swiglu_out directly into x_ext[:, :inter] to avoid an extra [N, inter] copy.
+            x_ext = torch.empty((n_rows, inter + r), device=gu2d.device, dtype=gu2d.dtype)
+            swiglu_view = x_ext[:, :inter]
+            if seed >= 0:
+                x_drop = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
+                inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
+                _swiglu_packed_philox_fwd(
+                    gu2d,
+                    swiglu_view,
+                    x_drop,
+                    inter,
+                    n_rows,
+                    dropout_p,
+                    inv_keep_scaled,
+                    seed,
+                    write_y=True,
+                    write_xdrop=True,
+                )
+                h = torch.mm(x_drop, a_down.t())
+                if _should_save_xdrop():
+                    saved_x_drop = x_drop
+                    _COUNTS["xdrop_saved"] += 1
+                else:
+                    del x_drop
+            else:
+                _swiglu_packed_philox_fwd(
+                    gu2d,
+                    swiglu_view,
+                    swiglu_view,
+                    inter,
+                    n_rows,
+                    0.0,
+                    1.0,
+                    0,
+                    write_y=True,
+                    write_xdrop=False,
+                )
+                h = torch.mm(swiglu_view, a_down.t())
+                if scaling != 1.0:
+                    h.mul_(scaling)
+            # Keep h as its own tiny [N, r] tensor so del x_ext frees [N, inter + r] immediately.
+            x_ext[:, inter:].copy_(h)
+            y2d = torch.mm(x_ext, w_ext.t())
+            del x_ext
+
+        _COUNTS["swiglu_down_lora"] += 1
+        ctx._w_ext = w_ext
+        ctx.save_for_backward(gu2d, a_down, b_down, h, saved_x_drop)
+        ctx.meta = (orig_shape, inter, n_out, r, float(scaling), float(dropout_p), seed)
+        return y2d.view(*orig_shape[:-1], n_out)
+
+    @staticmethod
+    def backward(ctx, dy: torch.Tensor):
+        gu2d, a_down, b_down, h, saved_x_drop = ctx.saved_tensors
+        w_ext = ctx._w_ext
+        orig_shape, inter, n_out, _r, scaling, dropout_p, seed = ctx.meta
+        dy2d = dy.reshape(-1, n_out)
+        if dy2d.stride(1) != 1:
+            dy2d = dy2d.contiguous()
+        n_rows = gu2d.shape[0]
+
+        needs_gu = ctx.needs_input_grad[0]
+        needs_a = ctx.needs_input_grad[2]
+        needs_b = ctx.needs_input_grad[3]
+
+        if n_rows == 0:
+            dgu = torch.empty(orig_shape, device=gu2d.device, dtype=gu2d.dtype) if needs_gu else None
+            da = torch.zeros_like(a_down) if needs_a else None
+            db = torch.zeros_like(b_down) if needs_b else None
+            return dgu, None, da, db, None, None, None
+
+        if needs_gu:
+            wgrad_stream = _get_lora_wgrad_stream(dy2d.device, n_rows) if needs_b else None
+            if wgrad_stream is not None:
+                main_stream = torch.cuda.current_stream(dy2d.device)
+                ready_evt, done_evt = _next_lora_stream_events(dy2d.device)
+                ready_evt.record(main_stream)
+                dx_ext = torch.mm(dy2d, w_ext)
+                with torch.cuda.stream(wgrad_stream):
+                    wgrad_stream.wait_event(ready_evt)
+                    dy2d.record_stream(wgrad_stream)
+                    h.record_stream(wgrad_stream)
+                    db = torch.mm(dy2d.t(), h)
+                    done_evt.record(wgrad_stream)
+            else:
+                dx_ext = torch.mm(dy2d, w_ext)
+                db = torch.mm(dy2d.t(), h) if needs_b else None
+
+            dh_raw = dx_ext[:, inter:]
+            dh = dh_raw.contiguous() if (seed >= 0 or scaling == 1.0) else (dh_raw * scaling)
+
+            da = None
+            if needs_a:
+                if saved_x_drop is not None:
+                    da = torch.mm(dh.t(), saved_x_drop)
+                elif seed >= 0:
+                    x_drop = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
+                    inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
+                    _swiglu_packed_philox_fwd(
+                        gu2d,
+                        x_drop,
+                        x_drop,
+                        inter,
+                        n_rows,
+                        dropout_p,
+                        inv_keep_scaled,
+                        seed,
+                        write_y=False,
+                        write_xdrop=True,
+                    )
+                    da = torch.mm(dh.t(), x_drop)
+                    del x_drop
+                else:
+                    swiglu_recomp = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
+                    _swiglu_packed_philox_fwd(
+                        gu2d,
+                        swiglu_recomp,
+                        swiglu_recomp,
+                        inter,
+                        n_rows,
+                        0.0,
+                        1.0,
+                        0,
+                        write_y=True,
+                        write_xdrop=False,
+                    )
+                    da = torch.mm(dh.t(), swiglu_recomp)
+                    del swiglu_recomp
+
+            d_swiglu = dx_ext[:, :inter]
+            dgu2d = torch.empty((n_rows, 2 * inter), device=gu2d.device, dtype=gu2d.dtype)
+            if seed >= 0:
+                d_drop = torch.mm(dh, a_down)
+                if d_drop.stride(1) != 1:
+                    d_drop = d_drop.contiguous()
+                inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
+                _swiglu_packed_philox_bwd(
+                    gu2d,
+                    d_swiglu,
+                    d_drop,
+                    dgu2d,
+                    inter,
+                    n_rows,
+                    dropout_p,
+                    inv_keep_scaled,
+                    seed,
+                    has_drop=True,
+                )
+                del d_drop, dx_ext
+            else:
+                d_swiglu.addmm_(dh, a_down, beta=1.0, alpha=1.0)
+                _swiglu_packed_philox_bwd(
+                    gu2d,
+                    d_swiglu,
+                    d_swiglu,
+                    dgu2d,
+                    inter,
+                    n_rows,
+                    0.0,
+                    1.0,
+                    0,
+                    has_drop=False,
+                )
+                del dx_ext
+            dgu = dgu2d.view(orig_shape)
+
+            if wgrad_stream is not None:
+                main_stream.wait_event(done_evt)
+                db.record_stream(main_stream)
+                _COUNTS["wgrad_stream_overlaps"] += 1
+            return dgu, None, da, db, None, None, None
+
+        db = torch.mm(dy2d.t(), h) if needs_b else None
+        da = None
+        if needs_a:
+            dh = torch.mm(dy2d, b_down)
+            if seed < 0 and scaling != 1.0:
+                dh.mul_(scaling)
+            if saved_x_drop is not None:
+                da = torch.mm(dh.t(), saved_x_drop)
+            elif seed >= 0:
+                x_drop = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
+                inv_keep_scaled = float(scaling) / (1.0 - float(dropout_p))
+                _swiglu_packed_philox_fwd(
+                    gu2d,
+                    x_drop,
+                    x_drop,
+                    inter,
+                    n_rows,
+                    dropout_p,
+                    inv_keep_scaled,
+                    seed,
+                    write_y=False,
+                    write_xdrop=True,
+                )
+                da = torch.mm(dh.t(), x_drop)
+                del x_drop
+            else:
+                swiglu_recomp = torch.empty((n_rows, inter), device=gu2d.device, dtype=gu2d.dtype)
+                _swiglu_packed_philox_fwd(
+                    gu2d,
+                    swiglu_recomp,
+                    swiglu_recomp,
+                    inter,
+                    n_rows,
+                    0.0,
+                    1.0,
+                    0,
+                    write_y=True,
+                    write_xdrop=False,
+                )
+                da = torch.mm(dh.t(), swiglu_recomp)
+                del swiglu_recomp
+        return None, None, da, db, None, None, None
 
 
 def fused_swiglu_down_lora(down_proj: nn.Module, gate_up: torch.Tensor) -> torch.Tensor | None:
@@ -4244,7 +5858,7 @@ def fused_swiglu_down_lora(down_proj: nn.Module, gate_up: torch.Tensor) -> torch
         _HAS_TRITON
         and fused_lora_enabled()
         and muse_glimmer_memopt_swiglu_enabled()
-        and gate_up.is_cuda
+        and _is_fused_lora_device_ok(gate_up)
         and torch.is_grad_enabled()
         and not isinstance(gate_up, DTensor)
         and gate_up.ndim >= 2
@@ -4261,4 +5875,9 @@ def fused_swiglu_down_lora(down_proj: nn.Module, gate_up: torch.Tensor) -> torch
     w, a, b, scaling, dropout_p, training = extracted
     if gate_up.dtype != w.dtype or gate_up.device != w.device or inter != w.shape[1]:
         return None
+    if fused_lora_kconcat_enabled() and not fused_lora_matmul_enabled():
+        kc = _get_or_build_kconcat_weights(down_proj, "_halo_kconcat_linear", (w,), ((0, b),))
+        if kc is not None:
+            w_ext, _offsets, _r_offsets = kc
+            return _FusedSwiGLUDownLoRAKConcatFn.apply(gate_up, w_ext, a, b, scaling, dropout_p, training)
     return _FusedSwiGLUDownLoRAFn.apply(gate_up, w, a, b, scaling, dropout_p, training)

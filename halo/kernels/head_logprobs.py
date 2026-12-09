@@ -7,12 +7,35 @@ from dataclasses import dataclass
 
 import torch
 
+from halo.env import env_flag, env_non_negative_int
 from halo.kernels.fp32_matmul import gemm_dtype, mm_fp32
 
 # The working set is a few [seq, vocab] fp32 tiles (4096 × 16384 × 4 B = 256 MiB each); tiles sized well below this
 # leave the sweep launch-bound on large-vocabulary models.
 SEQ_TILE = 4096
 VOCAB_TILE = 16384
+_DEFAULT_VOCAB_TILE = VOCAB_TILE
+_LARGE_CUDA_VOCAB_TILE = 65536
+_LARGE_CUDA_MAX_ROWS = 8192
+_LARGE_CUDA_MIN_MEMORY_BYTES = 80 * 1024**3
+
+
+def _resolve_vocab_tile(device: torch.device, n_rows: int) -> int:
+    """Resolve the vocab tile width for ``(device, n_rows)``:
+    - Explicit ``HALO_HEAD_LOGPROBS_VOCAB_TILE`` (> 0) always wins.
+    - A monkeypatched ``VOCAB_TILE != 16384`` is honored (preserves tile-count unit tests).
+    - Auto mode on >=80 GiB CUDA with ``n_rows <= 8192`` uses 65536 (2 tiles for V=131,072 instead of 8).
+    - Otherwise falls back to ``VOCAB_TILE`` (16384)."""
+    env_tile = env_non_negative_int("HALO_HEAD_LOGPROBS_VOCAB_TILE", 0)
+    if env_tile > 0:
+        return env_tile
+    if VOCAB_TILE != _DEFAULT_VOCAB_TILE:
+        return VOCAB_TILE
+    if device.type == "cuda" and n_rows <= _LARGE_CUDA_MAX_ROWS and torch.cuda.is_available():
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        if torch.cuda.get_device_properties(dev_idx).total_memory >= _LARGE_CUDA_MIN_MEMORY_BYTES:
+            return _LARGE_CUDA_VOCAB_TILE
+    return VOCAB_TILE
 
 # A CPU compile costs seconds per graph on a path only tests take, so there the same functions run eagerly.
 _COMPILED_DEVICE_TYPES = frozenset({"cuda"})
@@ -163,7 +186,18 @@ def _autocast_off(device: torch.device):
 
 
 def _online_softmax_tile(
-    hidden_chunk, weight, targets_chunk, bias, inv_t, logit_scale, softcap, compute_entropy, low_rank, factors
+    hidden_chunk,
+    weight,
+    targets_chunk,
+    bias,
+    inv_t,
+    logit_scale,
+    softcap,
+    compute_entropy,
+    low_rank,
+    factors,
+    *,
+    vocab_tile: int = VOCAB_TILE,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """One sequence tile swept over every vocab tile: ``(target logit, log Z, entropy or None)``."""
     device = hidden_chunk.device
@@ -173,8 +207,8 @@ def _online_softmax_tile(
     sum_exp_z = torch.zeros((n_chunk,), device=device, dtype=torch.float32) if compute_entropy else None
     target_logit = torch.zeros(targets_chunk.shape, device=device, dtype=torch.float32)
 
-    for vocab_start in range(0, weight.shape[0], VOCAB_TILE):
-        vocab_end = min(vocab_start + VOCAB_TILE, weight.shape[0])
+    for vocab_start in range(0, weight.shape[0], vocab_tile):
+        vocab_end = min(vocab_start + vocab_tile, weight.shape[0])
         weight_chunk = weight[vocab_start:vocab_end].to(hidden_chunk.dtype)
         raw = _tile_raw(hidden_chunk, weight_chunk, low_rank, factors, vocab_start, vocab_end)
         forward_tile, _ = _tile_functions(raw)
@@ -201,6 +235,7 @@ def _logprobs_forward(
     hidden, weight, targets, bias, temperature, logit_scale, softcap, compute_entropy, low_rank
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     n_rows = hidden.shape[0]
+    vocab_tile = _resolve_vocab_tile(hidden.device, n_rows)
     inv_t = 1.0 / temperature
     bias = _tile_bias(bias)
     logprobs = torch.empty(targets.shape, device=hidden.device, dtype=torch.float32)
@@ -220,6 +255,7 @@ def _logprobs_forward(
             compute_entropy,
             low_rank,
             _low_rank_factors(low_rank, seq_start, seq_end),
+            vocab_tile=vocab_tile,
         )
         log_z[seq_start:seq_end] = log_z_chunk
         logprobs[seq_start:seq_end] = target_logit - (log_z_chunk if targets.dim() == 1 else log_z_chunk.unsqueeze(-1))
@@ -240,11 +276,26 @@ def _logprobs_backward(
     bias = _tile_bias(bias)
     n_rows, _ = hidden.shape
     vocab_size = weight.shape[0]
+    vocab_tile = _resolve_vocab_tile(hidden.device, n_rows)
     grad_dtype = gemm_dtype(hidden)
     needs_hidden, needs_weight, needs_bias, needs_low_rank = needs_grad
 
+    use_direct_bf16_dw = (
+        needs_weight
+        and not low_rank
+        and weight.dtype == torch.bfloat16
+        and n_rows > 0
+        and vocab_size > 0
+        and env_flag("HALO_HEAD_LOGPROBS_BF16_DW", True)
+    )
+
     grad_hidden = torch.zeros(hidden.shape, device=hidden.device, dtype=torch.float32) if needs_hidden else None
-    grad_weight = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32) if needs_weight else None
+    if not needs_weight:
+        grad_weight = None
+    elif use_direct_bf16_dw:
+        grad_weight = torch.empty(weight.shape, device=weight.device, dtype=weight.dtype)
+    else:
+        grad_weight = torch.zeros(weight.shape, device=weight.device, dtype=torch.float32)
     grad_bias = (
         torch.zeros((vocab_size,), device=weight.device, dtype=torch.float32)
         if bias is not None and needs_bias
@@ -259,6 +310,54 @@ def _logprobs_backward(
     ]
     grad_logprobs = grad_logprobs.to(torch.float32)
 
+    if use_direct_bf16_dw and n_rows > SEQ_TILE:
+        # Vocab-outer loop accumulates each vocab tile in a single tile-sized FP32 buffer across sequence chunks, then
+        # writes BF16 once into ``grad_weight[vocab_start:vocab_end]`` — full FP32 accumulation precision without
+        # allocating or zero-filling a full-vocab FP32 ``[V, H]`` buffer.
+        seq_chunks = [
+            (
+                seq_start,
+                seq_end,
+                hidden[seq_start:seq_end],
+                _rows(targets, seq_start, seq_end),
+                _rows(log_z, seq_start, seq_end),
+                _rows(grad_logprobs, seq_start, seq_end),
+            )
+            for seq_start in range(0, n_rows, SEQ_TILE)
+            for seq_end in (min(seq_start + SEQ_TILE, n_rows),)
+        ]
+        for vocab_start in range(0, vocab_size, vocab_tile):
+            vocab_end = min(vocab_start + vocab_tile, vocab_size)
+            weight_chunk = weight[vocab_start:vocab_end].to(hidden.dtype)
+            grad_weight_tile = None
+            for seq_start, seq_end, hidden_chunk, targets_chunk, log_z_chunk, grad_chunk in seq_chunks:
+                raw = mm_fp32(hidden_chunk, weight_chunk.t())
+                _, backward_tile = _tile_functions(raw)
+                grad_logits, grad_bias_tile = backward_tile(
+                    raw,
+                    bias,
+                    targets_chunk,
+                    vocab_start,
+                    log_z_chunk,
+                    grad_chunk,
+                    inv_t,
+                    logit_scale,
+                    softcap,
+                    grad_dtype,
+                )
+                if grad_hidden is not None:
+                    mm_fp32(grad_logits, weight_chunk, out=grad_hidden[seq_start:seq_end])
+                if grad_weight_tile is None:
+                    grad_weight_tile = mm_fp32(grad_logits.t(), hidden_chunk)
+                else:
+                    mm_fp32(grad_logits.t(), hidden_chunk, out=grad_weight_tile)
+                if grad_bias is not None:
+                    grad_bias[vocab_start:vocab_end].add_(grad_bias_tile)
+            assert grad_weight is not None and grad_weight_tile is not None
+            grad_weight[vocab_start:vocab_end].copy_(grad_weight_tile)
+            del grad_weight_tile
+        return grad_hidden, grad_weight, grad_bias, grad_low_rank
+
     for seq_start in range(0, n_rows, SEQ_TILE):
         seq_end = min(seq_start + SEQ_TILE, n_rows)
         hidden_chunk = hidden[seq_start:seq_end]
@@ -271,8 +370,8 @@ def _logprobs_backward(
             torch.zeros_like(factor) if grad_inputs is not None or grad_down is not None else None
             for factor, (grad_inputs, grad_down, _) in zip(factors, grad_low_rank, strict=True)
         ]
-        for vocab_start in range(0, vocab_size, VOCAB_TILE):
-            vocab_end = min(vocab_start + VOCAB_TILE, vocab_size)
+        for vocab_start in range(0, vocab_size, vocab_tile):
+            vocab_end = min(vocab_start + vocab_tile, vocab_size)
             weight_chunk = weight[vocab_start:vocab_end].to(hidden_chunk.dtype)
             raw = _tile_raw(hidden_chunk, weight_chunk, low_rank, factors, vocab_start, vocab_end)
             _, backward_tile = _tile_functions(raw)
@@ -291,7 +390,15 @@ def _logprobs_backward(
             if grad_hidden is not None:
                 mm_fp32(grad_logits, weight_chunk, out=grad_hidden[seq_start:seq_end])
             if grad_weight is not None:
-                mm_fp32(grad_logits.t(), hidden_chunk, out=grad_weight[vocab_start:vocab_end])
+                if use_direct_bf16_dw:
+                    if grad_logits.dtype == weight.dtype and hidden_chunk.dtype == weight.dtype:
+                        torch.mm(grad_logits.t(), hidden_chunk, out=grad_weight[vocab_start:vocab_end])
+                    else:
+                        grad_weight[vocab_start:vocab_end].copy_(
+                            mm_fp32(grad_logits.t(), hidden_chunk).to(weight.dtype)
+                        )
+                else:
+                    mm_fp32(grad_logits.t(), hidden_chunk, out=grad_weight[vocab_start:vocab_end])
             if grad_bias is not None:
                 grad_bias[vocab_start:vocab_end].add_(grad_bias_tile)
             for delta, factor, grad_factor, (_, _, grad_up) in zip(

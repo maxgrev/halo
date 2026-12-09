@@ -19,7 +19,8 @@ from trl.extras.profiling import profiling_decorator
 from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS
 from halo.distributed.context_parallel.sequence_chunks import cp_shift_against_full_labels
 from halo.distributed.context_parallel.ulysses_model import find_ulysses_model
-from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation
+from halo.distributed.expert_parallel.deepep.capacity import bump_forward_generation, capacity_scope
+from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
 from halo.distributed.tensor_parallel.hf_plan import plan_shards_param
 from halo.distributed.tensor_parallel.local_linears import runs_local_forward
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
@@ -33,7 +34,7 @@ from halo.models.segment_markers import segment_markers_for
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
-from halo.trainers.grpo.packed_forward import build_packed_rows
+from halo.trainers.grpo.packed_forward import build_packed_rows, resolve_offline_bucket_pad
 from halo.trainers.grpo.rounds.packed_rules import resolve_dispatch_ceiling
 from halo.trainers.head_projection import HeadProjector, OutputEmbedding, resolve_output_embedding
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
@@ -389,16 +390,29 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
             parallelism = getattr(self, "parallelism_config", None)
             ceiling = resolve_dispatch_ceiling(parallelism) if parallelism is not None else None
-            if ceiling is None or sum(hi - lo for lo, hi in spans) <= ceiling:
-                logps, entropies = self._packed_logps(
-                    unwrapped_model,
-                    input_ids,
-                    attention_mask,
-                    logits_to_keep,
-                    compute_entropy,
-                    head,
-                    precomputed_spans=(spans, n_comps),
-                )
+            real_total = sum(hi - lo for lo, hi in spans)
+            if ceiling is None or real_total <= ceiling:
+                pad_multiple = resolve_offline_bucket_pad()
+                if pad_multiple > 1 and ceiling is not None and real_total > 0:
+                    padded_total = ((real_total + pad_multiple - 1) // pad_multiple) * pad_multiple
+                    if padded_total > ceiling:
+                        pad_multiple = 0
+                raw_pad = getattr(self, "padding_value", 0)
+                pad_token_id = int(raw_pad) if isinstance(raw_pad, int) and raw_pad >= 0 else 0
+                prev_pad = getattr(self, "_armed_packed_pad", None)
+                self._armed_packed_pad = (pad_multiple, pad_token_id)
+                try:
+                    logps, entropies = self._packed_logps(
+                        unwrapped_model,
+                        input_ids,
+                        attention_mask,
+                        logits_to_keep,
+                        compute_entropy,
+                        head,
+                        precomputed_spans=(spans, n_comps),
+                    )
+                finally:
+                    self._armed_packed_pad = prev_pad
                 return logps, entropies, None
         dense = rows_forward_densely(unwrapped_model, batch_size)
         spans, completions = self._row_spans_for(attention_mask, logits_to_keep) if dense else ([], [])
@@ -460,7 +474,16 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             self._row_spans_for(attention_mask, logits_to_keep) if precomputed_spans is None else precomputed_spans
         )
         widths = [max(n_comp, 1) for n_comp in n_comps]
-        rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped_model.config))
+        armed_pad = getattr(self, "_armed_packed_pad", None)
+        pad_multiple, pad_token_id = armed_pad if armed_pad is not None else (0, 0)
+        rows = build_packed_rows(
+            input_ids,
+            spans,
+            widths,
+            segment_markers_for(unwrapped_model.config),
+            pad_multiple=pad_multiple,
+            pad_token_id=pad_token_id,
+        )
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         completion_ids = self._scored_targets(input_ids[:, -logits_to_keep:], slice(None))
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
@@ -470,9 +493,69 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             _completion_window(entropies.split(widths), logits_to_keep) if compute_entropy else None,
         )
 
+    def _ep_layers_for_module(self, unwrapped_model) -> Sequence[object]:
+        """EP MoE layers belonging to ``unwrapped_model``, reusing ``self._ep_layers()`` for the policy model and a
+        weak cache for any other module (e.g. a separate frozen reference model)."""
+        ep_layers_fn = getattr(self, "_ep_layers", None)
+        if callable(ep_layers_fn):
+            policy = getattr(self, "model", None)
+            if policy is None or unwrapped_model is policy:
+                return ep_layers_fn()
+            accel = getattr(self, "accelerator", None)
+            if accel is not None and unwrapped_model is accel.unwrap_model(policy):
+                return ep_layers_fn()
+        if not isinstance(unwrapped_model, nn.Module):
+            return ()
+        cache = getattr(self, "_packed_ep_layers_cache", None)
+        if cache is None:
+            cache = self._packed_ep_layers_cache = weakref.WeakKeyDictionary()
+        layers = cache.get(unwrapped_model)
+        if layers is None:
+            layers = [layer for _name, layer in named_ep_layers(unwrapped_model)]
+            cache[unwrapped_model] = layers
+        return layers
+
+    def _prefetch_packed_ep_capacity(self, unwrapped_model, packed_input_ids: torch.Tensor) -> None:
+        """Start each EP group's token-capacity ``MAX`` all-reduce asynchronously right after
+        :func:`bump_forward_generation` once the packed token count is known, overlapping embedding and early layers
+        instead of stalling the first MoE layer with a synchronous ``all_reduce + .item()``."""
+        if getattr(getattr(self, "parallelism_config", None), "is_cp_mode", False):
+            return
+        local_tokens = int(packed_input_ids.numel())
+        if local_tokens <= 0:
+            return
+        ep_layers = self._ep_layers_for_module(unwrapped_model)
+        if not ep_layers:
+            return
+        seen: set[tuple[int, int]] = set()
+        for layer in ep_layers:
+            disp = getattr(layer, "dispatcher", None)
+            backend = getattr(disp, "backend", None)
+            if not getattr(backend, "needs_capacity_allreduce", True):
+                continue
+            # Legacy V1 only reads capacity_scope inside an open hooked forward; avoid queuing an unconsumed all-reduce.
+            if getattr(backend, "_is_legacy_v1", False) and capacity_scope.open_forwards <= 0:
+                continue
+            group = getattr(disp, "dispatch_group", None)
+            top_k = int(getattr(layer, "top_k", 0) or 0)
+            if group is None or top_k <= 0:
+                continue
+            key = (id(group), top_k)
+            if key in seen:
+                continue
+            seen.add(key)
+            capacity_scope.prefetch_async(
+                group,
+                id(group),
+                top_k,
+                local_tokens,
+                packed_input_ids.device,
+            )
+
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
         bump_forward_generation()
+        self._prefetch_packed_ep_capacity(unwrapped_model, rows.input_ids)
         backbone = hidden_state_backbone(unwrapped_model)
         hidden = backbone(
             input_ids=rows.input_ids,
