@@ -53,7 +53,34 @@ from halo.models.moe.balancing import BALANCING_BIASES_ATTR, resolve_expert_load
 from halo.models.moe.family_specs import NEMOTRON_H
 
 _nemotron_shared_streams: dict[int, torch.cuda.Stream] = {}
+_MOE_PACER_LOCK = threading.Lock()
+_MOE_PACER_RINGS: dict[int, list[torch.cuda.Event | None]] = {}
+_MOE_PACER_POS: dict[int, int] = {}
 _ASYNC_MOE_OVERLAP_HITS = 0
+
+
+def _pace_moe_launch_ahead(device: torch.device) -> None:
+    """Keep CPU launch-ahead bounded to ``depth`` MoE layers (~12-16 ms of GPU queue = 0 GPU idle) so
+    PyTorch's caching allocator continuously reclaims cross-stream ``record_stream`` blocks instead of
+    accumulating 46+ layers of delayed-free HBM and triggering ``cudaMalloc`` retries."""
+    depth = env_non_negative_int("HALO_NEMOTRON_MOE_PACER_DEPTH", 4)
+    if depth <= 0 or device.type != "cuda" or not torch.cuda.is_available():
+        return
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    with _MOE_PACER_LOCK:
+        ring = _MOE_PACER_RINGS.get(idx)
+        if ring is None or len(ring) != depth:
+            ring = [None] * depth
+            _MOE_PACER_RINGS[idx] = ring
+            _MOE_PACER_POS[idx] = 0
+        pos = _MOE_PACER_POS[idx]
+        old_evt = ring[pos]
+        evt = old_evt if old_evt is not None else torch.cuda.Event()
+        ring[pos] = evt
+        _MOE_PACER_POS[idx] = (pos + 1) % depth
+    if old_evt is not None and not old_evt.query():
+        old_evt.synchronize()
+    evt.record(torch.cuda.current_stream(device))
 _MEMOPT_HITS.setdefault("async_dispatch_overlap", 0)
 _MEMOPT_HITS.setdefault("dual_chunk_moe_fwd", 0)
 _MEMOPT_HITS.setdefault("fused_relu2_fwd_bwd", 0)
@@ -1560,6 +1587,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         _MEMOPT_HITS["ffn_unpermute_fwd"] += 1
         _MEMOPT_HITS["ffn_fwd"] += 1
         _MEMOPT_HITS["shared_mlp_fwd"] += 1
+        _pace_moe_launch_ahead(routed_combined.device)
         return routed_combined
 
     @staticmethod
@@ -1773,6 +1801,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         if grad_shared_down_w is not None and grad_shared_down_w.dtype != shared_down_w.dtype:
             grad_shared_down_w = grad_shared_down_w.to(shared_down_w.dtype)
 
+        _pace_moe_launch_ahead(grad_out.device)
         return (
             grad_flat,
             None,
@@ -2190,6 +2219,7 @@ class _NemotronDualChunkMoERoutedAndShared(torch.autograd.Function):
         if grad_shared_down_w is not None and grad_shared_down_w.dtype != shared_down_w.dtype:
             grad_shared_down_w = grad_shared_down_w.to(shared_down_w.dtype)
 
+        _pace_moe_launch_ahead(grad_out.device)
         return (
             grad_flat,
             None,
