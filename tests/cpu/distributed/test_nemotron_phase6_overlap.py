@@ -1628,8 +1628,8 @@ def test_phase10_defer_wgrad_49k_layer_order_and_allocated_hbm_guard(monkeypatch
     monkeypatch.setattr(nemotron_ep_mod, "_device_total_vram_bytes", lambda _d: 140 * gib)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 90 * gib)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 136 * gib)
-    assert nemotron_ep_mod._has_defer_hbm_headroom(fake_dev, 5 * gib) is True  # 95 <= 114.8 GiB
-    assert nemotron_ep_mod._has_defer_hbm_headroom(fake_dev, 30 * gib) is False  # 120 > 114.8 GiB
+    assert nemotron_ep_mod._has_defer_hbm_headroom(fake_dev, 5 * gib) is True  # 95 <= 126.0 GiB
+    assert nemotron_ep_mod._has_defer_hbm_headroom(fake_dev, 40 * gib) is False  # 130 > 126.0 GiB
 
 
 def test_phase10_fsdp_async_rs_no_premature_flush_on_zero_grad_group():
