@@ -570,6 +570,18 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
                 packed_input_ids.device,
             )
 
+    def _cached_hidden_state_backbone(self, unwrapped_model):
+        """Resolve and weakly cache :func:`hidden_state_backbone` per model to avoid repeated multi-ms PEFT/parallel
+        unwrapping walks on every packed micro-batch."""
+        cache = getattr(self, "_hidden_state_backbone_cache", None)
+        if cache is None:
+            cache = self._hidden_state_backbone_cache = weakref.WeakKeyDictionary()
+        backbone = cache.get(unwrapped_model)
+        if backbone is None:
+            backbone = hidden_state_backbone(unwrapped_model)
+            cache[unwrapped_model] = backbone
+        return backbone
+
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
         marks = getattr(self, "_grpo_diag_marks", None)
@@ -577,7 +589,7 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         self._prefetch_packed_ep_capacity(unwrapped_model, rows.input_ids)
         if marks is not None:
             marks["t4_ep_prefetch"] = time.perf_counter()
-        backbone = hidden_state_backbone(unwrapped_model)
+        backbone = self._cached_hidden_state_backbone(unwrapped_model)
         if marks is not None:
             marks["t5_backbone_call"] = time.perf_counter()
         hidden = backbone(

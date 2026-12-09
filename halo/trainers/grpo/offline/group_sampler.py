@@ -10,7 +10,8 @@ from torch.utils.data import BatchSampler, DataLoader, Dataset, Sampler
 from transformers.trainer_utils import seed_worker
 
 from halo.runtime.consensus import rank_min
-from halo.runtime.ranks import get_global_world_size, is_global_main_process
+from halo.runtime.ranks import get_global_world_size
+from halo.trainers.distributed_trainer import _wrap_dataloader_stamp_all_ones_mask, is_global_main_process
 from halo.trainers.loop.dataloaders import resolve_data_seed
 
 logger = logging.getLogger(__name__)
@@ -91,7 +92,9 @@ class GroupedLoaderMixin:
             batch_size=self.args.per_device_train_batch_size,
             shuffle=True,
         )
-        return self._prepare_dataloader(dataloader, num_processes=1, process_index=0)
+        return _wrap_dataloader_stamp_all_ones_mask(
+            self._prepare_dataloader(dataloader, num_processes=1, process_index=0)
+        )
 
     def get_eval_dataloader(self, eval_dataset: str | Dataset | None = None) -> DataLoader:
         def build(dataset):
