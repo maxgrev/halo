@@ -294,6 +294,10 @@ def test_packed_hidden_state_prefetches_ep_capacity_after_bump(monkeypatch):
             super().__init__()
             self.model = _FakeBackbone()
 
+        @property
+        def base_model(self):
+            return self.model
+
     class _Host(LogprobScoringMixin):
         def __init__(self, layers):
             self.model = _FakeModel()

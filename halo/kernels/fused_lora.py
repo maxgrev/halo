@@ -4060,6 +4060,7 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
         o3: int,
         o4: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
         orig_shape = x.shape
         k = orig_shape[-1]
         x2d = x.reshape(-1, k)
@@ -4300,6 +4301,8 @@ class _FusedPackedQKVGateLoRAFn(torch.autograd.Function):
         ) = ctx.meta
 
         m, k_dim = x2d.shape
+        if dq is None and dk is None and dv is None and dg is None:
+            return (None,) * 21
         no_cat = fused_lora_no_cat_bwd_enabled()
         if no_cat:
             dq_s = _as_mm_2d(dq, m, o1)
@@ -4745,6 +4748,7 @@ class _FusedPackedQKVGateLoRAKConcatFn(torch.autograd.Function):
         o3: int,
         o4: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ctx.set_materialize_grads(False)
         orig_shape = x.shape
         k = orig_shape[-1]
         r_q = a_q.shape[0]
@@ -4924,6 +4928,9 @@ class _FusedPackedQKVGateLoRAKConcatFn(torch.autograd.Function):
                 dx, None, da_q, db_q, None, None, None, da_k, db_k, None, None, None, da_v, db_v,
                 None, None, None, None, None, None, None,
             )
+
+        if dq is None and dk is None and dv is None and dg is None:
+            return (None,) * 21
 
         has_dq = dq is not None
         has_dk = dk is not None
