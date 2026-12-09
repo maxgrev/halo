@@ -1,16 +1,27 @@
 """Offline tokenization of a corpus: text and VLM rows to input_ids, attention_mask and baked labels."""
 
+import array
 import functools
 import logging
+import multiprocessing
+import os
+import struct
+import tempfile
+import traceback
+import uuid
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
+import tokenizers
 import torch
 from datasets import Dataset, Features
+from datasets.table import InMemoryTable
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
-from transformers import AutoConfig, PreTrainedTokenizer
+from transformers import AutoConfig, PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.chat_render import warn_if_reply_misses_generation_prompt
 from halo.data.completion_spans import (
@@ -26,6 +37,7 @@ from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_m
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from halo.data.preprocessed._fast_bpe_native import try_tokenize_arrow_text_column, wait_for_warmup_threads
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
@@ -43,6 +55,7 @@ from halo.model_loading.tokenizer_setup import (
     reject_unrendered_reasoning_effort,
     resolve_tokenizer,
 )
+from halo.runtime.ranks import get_global_rank
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +228,237 @@ def _bake_labels(
     )
 
 
+def _fast_tokenize_text_dataset(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    config: PreprocessingConfig,
+    split_name: str,
+    *,
+    include_attention_mask: bool = True,
+) -> Dataset | None:
+    """Zero-pickle, zero-disk-IPC CoW ``os.fork`` + ``/dev/shm`` Rust tokenization for raw-text datasets with inline
+    empty-row filtering.
+
+    Forks ``resolve_map_num_proc(config.num_proc)`` workers sharing the input text list and Rust ``tokenizers`` model
+    via Linux Copy-on-Write (16 independent GILs even when ``TOKENIZERS_PARALLELISM=false``), packs compact ``int32``
+    token buffers in worker-local ``/dev/shm`` files, and constructs chunked PyArrow ``ListArray`` columns in memory.
+    Returns ``None`` when the input or tokenizer is not eligible, falling back cleanly to ``coordinated_map``.
+    """
+    if not (
+        config.mode == "text"
+        and not config.train_on_completions_only
+        and config.tokenizer_backend == "hf"
+        and isinstance(dataset, Dataset)
+        and config.text_field in dataset.column_names
+        and isinstance(tokenizer, PreTrainedTokenizerFast)
+        and getattr(tokenizer, "backend_tokenizer", None) is not None
+    ):
+        return None
+
+    op_name = f"map operation (tokenizing {split_name})"
+    rank = get_global_rank()
+    logger.info(f"[{op_name}] Main (rank {rank})...")
+
+    n_rows = len(dataset)
+    if n_rows == 0:
+        cols: dict[str, pa.Array] = {"input_ids": pa.array([], type=pa.list_(pa.int64()))}
+        if include_attention_mask:
+            cols["attention_mask"] = pa.array([], type=pa.list_(pa.int64()))
+        logger.info(f"[{op_name}] Main (rank {rank}) completed")
+        return Dataset(InMemoryTable(pa.table(cols)))
+
+    table = dataset.data.table if hasattr(dataset.data, "table") else dataset.data
+    text_col = table.column(config.text_field)
+    if dataset._indices is not None:
+        idx_tbl = dataset._indices.table if hasattr(dataset._indices, "table") else dataset._indices
+        text_col = text_col.take(idx_tbl.column(0))
+
+    workers = max(1, resolve_map_num_proc(config.num_proc))
+    eos_id = tokenizer.eos_token_id
+    add_eos = bool(config.append_eos and eos_id is not None)
+    truncate = not config.pack_sequences
+    cap = (config.max_length - 1 if add_eos else config.max_length) if truncate else None
+
+    native_result = try_tokenize_arrow_text_column(
+        text_col,
+        tokenizer.backend_tokenizer,
+        eos_id=eos_id,
+        add_eos=add_eos,
+        cap=cap,
+        workers=workers,
+        include_attention_mask=include_attention_mask,
+        tokenizer_json_path=getattr(tokenizer, "_halo_tokenizer_json_path", None),
+    )
+    if native_result is not None:
+        native_ds, filtered_len = native_result
+        logger.info(f"[{op_name}] Main (rank {rank}) completed")
+        if n_rows > 0 and filtered_len == 0:
+            raise ValueError(
+                f"Every example in the '{split_name}' split was dropped during tokenization "
+                f"({n_rows} → 0). The usual cause is a wrong field name (check conversation_field / text_field) "
+                f"or an assistant_message_template that does not match the rendered assistant turn, "
+                f"not max_length={config.max_length}. Inspect one raw example against the config."
+            )
+        report_rejected_rows(
+            n_rows, filtered_len, f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
+        )
+        return native_ds
+
+    all_texts = text_col.to_pylist()
+    use_i32 = len(tokenizer) < (1 << 31) and (eos_id is None or 0 <= eos_id < (1 << 31))
+    arr_code = "i" if use_i32 else "q"
+    elem_bytes = 4 if use_i32 else 8
+    np_id_dtype = np.int32 if use_i32 else np.int64
+    pa_id_type = pa.int32() if use_i32 else pa.int64()
+
+    tok = tokenizers.Tokenizer.from_str(tokenizer.backend_tokenizer.to_str())
+    tok.no_truncation()
+    tok.no_padding()
+    encode_fn = getattr(tok, "encode_batch_fast", tok.encode_batch)
+
+    chunk_size = max(128, min(512, (n_rows + workers * 8 - 1) // (workers * 8)))
+    chunks = [(start, min(start + chunk_size, n_rows)) for start in range(0, n_rows, chunk_size)]
+
+    def _encode_chunk(start: int, end: int) -> tuple[array.array, array.array, int]:
+        texts = [t for t in all_texts[start:end] if isinstance(t, str) and t]
+        if not texts:
+            return array.array("i"), array.array(arr_code), 0
+        encs = encode_fn(texts, add_special_tokens=False)
+        buf = array.array(arr_code)
+        offsets = array.array("i", (0,))
+        running = 0
+        kept = 0
+        for enc in encs:
+            ids = enc.ids
+            if cap is not None and len(ids) > cap:
+                ids = ids[:cap]
+            n = len(ids)
+            if n == 0 and not add_eos:
+                continue
+            buf.extend(ids)
+            if add_eos:
+                buf.append(eos_id)
+                n += 1
+            running += n
+            offsets.append(running)
+            kept += 1
+        return offsets, buf, kept
+
+    def _arrays_to_chunk(offsets_np: np.ndarray, vals_np: np.ndarray) -> tuple[pa.Array, pa.Array | None]:
+        offsets_arr = pa.array(offsets_np, type=pa.int32())
+        id_arr = pa.ListArray.from_arrays(offsets_arr, pa.array(vals_np, type=pa_id_type))
+        mask_arr = (
+            pa.ListArray.from_arrays(offsets_arr, pa.array(np.ones(len(vals_np), dtype=np.int8), type=pa.int8()))
+            if include_attention_mask
+            else None
+        )
+        return id_arr, mask_arr
+
+    chunk_outputs: list[tuple[pa.Array, pa.Array | None, int] | None] = [None] * len(chunks)
+    if workers == 1 or len(chunks) == 1 or not hasattr(os, "fork"):
+        for c_idx, (s, e) in enumerate(chunks):
+            offsets, buf, kept = _encode_chunk(s, e)
+            if kept:
+                id_arr, mask_arr = _arrays_to_chunk(
+                    np.frombuffer(offsets, dtype=np.int32).copy(),
+                    np.frombuffer(buf, dtype=np_id_dtype).copy(),
+                )
+                chunk_outputs[c_idx] = (id_arr, mask_arr, kept)
+    else:
+        wait_for_warmup_threads()
+        n_workers = min(workers, len(chunks))
+        shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+        run_id = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        worker_paths = [os.path.join(shm_dir, f"halo_tok_{run_id}_{w}.bin") for w in range(n_workers)]
+        next_idx = multiprocessing.RawValue("i", 0)
+        lock = multiprocessing.Lock()
+        pids: list[int] = []
+        try:
+            for w in range(n_workers):
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        with open(worker_paths[w], "wb") as fh:
+                            while True:
+                                with lock:
+                                    c_idx = next_idx.value
+                                    if c_idx >= len(chunks):
+                                        break
+                                    next_idx.value = c_idx + 1
+                                s, e = chunks[c_idx]
+                                offsets, buf, kept = _encode_chunk(s, e)
+                                if kept:
+                                    fh.write(struct.pack("<III", c_idx, kept, len(buf)))
+                                    fh.write(offsets.tobytes())
+                                    fh.write(buf.tobytes())
+                        os._exit(0)
+                    except BaseException:
+                        traceback.print_exc()
+                        os._exit(1)
+                pids.append(pid)
+
+            failed = 0
+            for pid in pids:
+                _, status = os.waitpid(pid, 0)
+                if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+                    failed += 1
+            if failed:
+                raise RuntimeError(f"Fast text tokenization failed in {failed}/{n_workers} worker process(es)")
+
+            for path in worker_paths:
+                if not os.path.exists(path):
+                    continue
+                with open(path, "rb") as fh:
+                    raw = memoryview(fh.read())
+                pos = 0
+                total_len = len(raw)
+                while pos < total_len:
+                    c_idx, kept, n_tok = struct.unpack_from("<III", raw, pos)
+                    pos += 12
+                    off_bytes = (kept + 1) * 4
+                    val_bytes = n_tok * elem_bytes
+                    offsets_np = np.frombuffer(raw[pos : pos + off_bytes], dtype=np.int32).copy()
+                    pos += off_bytes
+                    vals_np = np.frombuffer(raw[pos : pos + val_bytes], dtype=np_id_dtype).copy()
+                    pos += val_bytes
+                    id_arr, mask_arr = _arrays_to_chunk(offsets_np, vals_np)
+                    chunk_outputs[c_idx] = (id_arr, mask_arr, kept)
+        finally:
+            for path in worker_paths:
+                if os.path.exists(path):
+                    os.unlink(path)
+
+    id_chunks: list[pa.Array] = []
+    mask_chunks: list[pa.Array] = []
+    filtered_len = 0
+    for item in chunk_outputs:
+        if item is not None:
+            id_arr, mask_arr, kept = item
+            id_chunks.append(id_arr)
+            if include_attention_mask and mask_arr is not None:
+                mask_chunks.append(mask_arr)
+            filtered_len += kept
+
+    logger.info(f"[{op_name}] Main (rank {rank}) completed")
+
+    if n_rows > 0 and filtered_len == 0:
+        raise ValueError(
+            f"Every example in the '{split_name}' split was dropped during tokenization "
+            f"({n_rows} → 0). The usual cause is a wrong field name (check conversation_field / text_field) "
+            f"or an assistant_message_template that does not match the rendered assistant turn, "
+            f"not max_length={config.max_length}. Inspect one raw example against the config."
+        )
+
+    report_rejected_rows(
+        n_rows, filtered_len, f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
+    )
+
+    out_cols: dict[str, pa.ChunkedArray] = {"input_ids": pa.chunked_array(id_chunks, type=pa.list_(pa_id_type))}
+    if include_attention_mask:
+        out_cols["attention_mask"] = pa.chunked_array(mask_chunks, type=pa.list_(pa.int8()))
+    return Dataset(InMemoryTable(pa.table(out_cols)))
+
+
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
@@ -222,6 +466,7 @@ def tokenize_dataset(
     split_name: str = "train",
     *,
     eos_token_ids: frozenset[int] | None = None,
+    include_attention_mask: bool = True,
 ) -> Dataset:
     """Input_ids and attention_mask, plus labels under ``train_on_completions_only``; resolves unset terminators.
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
@@ -232,6 +477,12 @@ def tokenize_dataset(
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
     logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
+    fast_tokenized = _fast_tokenize_text_dataset(
+        dataset, tokenizer, config, split_name, include_attention_mask=include_attention_mask
+    )
+    if fast_tokenized is not None:
+        return fast_tokenized
+
     tokenized = coordinated_map(
         dataset,
         _row_processor(config, tokenizer, eos_token_ids),
