@@ -1185,7 +1185,7 @@ def _make_dense_budget_checkpoint_func(
                                         fused_lora=use_fused_lora,
                                     )
                                     min_tensor_bytes = activation_offload_min_bytes()
-                                prefetch_hbm_need = 2 * est_offload_bytes
+                                prefetch_hbm_need = 3 * est_offload_bytes
                                 max_possible_offload = min(
                                     state.num_layers, host_budget // max(1, est_offload_bytes)
                                 )

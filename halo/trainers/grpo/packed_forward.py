@@ -25,9 +25,9 @@ class PackedRows(NamedTuple):
 
 
 def resolve_offline_bucket_pad() -> int:
-    """Bucket alignment multiple for packed Offline GRPO forwards (``HALO_OFFLINE_GRPO_BUCKET_PAD``, default ``256``,
-    ``0`` disables). Keeps packed token counts aligned across steps so Triton/Mamba/GEMM shapes stay stable."""
-    pad_mult = env_non_negative_int("HALO_OFFLINE_GRPO_BUCKET_PAD", 256)
+    """Bucket alignment multiple for packed Offline GRPO forwards (``HALO_OFFLINE_GRPO_BUCKET_PAD``, default ``0``
+    disabled; opt-in e.g. ``256``). Keeps packed token counts aligned across steps when explicitly enabled."""
+    pad_mult = env_non_negative_int("HALO_OFFLINE_GRPO_BUCKET_PAD", 0)
     return pad_mult if pad_mult > 1 else 0
 
 

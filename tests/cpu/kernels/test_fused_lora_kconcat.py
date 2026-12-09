@@ -76,7 +76,7 @@ def _assert_close(a: torch.Tensor, b: torch.Tensor, dtype: torch.dtype):
 def test_kconcat_toggle_defaults_and_counts_preserved(monkeypatch):
     monkeypatch.delenv("HALO_FUSED_LORA_KCONCAT", raising=False)
     monkeypatch.delenv("HALO_FUSED_LORA_MATMUL", raising=False)
-    assert fl.fused_lora_kconcat_enabled() is True
+    assert fl.fused_lora_kconcat_enabled() is False
     assert fl.fused_lora_matmul_enabled() is False
 
     monkeypatch.setenv("HALO_FUSED_LORA_KCONCAT", "0")

@@ -152,8 +152,8 @@ def fused_lora_matmul_enabled() -> bool:
 
 
 def fused_lora_kconcat_enabled() -> bool:
-    """Dynamic toggle for LoRA-B K-concatenation ``[x, h] @ [W, B]^T`` (default True; ``=0`` kill-switch)."""
-    return env_flag("HALO_FUSED_LORA_KCONCAT", True)
+    """Dynamic toggle for LoRA-B K-concatenation ``[x, h] @ [W, B]^T`` (default False; ``=1`` opt-in)."""
+    return env_flag("HALO_FUSED_LORA_KCONCAT", False)
 
 
 def _is_fused_lora_device_ok(tensor: torch.Tensor) -> bool:

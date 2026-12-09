@@ -215,9 +215,9 @@ def test_build_packed_rows_single_buffer_matches_reference(markers, ids, spans, 
 
 def test_build_packed_rows_bucket_padding_alignment_and_isolation(monkeypatch):
     monkeypatch.delenv("HALO_OFFLINE_GRPO_BUCKET_PAD", raising=False)
-    assert resolve_offline_bucket_pad() == 256
-    monkeypatch.setenv("HALO_OFFLINE_GRPO_BUCKET_PAD", "0")
     assert resolve_offline_bucket_pad() == 0
+    monkeypatch.setenv("HALO_OFFLINE_GRPO_BUCKET_PAD", "256")
+    assert resolve_offline_bucket_pad() == 256
     monkeypatch.setenv("HALO_OFFLINE_GRPO_BUCKET_PAD", "128")
     assert resolve_offline_bucket_pad() == 128
 
