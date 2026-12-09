@@ -46,7 +46,19 @@ def _run_offline_attn_selection(
         report_to="none",
     )
     model_config = ModelArguments(model_name_or_path="local-policy", attn_implementation=pinned_attn)
-    parsed = (SimpleNamespace(dataset="org/offline", reset_sinks=True), config, model_config, SimpleNamespace())
+    parsed = (
+        SimpleNamespace(
+            dataset="org/offline",
+            reset_sinks=True,
+            conversation_field=None,
+            images_field=None,
+            text_only_model=False,
+            generate_eval_examples=False,
+        ),
+        config,
+        model_config,
+        SimpleNamespace(),
+    )
     splits = DatasetDict(train=offline_grpo_dataset(2), test=offline_grpo_dataset(2, offset=2))
     par_cfg = ParallelismConfig(world_size=2, gpus_per_node=2, cp_size=2) if is_cp else ParallelismConfig()
 
@@ -72,18 +84,21 @@ def _run_offline_attn_selection(
 
 
 def test_offline_script_upgrades_hopper_chunked_sdpa_to_loader_flash_pick(monkeypatch, tmp_path):
-    assert _run_offline_attn_selection(monkeypatch, tmp_path, use_chunked=True, preferred_flash="flash_attention_3") is None
-    assert _run_offline_attn_selection(monkeypatch, tmp_path, use_chunked=False, preferred_flash="flash_attention_3") == "sdpa"
-    assert _run_offline_attn_selection(monkeypatch, tmp_path, use_chunked=True, preferred_flash="flash_attention_2") == "sdpa"
     assert (
-        _run_offline_attn_selection(
-            monkeypatch, tmp_path, use_chunked=True, preferred_flash="flash_attention_3", pinned_attn="sdpa"
-        )
+        _run_offline_attn_selection(monkeypatch, tmp_path, use_chunked=True, preferred_flash="flash_attention_3")
+        is None
+    )
+    assert (
+        _run_offline_attn_selection(monkeypatch, tmp_path, use_chunked=False, preferred_flash="flash_attention_3")
+        == "sdpa"
+    )
+    assert (
+        _run_offline_attn_selection(monkeypatch, tmp_path, use_chunked=True, preferred_flash="flash_attention_2")
         == "sdpa"
     )
     assert (
         _run_offline_attn_selection(
-            monkeypatch, tmp_path, use_chunked=True, preferred_flash="flash_attention_3", env_flag_val="0"
+            monkeypatch, tmp_path, use_chunked=True, preferred_flash="flash_attention_3", pinned_attn="sdpa"
         )
         == "sdpa"
     )
@@ -125,15 +140,42 @@ def test_can_pack_offline_microbatches_gating(monkeypatch):
 
     # Multimodal composites (Muse-Glimmer / Muse-Spark) store _attn_implementation on text_config and
     # are safe for text-only Offline GRPO packed varlen when document isolation is measured + flash.
-    assert trainer._can_pack_offline_microbatches(_fake_composite_model("muse_glimmer", "muse_glimmer_text", "flash_attention_3")) is True
-    assert trainer._can_pack_offline_microbatches(_fake_composite_model("muse_glimmer", "muse_glimmer_text", "sdpa")) is False
-    assert trainer._can_pack_offline_microbatches(_fake_composite_model("muse_spark", "muse_spark_text", "flash_attention_3")) is True
-    assert trainer._can_pack_offline_microbatches(_fake_composite_model("unknown_vlm", "unknown_text", "flash_attention_3")) is False
+    assert (
+        trainer._can_pack_offline_microbatches(
+            _fake_composite_model("muse_glimmer", "muse_glimmer_text", "flash_attention_3")
+        )
+        is True
+    )
+    assert (
+        trainer._can_pack_offline_microbatches(_fake_composite_model("muse_glimmer", "muse_glimmer_text", "sdpa"))
+        is False
+    )
+    assert (
+        trainer._can_pack_offline_microbatches(
+            _fake_composite_model("muse_spark", "muse_spark_text", "flash_attention_3")
+        )
+        is True
+    )
+    assert (
+        trainer._can_pack_offline_microbatches(
+            _fake_composite_model("unknown_vlm", "unknown_text", "flash_attention_3")
+        )
+        is False
+    )
 
     # Disabled when chunked logprobs are off, under CP/PP, or via env kill-switch.
-    assert _fake_trainer(use_chunked=False)._can_pack_offline_microbatches(_fake_model("nemotron_h", "flash_attention_3")) is False
-    assert _fake_trainer(is_cp=True)._can_pack_offline_microbatches(_fake_model("nemotron_h", "flash_attention_3")) is False
-    assert _fake_trainer(has_pp=True)._can_pack_offline_microbatches(_fake_model("nemotron_h", "flash_attention_3")) is False
+    assert (
+        _fake_trainer(use_chunked=False)._can_pack_offline_microbatches(_fake_model("nemotron_h", "flash_attention_3"))
+        is False
+    )
+    assert (
+        _fake_trainer(is_cp=True)._can_pack_offline_microbatches(_fake_model("nemotron_h", "flash_attention_3"))
+        is False
+    )
+    assert (
+        _fake_trainer(has_pp=True)._can_pack_offline_microbatches(_fake_model("nemotron_h", "flash_attention_3"))
+        is False
+    )
 
     monkeypatch.setenv("HALO_OFFLINE_GRPO_PACK_MICROBATCHES", "0")
     assert trainer._can_pack_offline_microbatches(_fake_model("nemotron_h", "flash_attention_3")) is False
@@ -151,7 +193,9 @@ def test_chunked_logps_impl_dispatches_offline_packed_path(monkeypatch):
 
     captured = {}
 
-    def _fake_packed(unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head, *, precomputed_spans=None):
+    def _fake_packed(
+        unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head, *, precomputed_spans=None
+    ):
         captured["precomputed_spans"] = precomputed_spans
         return torch.zeros(input_ids.size(0), logits_to_keep), None
 
@@ -164,3 +208,7 @@ def test_chunked_logps_impl_dispatches_offline_packed_path(monkeypatch):
     assert logps.shape == (2, 2)
     assert entropies is None and term is None
     assert captured["precomputed_spans"] is not None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -337,9 +337,7 @@ class OfflineGRPOTrainer(
             return None
         return LogitsWidth(self.max_completion_length + 1, "max_completion_length")
 
-    def _cpu_batch_normalizer_inputs(
-        self, batch_samples: list
-    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+    def _cpu_batch_normalizer_inputs(self, batch_samples: list) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Extract CPU ``(token_counts, group_sizes)`` across ``batch_samples`` without GPU kernels or D2H syncs."""
         if self.parallelism_config.is_cp_mode:
             return None
@@ -390,11 +388,9 @@ class OfflineGRPOTrainer(
                 max_completion_length=self.max_completion_length,
             )
             if is_multi_rank_run():
-                use_gloo = device.type != "cuda" or env_flag("HALO_GLOO_SCALAR_COLLECTIVES", False)
+                use_gloo = device.type != "cuda" or (False)
                 gloo_pg = (
-                    _get_world_gloo_group()
-                    if (use_gloo and getattr(self, "_pp_stage_group", None) is None)
-                    else None
+                    _get_world_gloo_group() if (use_gloo and getattr(self, "_pp_stage_group", None) is None) else None
                 )
                 if gloo_pg is not None:
                     total = step_normalizer.to(dtype=torch.float32, copy=True)
@@ -668,9 +664,7 @@ class OfflineGRPOTrainer(
         )
         span_ctx = self._scoring_with_row_spans(precomputed_spans) if precomputed_spans is not None else nullcontext()
         with span_ctx:
-            logps = self._get_per_token_logps(
-                self.ref_model if self.ref_model is not None else self.model, *joined
-            )
+            logps = self._get_per_token_logps(self.ref_model if self.ref_model is not None else self.model, *joined)
         return [
             values[valid.bool()].float().cpu()
             for values, valid in zip(logps, batch["completion_attention_mask"], strict=True)

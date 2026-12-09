@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 
 from transformers import TrainerCallback
 
@@ -11,7 +10,7 @@ from halo.callbacks.balancing import BalancingBiasCallback
 from halo.callbacks.efficiency import EfficiencyCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
-from halo.callbacks.torch_profiler import StepDiagAndWindowProfilerCallback, TorchProfilerCallback
+from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.moe.balancing import BIAS_UPDATE_MODES, BalancingMode
 from halo.models.moe.config_fields import resolve_moe_routing
@@ -99,31 +98,6 @@ def build_run_callbacks(
                 active=args.profiler_active,
                 ranks=args.profiler_ranks,
                 memory_snapshot=args.profiler_record_memory_snapshot,
-            )
-        )
-    else:
-        env_prof_dir = os.environ.get("HALO_TORCH_PROFILER_DIR", "").strip()
-        if env_prof_dir:
-            callbacks.append(
-                TorchProfilerCallback(
-                    output_dir=env_prof_dir,
-                    wait=int(os.environ.get("HALO_TORCH_PROFILER_WAIT", "5")),
-                    warmup=0,
-                    active=int(os.environ.get("HALO_TORCH_PROFILER_ACTIVE", "2")),
-                    ranks="0",
-                    record_shapes=False,
-                    profile_memory=False,
-                    with_stack=False,
-                    export_memory_timeline=False,
-                )
-            )
-    diag_dir = os.environ.get("HALO_GRPO_DIAG_DIR", "").strip()
-    if diag_dir:
-        callbacks.append(
-            StepDiagAndWindowProfilerCallback(
-                output_dir=diag_dir,
-                trace_steps=os.environ.get("HALO_GRPO_TRACE_STEPS", "20-22,50-52,59-61"),
-                ranks="0",
             )
         )
     return callbacks

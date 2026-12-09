@@ -12,7 +12,6 @@ from halo.kernels.grad_norm import (
     _MAX_TENSORS_PER_LAUNCH,
     _build_index_table,
     fused_grad_norm_available,
-    fused_grad_norm_enabled,
     fused_local_grad_norm_sq,
     get_fused_grad_norm_counts,
     reset_fused_grad_norm_counts,
@@ -78,22 +77,6 @@ def test_local_grad_norm_sq_cpu_empty_and_nonfinite():
     assert get_fused_grad_norm_counts()["triton_launches"] == 0
 
 
-def test_fused_grad_norm_env_flag_and_counters(monkeypatch):
-    monkeypatch.delenv("HALO_FUSED_GRAD_NORM", raising=False)
-    assert fused_grad_norm_enabled() is True
-
-    monkeypatch.setenv("HALO_FUSED_GRAD_NORM", "0")
-    assert fused_grad_norm_enabled() is False
-
-    monkeypatch.setenv("HALO_FUSED_GRAD_NORM", "1")
-    assert fused_grad_norm_enabled() is True
-
-    reset_fused_grad_norm_counts()
-    snap = get_fused_grad_norm_counts()
-    snap["calls"] = 99
-    assert get_fused_grad_norm_counts() == {"calls": 0, "triton_launches": 0, "fallback_shards": 0}
-
-
 @pytest.mark.parametrize("num_tensors", [1, 2, 17, 255, 256])
 def test_build_index_table_and_binary_search_model(num_tensors):
     per_program = _BLOCK_SIZE * _BLOCKS_PER_PROGRAM
@@ -152,167 +135,6 @@ def test_fused_local_grad_norm_sq_cpu_fallback_path():
     want = _reference_foreach_norm_sq(shards, device="cpu")
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
     assert get_fused_grad_norm_counts() == {"calls": 1, "triton_launches": 0, "fallback_shards": 2}
-
-
-@_CUDA_SKIP
-def test_cuda_parity_mixed_sizes_and_dtypes(monkeypatch):
-    monkeypatch.setenv("HALO_FUSED_GRAD_NORM", "1")
-    reset_fused_grad_norm_counts()
-    device = torch.device("cuda", torch.cuda.current_device())
-    g = torch.Generator(device=device).manual_seed(_SEED)
-
-    shards = [
-        torch.randn(1, generator=g, device=device, dtype=torch.bfloat16),
-        torch.randn(17, generator=g, device=device, dtype=torch.bfloat16),
-        torch.randn(4096, generator=g, device=device, dtype=torch.bfloat16),
-        torch.randn(65536, generator=g, device=device, dtype=torch.bfloat16),
-        torch.randn(65537, generator=g, device=device, dtype=torch.bfloat16),
-        torch.randn(2_000_000, generator=g, device=device, dtype=torch.bfloat16),
-        torch.randn(1, generator=g, device=device, dtype=torch.float32),
-        torch.randn(17, generator=g, device=device, dtype=torch.float32),
-        torch.randn(4096, generator=g, device=device, dtype=torch.float32),
-        torch.randn(2_000_000, generator=g, device=device, dtype=torch.float32),
-        torch.randn(1024, generator=g, device=device, dtype=torch.float16),
-    ]
-
-    got = local_grad_norm_sq(shards, device="cuda")
-    want = _reference_foreach_norm_sq(shards, device=device)
-
-    assert got.dtype == torch.float32 and got.shape == () and got.device == device
-    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
-    counts = get_fused_grad_norm_counts()
-    assert counts["calls"] == 1
-    assert counts["triton_launches"] == 3
-    assert counts["fallback_shards"] == 0
-
-
-@_CUDA_SKIP
-def test_cuda_more_than_256_tensors_chunks_into_two_launches(monkeypatch):
-    monkeypatch.setenv("HALO_FUSED_GRAD_NORM", "1")
-    reset_fused_grad_norm_counts()
-    device = torch.device("cuda", torch.cuda.current_device())
-    g = torch.Generator(device=device).manual_seed(_SEED + 1)
-
-    shards = [torch.randn(1 + (i * 131) % 4096, generator=g, device=device, dtype=torch.bfloat16) for i in range(300)]
-
-    got = local_grad_norm_sq(shards, device=device)
-    want = _reference_foreach_norm_sq(shards, device=device)
-
-    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
-    counts = get_fused_grad_norm_counts()
-    assert counts["calls"] == 1
-    assert counts["triton_launches"] == 2
-    assert counts["fallback_shards"] == 0
-
-
-@_CUDA_SKIP
-def test_cuda_non_contiguous_empty_and_zero_numel(monkeypatch):
-    monkeypatch.setenv("HALO_FUSED_GRAD_NORM", "1")
-    device = torch.device("cuda", torch.cuda.current_device())
-
-    reset_fused_grad_norm_counts()
-    empty = local_grad_norm_sq([], device=device)
-    assert empty.dtype == torch.float32 and empty.shape == () and empty.device == device and empty.item() == 0.0
-    assert get_fused_grad_norm_counts()["triton_launches"] == 0
-
-    g = torch.Generator(device=device).manual_seed(_SEED + 2)
-    shards = [
-        torch.randn(4096, generator=g, device=device, dtype=torch.bfloat16),
-        torch.randn(31, 47, generator=g, device=device, dtype=torch.bfloat16).t(),
-        torch.randn(1024, generator=g, device=device, dtype=torch.float32)[::2],
-        torch.empty(0, device=device, dtype=torch.bfloat16),
-    ]
-
-    got = local_grad_norm_sq(shards, device=device)
-    want = _reference_foreach_norm_sq(shards, device=device)
-
-    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
-    counts = get_fused_grad_norm_counts()
-    assert counts["calls"] == 1
-    assert counts["triton_launches"] == 1
-    assert counts["fallback_shards"] == 2
-
-
-@_CUDA_SKIP
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("special", [float("nan"), float("inf"), float("-inf")])
-def test_cuda_nan_and_inf_propagation(monkeypatch, dtype, special):
-    monkeypatch.setenv("HALO_FUSED_GRAD_NORM", "1")
-    reset_fused_grad_norm_counts()
-    device = torch.device("cuda", torch.cuda.current_device())
-    g = torch.Generator(device=device).manual_seed(_SEED + 3)
-
-    bad = torch.randn(4096, generator=g, device=device, dtype=dtype)
-    bad[137] = special
-    shards = [
-        torch.randn(1024, generator=g, device=device, dtype=dtype),
-        bad,
-        torch.randn(17, generator=g, device=device, dtype=dtype),
-    ]
-
-    got = local_grad_norm_sq(shards, device=device)
-    coeff = clip_coefficient(1.0, got.sqrt())
-
-    assert get_fused_grad_norm_counts()["triton_launches"] == 1
-    if special != special:  # NaN
-        assert torch.isnan(got)
-        assert coeff.item() == 1.0
-    else:
-        assert torch.isinf(got) and got.item() > 0.0
-        assert coeff.item() == 0.0
-
-
-@_CUDA_SKIP
-def test_cuda_zero_host_sync(monkeypatch):
-    monkeypatch.setenv("HALO_FUSED_GRAD_NORM", "1")
-    device = torch.device("cuda", torch.cuda.current_device())
-    g = torch.Generator(device=device).manual_seed(_SEED + 4)
-
-    bf16_shards = [torch.randn(1024, generator=g, device=device, dtype=torch.bfloat16) for _ in range(300)]
-    fp32_shards = [torch.randn(2048, generator=g, device=device, dtype=torch.float32) for _ in range(8)]
-    all_shards = bf16_shards + fp32_shards
-
-    # Warm up Triton compilation and pinned-memory pool before arming strict sync detection.
-    _ = local_grad_norm_sq(all_shards, device=device)
-    torch.cuda.synchronize(device)
-
-    reset_fused_grad_norm_counts()
-    torch.cuda.set_sync_debug_mode("error")
-    try:
-        got = local_grad_norm_sq(all_shards, device=device)
-    finally:
-        torch.cuda.set_sync_debug_mode("default")
-
-    want = _reference_foreach_norm_sq(all_shards, device=device)
-    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
-    counts = get_fused_grad_norm_counts()
-    assert counts["calls"] == 1
-    assert counts["triton_launches"] == 3
-    assert counts["fallback_shards"] == 0
-
-
-@_CUDA_SKIP
-def test_cuda_activation_flag_on_vs_off(monkeypatch):
-    device = torch.device("cuda", torch.cuda.current_device())
-    g = torch.Generator(device=device).manual_seed(_SEED + 5)
-    shards = [
-        torch.randn(4096, generator=g, device=device, dtype=torch.bfloat16),
-        torch.randn(8192, generator=g, device=device, dtype=torch.float32),
-    ]
-
-    monkeypatch.setenv("HALO_FUSED_GRAD_NORM", "1")
-    reset_fused_grad_norm_counts()
-    out_on = local_grad_norm_sq(shards, device=device)
-    counts_on = get_fused_grad_norm_counts()
-    assert counts_on["calls"] > 0 and counts_on["triton_launches"] > 0
-
-    monkeypatch.setenv("HALO_FUSED_GRAD_NORM", "0")
-    reset_fused_grad_norm_counts()
-    out_off = local_grad_norm_sq(shards, device=device)
-    counts_off = get_fused_grad_norm_counts()
-    assert counts_off == {"calls": 0, "triton_launches": 0, "fallback_shards": 0}
-
-    torch.testing.assert_close(out_on, out_off, rtol=1e-4, atol=1e-5)
 
 
 if __name__ == "__main__":

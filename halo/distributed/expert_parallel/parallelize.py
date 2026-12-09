@@ -1,5 +1,6 @@
 """Install each family's ``EP*MoELayer`` over the HuggingFace MoE blocks the EP family roster claims."""
 
+import contextlib
 import logging
 
 import torch.nn as nn
@@ -7,6 +8,7 @@ import torch.nn as nn
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
 from halo.distributed.expert_parallel.families.roster import MOE_LAYER_MAP
+from halo.distributed.expert_parallel.moe_layer import grad_sync as _grad_sync
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.runtime.ranks import is_global_main_process
 from halo.subclass_registry import swap_registered_modules
@@ -67,3 +69,15 @@ def apply_ep_layers(model: nn.Module, ep_config: EPConfig, weights_already_shard
         logger.info(f"Patched {patched} MoE layers for EP with DeepEP")
 
     return model
+
+
+@contextlib.contextmanager
+def deferred_expert_wgrad_scope():
+    """Cross-layer deferred expert-wgrad accumulation scope around ``loss.backward()``."""
+    with _grad_sync.deferred_expert_wgrad_scope():
+        yield
+
+
+def flush_pending_dp_average_grads(ep_layers=None, ep_config=None) -> None:
+    """Drain all in-flight coalesced DP-average gradient reductions."""
+    _grad_sync.flush_pending_dp_average_grads(ep_layers=ep_layers, ep_config=ep_config)

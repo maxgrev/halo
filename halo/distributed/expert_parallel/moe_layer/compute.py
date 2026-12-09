@@ -310,7 +310,9 @@ class EPExpertComputeMixin:
         sync_free = (
             self.ep_size > 1
             and recv_counts is None
-            and bool(getattr(getattr(getattr(self, "dispatcher", None), "backend", None), "_allow_sync_free_counts", False))
+            and bool(
+                getattr(getattr(getattr(self, "dispatcher", None), "backend", None), "_allow_sync_free_counts", False)
+            )
         )
         counts = None if sync_free else (self._require_recv_counts(recv_counts) if self.ep_size > 1 else None)
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
@@ -322,7 +324,11 @@ class EPExpertComputeMixin:
         active_n_ptr = offs[-1:] if (sync_free and tokens.is_cuda) else None
         if active_n_ptr is not None:
             sorted_tokens = MoEGatherPermute.apply(
-                tokens, sorted_token_idx, inv_map, wire_padded_cols if getattr(MoEGatherPermute, "_supports_wire_pad", False) else 0, active_n_ptr
+                tokens,
+                sorted_token_idx,
+                inv_map,
+                wire_padded_cols if getattr(MoEGatherPermute, "_supports_wire_pad", False) else 0,
+                active_n_ptr,
             )
         elif wire_padded_cols and getattr(MoEGatherPermute, "_supports_wire_pad", False):
             sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, wire_padded_cols)

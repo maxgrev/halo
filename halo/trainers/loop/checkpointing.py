@@ -72,7 +72,7 @@ class CheckpointingMixin:
         self._cached_top_level_dst = None
         if getattr(self, "_ep_config", None) is not None:
             try:
-                from halo.distributed.expert_parallel.eplb import restore_eplb_logical_order  # noqa: PLC0415
+                from halo.distributed.expert_parallel.families.eplb import restore_eplb_logical_order  # noqa: PLC0415
 
                 restore_eplb_logical_order(self._top_level_model(), getattr(self, "optimizer", None))
             except ImportError:

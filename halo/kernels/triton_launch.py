@@ -1,16 +1,4 @@
-"""Low-overhead direct launch cache for warmed Triton ``CompiledKernel`` instances.
-
-Triton's ``JITFunction[grid](*args, **kwargs)`` performs Python binder, specialization-key, and global-value checks on
-every call (~15.6 us/call on Triton 3.6). After the first call compiles and caches a ``CompiledKernel``, subsequent
-launches with the same specialization key can invoke ``compiled._run(...)`` directly using
-``torch._C._cuda_getCurrentRawStream`` (~5.4 us/call, ~10 us saved per launch) while preserving identical CUDA kernel
-execution.
-
-Every caller is responsible for passing a ``cache_key`` that uniquely identifies all specialization-sensitive inputs:
-tensor dtypes, 16-byte pointer alignment flags, all ``tl.constexpr`` / meta kwargs (including ``num_warps`` /
-``num_stages``), and exact values or divisibility/unity flags for any runtime integer argument not marked in
-``do_not_specialize``.
-"""
+"""Low-overhead cached Triton kernel launcher bypassing per-launch Python grid/autotune overhead."""
 
 from __future__ import annotations
 
@@ -18,8 +6,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
-
-from halo.env import env_flag
 
 _GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
@@ -31,7 +17,7 @@ _FAST_LAUNCH_MISSES = 0
 
 def triton_fast_launch_enabled() -> bool:
     """Gate direct ``CompiledKernel._run`` dispatch (falls back cleanly to ``jit_fn[grid](...)`` when off)."""
-    return env_flag("HALO_TRITON_FAST_LAUNCH", True)
+    return True
 
 
 def get_triton_fast_launch_hits() -> int:

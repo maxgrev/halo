@@ -17,11 +17,9 @@ from torch import nn
 from transformers import masking_utils
 
 import halo.models.gradient_checkpointing as _gc_mod
-from halo.env import env_flag
 from halo.kernels.fused_relu2 import (
     fused_relu2,
     fused_relu2_enabled,
-    fused_relu2_op,
     is_relu2_activation,
 )
 from halo.kernels.fused_rmsnorm_residual import (
@@ -320,7 +318,7 @@ def _mamba_mixer_zero_cat_forward(mixer: nn.Module, hidden_states: torch.Tensor,
     if (
         torch.is_grad_enabled()
         and active_recompute_scope() is None
-        and env_flag("HALO_NEMOTRON_SSD_FUSE_A_LOG", True)
+        and (True)
         and can_use_nemotron_mamba_memopt(mixer)
         and not any(kwargs.get(k) is not None for k in _MAMBA_STATE_KWARGS)
     ):
@@ -346,7 +344,7 @@ def _mamba_mixer_zero_cat_forward(mixer: nn.Module, hidden_states: torch.Tensor,
         **conv_kwargs,
     ).transpose(1, 2)
 
-    fuse_a_log = env_flag("HALO_NEMOTRON_SSD_FUSE_A_LOG", True)
+    fuse_a_log = True
     a_arg = mixer.A_log if fuse_a_log else -torch.exp(mixer.A_log.float())
     scan_output = nemotron_ssd_split_and_scan(
         conv_out,
@@ -496,7 +494,7 @@ _FAST_MASK_FLASH_IMPLS = frozenset(
 
 def nemotron_fast_mask_enabled() -> bool:
     """Fast-path mask mapping in ``NemotronHModel.forward`` to avoid redundant GPU-blocking host syncs."""
-    return env_flag("HALO_NEMOTRON_FAST_MASK", True)
+    return True
 
 
 def get_nemotron_fast_mask_hits() -> int:
@@ -510,7 +508,7 @@ def reset_nemotron_fast_mask_hits() -> None:
 
 def nemotron_fused_residual_norm_enabled() -> bool:
     """Fuse residual-add + next-layer RMSNorm across consecutive direct Nemotron-H blocks and ``norm_f``."""
-    return env_flag("HALO_NEMOTRON_FUSED_RESIDUAL_NORM", True) and fused_rmsnorm_enabled()
+    return (True) and fused_rmsnorm_enabled()
 
 
 def _is_fused_residual_eligible_tensor(tensor: torch.Tensor) -> bool:
@@ -554,7 +552,7 @@ def _block_can_fuse_residual_norm(mixer_block: nn.Module) -> bool:
 def _block_direct_bucket(
     mixer_block: nn.Module,
     hidden_states: torch.Tensor,
-    token_cache: dict[tuple[int, int] | None, int],
+    token_cache: dict[int | None, int],
 ) -> str | None:
     """Return the direct-execution bucket name when ``mixer_block`` will run without ``CheckpointFunction``, else ``None``."""
     if not (
@@ -578,12 +576,12 @@ def _block_direct_bucket(
     high_max = getattr(gc_func, "_high_max_tokens", 0)
     if max(direct_max, selective_max, high_max) <= 0:
         return None
-    token_sync_spec = getattr(gc_func, "_token_sync_spec", None)
-    cache_key = (id(token_sync_spec[0]), token_sync_spec[1]) if token_sync_spec is not None else None
+    token_sync_fn = getattr(gc_func, "_token_sync_fn", None)
+    cache_key = id(token_sync_fn) if token_sync_fn is not None else None
     num_tokens = token_cache.get(cache_key)
     if num_tokens is None:
         local_tokens = hidden_states.numel() // hidden_states.shape[-1]
-        num_tokens = _gc_mod._resolve_rank_uniform_tokens(local_tokens, hidden_states.device, token_sync_spec)
+        num_tokens = token_sync_fn(local_tokens, hidden_states.device) if token_sync_fn is not None else local_tokens
         token_cache[cache_key] = num_tokens
     if direct_max > 0 and num_tokens <= direct_max:
         return "direct_hits"
@@ -597,7 +595,7 @@ def _block_direct_bucket(
 def _block_will_run_direct(
     mixer_block: nn.Module,
     hidden_states: torch.Tensor,
-    token_cache: dict[tuple[int, int] | None, int],
+    token_cache: dict[int | None, int],
 ) -> bool:
     """True when ``mixer_block`` will execute directly without wrapping in ``CheckpointFunction``."""
     return _block_direct_bucket(mixer_block, hidden_states, token_cache) is not None
@@ -674,10 +672,10 @@ def _patch_block_forward() -> None:
                     and prev_residual.dtype == hidden_states.dtype
                 )
             )
-            and env_flag("HALO_NEMOTRON_FUSED_ADD_RMSNORM_MAMBA", True)
+            and (True)
             and nemotron_mamba_zero_cat_enabled()
             and nemotron_ssd_enabled()
-            and env_flag("HALO_NEMOTRON_SSD_FUSE_A_LOG", True)
+            and (True)
         ):
             mixer = self.mixer
             if (
@@ -745,13 +743,13 @@ def _patch_block_forward() -> None:
                     and prev_residual.dtype == hidden_states.dtype
                 ):
                     failed.append("prev_residual")
-                if not env_flag("HALO_NEMOTRON_FUSED_ADD_RMSNORM_MAMBA", True):
+                if not (True):
                     failed.append("fused_flag")
                 if not nemotron_mamba_zero_cat_enabled():
                     failed.append("zero_cat_flag")
                 if not nemotron_ssd_enabled():
                     failed.append("ssd_flag")
-                if not env_flag("HALO_NEMOTRON_SSD_FUSE_A_LOG", True):
+                if not (True):
                     failed.append("fuse_a_log_flag")
                 if (
                     mixer._forward_hooks
@@ -785,7 +783,7 @@ def _patch_block_forward() -> None:
                     self.block_type == "moe"
                     and hidden_states.numel() // hidden_states.shape[-1] > 32768
                     and getattr(self.mixer, "_supports_norm_recompute_flat", False)
-                    and env_flag("HALO_NEMOTRON_MOE_RECOMPUTE_FLAT", True)
+                    and (True)
                 ):
                     residual, hidden_states, norm_rstd = fused_add_rmsnorm_with_rstd(
                         prev_residual, hidden_states, norm.weight, norm.variance_epsilon
@@ -862,59 +860,6 @@ def _patch_gated_norm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
-_COMPILE_MLP_HITS = 0
-_COMPILED_RELU2_MLP = None
-
-
-def nemotron_compile_mlp_enabled() -> bool:
-    """Opt-in ``dynamic=False`` regional ``torch.compile`` on ``NemotronHMLP`` (default False)."""
-    return env_flag("HALO_NEMOTRON_COMPILE_MLP", False) and env_flag("HALO_NEMOTRON_KERNELS", True)
-
-
-def get_nemotron_compile_mlp_hits() -> int:
-    return _COMPILE_MLP_HITS
-
-
-def reset_nemotron_compile_mlp_hits() -> None:
-    global _COMPILE_MLP_HITS
-    _COMPILE_MLP_HITS = 0
-
-
-def _relu2_mlp_functional(
-    x: torch.Tensor,
-    up_weight: torch.Tensor,
-    up_bias: torch.Tensor | None,
-    down_weight: torch.Tensor,
-    down_bias: torch.Tensor | None,
-) -> torch.Tensor:
-    return F.linear(fused_relu2_op(F.linear(x, up_weight, up_bias)), down_weight, down_bias)
-
-
-def _get_compiled_relu2_mlp():
-    global _COMPILED_RELU2_MLP
-    if _COMPILED_RELU2_MLP is None:
-        _COMPILED_RELU2_MLP = torch.compile(_relu2_mlp_functional, dynamic=False, fullgraph=True)
-    return _COMPILED_RELU2_MLP
-
-
-def _is_plain_cuda_linear(proj: object) -> bool:
-    if type(proj) is not nn.Linear:
-        return False
-    if proj._forward_hooks or proj._forward_pre_hooks or proj._backward_hooks or proj._backward_pre_hooks:
-        return False
-    w = proj.weight
-    if type(w) not in (torch.Tensor, nn.Parameter) or not w.is_cuda:
-        return False
-    b = proj.bias
-    return b is None or (type(b) in (torch.Tensor, nn.Parameter) and b.is_cuda)
-
-
-def _can_use_compiled_mlp(mlp: nn.Module) -> bool:
-    return _is_plain_cuda_linear(getattr(mlp, "up_proj", None)) and _is_plain_cuda_linear(
-        getattr(mlp, "down_proj", None)
-    )
-
-
 def _patch_mlp() -> None:
     mlp_cls = nemotron_modeling.NemotronHMLP
     if getattr(mlp_cls.forward, "_halo_nemotron_patched", False):
@@ -930,21 +875,6 @@ def _patch_mlp() -> None:
                 self._halo_uses_relu2 = uses_relu2
                 self._halo_latched_act_fn = self.act_fn
             if uses_relu2:
-                if (
-                    not torch.compiler.is_compiling()
-                    and nemotron_compile_mlp_enabled()
-                    and type(x) in (torch.Tensor, nn.Parameter)
-                    and _can_use_compiled_mlp(self)
-                ):
-                    global _COMPILE_MLP_HITS
-                    _COMPILE_MLP_HITS += 1
-                    return _get_compiled_relu2_mlp()(
-                        x,
-                        self.up_proj.weight,
-                        self.up_proj.bias,
-                        self.down_proj.weight,
-                        self.down_proj.bias,
-                    )
                 return self.down_proj(fused_relu2(self.up_proj(x)))
         return original_forward(self, x)
 
@@ -1182,14 +1112,14 @@ def _patch_model_forward() -> None:
                             mixer._halo_mamba_rank_from_top = mamba_rank
                             mamba_rank += 1
                 self._halo_mamba_ranks_tagged = True
-            token_cache: dict[tuple[int, int] | None, int] = {}
+            token_cache: dict[int | None, int] = {}
             layer_direct_buckets = [_block_direct_bucket(blk, hidden_states, token_cache) for blk in layers]
             layer_fusable = [
                 layer_direct_buckets[i] is not None and _block_can_fuse_residual_norm(blk)
                 for i, blk in enumerate(layers)
             ]
             norm_f_fusable = _is_plain_nemotron_rms_norm(self.norm_f)
-            direct_fast_call_enabled = env_flag("HALO_NEMOTRON_DIRECT_LAYER_FAST_CALL", True)
+            direct_fast_call_enabled = True
 
             pending_res: torch.Tensor | None = None
             pending_delta: torch.Tensor | None = None

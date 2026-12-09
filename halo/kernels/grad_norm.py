@@ -1,10 +1,4 @@
-"""1-launch binary-searched multi-tensor Triton L2 gradient-norm squared reducer.
-
-Replaces hundreds of ``torch._foreach_norm`` kernel launches on CUDA with one Triton launch per dtype
-(chunked at 256 tensors) that binary-searches a pinned int64 index table per program, accumulates squared
-elements in FP32 registers, and atomically reduces one FP32 scalar per 65,536-element program into a
-single device-resident 0-dim scalar with zero host synchronizations.
-"""
+"""Single-pass multi-tensor Triton L2 gradient-norm and global clip-scale kernel."""
 
 from __future__ import annotations
 
@@ -13,8 +7,6 @@ import threading
 from collections import defaultdict
 
 import torch
-
-from halo.env import env_flag
 
 try:
     import triton
@@ -51,7 +43,7 @@ _FUSED_GRAD_NORM_COUNTS: dict[str, int] = {
 
 def fused_grad_norm_enabled() -> bool:
     """Read dynamically so shared-weights in-process A/B benchmarks can toggle without reloading."""
-    return env_flag("HALO_FUSED_GRAD_NORM", True)
+    return True
 
 
 def fused_grad_norm_available() -> bool:

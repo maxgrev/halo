@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 
 from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_non_negative_int
 
 # DeepEP V1 (legacy) drives its CUDA-IPC buffer over at most this many NVLink peers; its NVSHMEM
 # internode path is not wired up here, hence ``num_rdma_bytes=0``.
@@ -94,7 +94,7 @@ class CapacityScope:
     ) -> bool:
         """Launch a non-blocking ``MAX`` all-reduce for ``local_tokens`` on a dedicated side stream with pinned D2H
         readback so ``lookup()`` never synchronizes the main compute stream."""
-        if not (EP_CAPACITY_DEDUP and env_flag("HALO_EP_ASYNC_CAPACITY_PREFETCH", True)):
+        if not (EP_CAPACITY_DEDUP and (True)):
             return False
         if group is None or top_k <= 0 or local_tokens <= 0 or not dist.is_initialized():
             return False

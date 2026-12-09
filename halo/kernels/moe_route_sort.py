@@ -227,7 +227,9 @@ def counting_sort_forward_cuda(
     """
     n_rows, top_k = experts.shape
     device = experts.device
-    dev_idx = device.index if device.index is not None else (torch.cuda.current_device() if device.type == "cuda" else 0)
+    dev_idx = (
+        device.index if device.index is not None else (torch.cuda.current_device() if device.type == "cuda" else 0)
+    )
     k_pad = triton.next_power_of_2(top_k)
     rows = _BLOCK_SLOTS // k_pad
     e_pad = triton.next_power_of_2(num_local_experts)
@@ -371,7 +373,9 @@ def counting_sort_backward_cuda(
         n_slots = dest.numel()
         grad_out = torch.empty(n_slots, dtype=sorted_weights_grad.dtype, device=sorted_weights_grad.device)
         if n_slots > 0:
-            sorted_grad = sorted_weights_grad if sorted_weights_grad.is_contiguous() else sorted_weights_grad.contiguous()
+            sorted_grad = (
+                sorted_weights_grad if sorted_weights_grad.is_contiguous() else sorted_weights_grad.contiguous()
+            )
             dest_c = dest if dest.is_contiguous() else dest.contiguous()
             n_valid = sorted_grad.shape[0]
             has_active = active_rows_ptr is not None

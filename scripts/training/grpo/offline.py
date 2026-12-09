@@ -42,7 +42,6 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
-from halo.env import env_flag
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
@@ -194,7 +193,7 @@ def main():
         and not model_config.attn_implementation
         and offline_grpo_config.use_chunked_grpo_logprobs
         and not parallelism_config.is_cp_mode
-        and env_flag("HALO_OFFLINE_GRPO_FLASH_ATTN", True)
+        and (True)
         and preferred_flash_impl() == "flash_attention_3"
     ):
         requested_attn = None

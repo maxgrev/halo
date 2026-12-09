@@ -1,10 +1,4 @@
-"""Lossless Dynamic Expert Parallelism Load Balancing (EPLB).
-
-Periodically re-assigns logical experts to physical EP slots via deterministic LPT cardinality-constrained bin
-packing and migrates expert parameters (plus optimizer state tensors and gradients) in-place across the EP group via
-``dist.all_to_all_single``. Routing biases, load counters, and checkpoints stay in canonical logical expert space,
-while DeepEP dispatch translates logical IDs through ``_eplb_l2p_dev`` with zero extra collectives per step.
-"""
+"""Lossless dynamic Expert Parallelism Load Balancing (EPLB) across the EP group."""
 
 from __future__ import annotations
 
@@ -384,7 +378,9 @@ def rebalance_ep_layers(
             )
             return 0
         paired = [
-            (idx, mod) for idx, mod in enumerate(routers) if _is_eligible_eplb_layer(mod, expected_num_experts=count_num_experts)
+            (idx, mod)
+            for idx, mod in enumerate(routers)
+            if _is_eligible_eplb_layer(mod, expected_num_experts=count_num_experts)
         ]
     else:
         candidates = [m for m in model.modules() if getattr(m, "_eplb_supported", False)]

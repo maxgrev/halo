@@ -1,3 +1,5 @@
+from halo.trainers.parallelism.ep_layers import _resolve_rank_uniform_tokens
+
 #!/usr/bin/env python
 """The EP checkpoint scope EP's recompute replays from. A second dispatch invalidates the backward node's handle;
 the pass counter is the signal, as non-reentrant enables grad on both passes."""
@@ -25,7 +27,6 @@ from halo.env import env_pinned
 from halo.models.gradient_checkpointing import (
     RecomputeScope,
     _is_attention_layer,
-    _resolve_rank_uniform_tokens,
     active_recompute_scope,
     enable_scoped_gradient_checkpointing,
     get_checkpoint_scope_hits,
@@ -33,7 +34,7 @@ from halo.models.gradient_checkpointing import (
     reset_checkpoint_scope_hits,
     scoped_checkpoint_func,
 )
-from halo.trainers.parallelism.ep_layers import _resolve_ep_adaptive_gc_thresholds, _resolve_ep_high_gc_budget
+from halo.trainers.parallelism.ep_layers import _resolve_ep_high_gc_budget
 
 LAYERS, TOKENS, HIDDEN = 6, 16, 8
 
@@ -545,64 +546,6 @@ def test_selective_gc_does_not_bypass_non_hybrid_models():
     ]
 
 
-def test_resolve_ep_adaptive_gc_thresholds_env_and_topology_gates():
-    ep8 = SimpleNamespace(ep_size=8)
-    ep1 = SimpleNamespace(ep_size=1)
-    zero2 = SimpleNamespace(is_pp_mode=False, fsdp_reshard_after_forward=False)
-    zero3 = SimpleNamespace(is_pp_mode=False, fsdp_reshard_after_forward=True)
-    pp = SimpleNamespace(is_pp_mode=True, fsdp_reshard_after_forward=False)
-    b200 = SimpleNamespace(total_memory=180 * (1024**3))
-    h200 = SimpleNamespace(total_memory=140 * (1024**3))
-    h100 = SimpleNamespace(total_memory=80 * (1024**3))
-
-    with (
-        patch("halo.trainers.parallelism.ep_layers.torch.cuda.is_available", return_value=True),
-        patch("halo.trainers.parallelism.ep_layers.current_device", return_value=0),
-        patch("halo.trainers.parallelism.ep_layers.torch.cuda.get_device_properties", return_value=h200),
-        env_pinned("HALO_EP_ADAPTIVE_GC", "1"),
-        env_pinned("HALO_EP_DIRECT_GC_MAX_TOKENS", ""),
-        env_pinned("HALO_EP_SELECTIVE_GC_MAX_TOKENS", ""),
-    ):
-        assert _resolve_ep_adaptive_gc_thresholds(ep8, zero2) == (8192, 16384)
-        assert _resolve_ep_adaptive_gc_thresholds(ep1, zero2) == (0, 0)
-        assert _resolve_ep_adaptive_gc_thresholds(ep8, zero3) == (0, 0)
-        assert _resolve_ep_adaptive_gc_thresholds(ep8, pp) == (0, 0)
-
-        # HALO_EP_SELECTIVE_GC_MAX_TOKENS=0 cleanly disables selective mode while keeping direct mode.
-        with env_pinned("HALO_EP_SELECTIVE_GC_MAX_TOKENS", "0"):
-            assert _resolve_ep_adaptive_gc_thresholds(ep8, zero2) == (8192, 0)
-
-        with env_pinned("HALO_EP_SELECTIVE_GC_MAX_TOKENS", "-1"):
-            assert _resolve_ep_adaptive_gc_thresholds(ep8, zero2) == (8192, 0)
-
-        # Disabling HALO_EP_DIRECT_GC_MAX_TOKENS disables selective mode too.
-        with env_pinned("HALO_EP_DIRECT_GC_MAX_TOKENS", "0"):
-            assert _resolve_ep_adaptive_gc_thresholds(ep8, zero2) == (0, 0)
-
-        with env_pinned("HALO_EP_ADAPTIVE_GC", "0"):
-            assert _resolve_ep_adaptive_gc_thresholds(ep8, zero2) == (0, 0)
-
-    with (
-        patch("halo.trainers.parallelism.ep_layers.torch.cuda.is_available", return_value=True),
-        patch("halo.trainers.parallelism.ep_layers.current_device", return_value=0),
-        patch("halo.trainers.parallelism.ep_layers.torch.cuda.get_device_properties", return_value=b200),
-        env_pinned("HALO_EP_ADAPTIVE_GC", "1"),
-        env_pinned("HALO_EP_DIRECT_GC_MAX_TOKENS", ""),
-        env_pinned("HALO_EP_SELECTIVE_GC_MAX_TOKENS", ""),
-    ):
-        assert _resolve_ep_adaptive_gc_thresholds(ep8, zero2) == (8192, 24576)
-
-    with (
-        patch("halo.trainers.parallelism.ep_layers.torch.cuda.is_available", return_value=True),
-        patch("halo.trainers.parallelism.ep_layers.current_device", return_value=0),
-        patch("halo.trainers.parallelism.ep_layers.torch.cuda.get_device_properties", return_value=h100),
-        env_pinned("HALO_EP_ADAPTIVE_GC", "1"),
-        env_pinned("HALO_EP_DIRECT_GC_MAX_TOKENS", ""),
-        env_pinned("HALO_EP_SELECTIVE_GC_MAX_TOKENS", ""),
-    ):
-        assert _resolve_ep_adaptive_gc_thresholds(ep8, zero2) == (0, 0)
-
-
 def test_is_attention_layer_detection():
     assert _is_attention_layer(_HybridCheckpointedBlock(4, block_type="attention"))
     assert _is_attention_layer(_HybridCheckpointedBlock(4, use_attn_mixer=True))
@@ -852,40 +795,21 @@ def test_resolve_ep_high_gc_budget_env_and_vram_gates():
         patch("halo.trainers.parallelism.ep_layers.current_device", return_value=0),
         patch("halo.trainers.parallelism.ep_layers.torch.cuda.get_device_properties", return_value=h200),
         env_pinned("HALO_EP_ADAPTIVE_GC", "1"),
-        env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", ""),
-        env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", ""),
     ):
-        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (49152, 29)
+        assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (32768, 29)
         assert _resolve_ep_high_gc_budget(ep1, zero2, 8192, 16384) == (0, 0)
         assert _resolve_ep_high_gc_budget(ep8, zero3, 8192, 16384) == (0, 0)
         assert _resolve_ep_high_gc_budget(ep8, pp, 8192, 16384) == (0, 0)
         assert _resolve_ep_high_gc_budget(ep8, zero2, 0, 0) == (0, 0)
 
-        with env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", "0"):
-            assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (0, 0)
-
-        with env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", "16384"):
-            assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (0, 0)
-
-        with env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", "0"):
-            assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (0, 0)
-
         with env_pinned("HALO_EP_ADAPTIVE_GC", "0"):
             assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (0, 0)
-
-        with (
-            env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", "32768"),
-            env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", "10"),
-        ):
-            assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (32768, 10)
 
     with (
         patch("halo.trainers.parallelism.ep_layers.torch.cuda.is_available", return_value=True),
         patch("halo.trainers.parallelism.ep_layers.current_device", return_value=0),
         patch("halo.trainers.parallelism.ep_layers.torch.cuda.get_device_properties", return_value=b200),
         env_pinned("HALO_EP_ADAPTIVE_GC", "1"),
-        env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", ""),
-        env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", ""),
     ):
         assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 24576) == (49152, 29)
 
@@ -894,8 +818,6 @@ def test_resolve_ep_high_gc_budget_env_and_vram_gates():
         patch("halo.trainers.parallelism.ep_layers.current_device", return_value=0),
         patch("halo.trainers.parallelism.ep_layers.torch.cuda.get_device_properties", return_value=h100),
         env_pinned("HALO_EP_ADAPTIVE_GC", "1"),
-        env_pinned("HALO_EP_HIGH_GC_MAX_TOKENS", ""),
-        env_pinned("HALO_EP_HIGH_GC_MAX_LAYERS", ""),
     ):
         assert _resolve_ep_high_gc_budget(ep8, zero2, 8192, 16384) == (0, 0)
 

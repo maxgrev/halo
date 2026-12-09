@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import threading
 from collections import deque
 from collections.abc import Callable
@@ -25,7 +24,6 @@ from halo.distributed.expert_parallel.moe_layer.grad_sync import (
     register_side_compute_stream,
 )
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
-from halo.env import env_flag, env_float, env_non_negative_int
 from halo.kernels import moe_permute
 from halo.kernels.fused_relu2 import fused_relu2, fused_relu2_enabled, is_relu2_activation
 from halo.kernels.fused_rmsnorm_residual import launch_rmsnorm_apply_rstd
@@ -33,16 +31,12 @@ from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.moe_route_sort import counting_sort_backward_cuda, counting_sort_forward_cuda
 from halo.kernels.nemotron_memopt import (
     _MEMOPT_HITS,
-    _offload_tensor_async,
-    _pop_and_prefetch_prev,
     _relu2_bwd,
     _relu2_bwd_and_router_wgrad_kernel,
     _relu2_fwd,
-    _restore_offloaded_tensor,
     nemotron_memopt_ffn_and_unpermute,
     nemotron_memopt_ffn_enabled,
     nemotron_memopt_shared_mlp,
-    should_offload_layer,
     should_recompute_shared_h_layer,
     should_recompute_up_layer,
 )
@@ -63,7 +57,7 @@ def _pace_moe_launch_ahead(device: torch.device) -> None:
     """Keep CPU launch-ahead bounded to ``depth`` MoE layers (~12-16 ms of GPU queue = 0 GPU idle) so
     PyTorch's caching allocator continuously reclaims cross-stream ``record_stream`` blocks instead of
     accumulating 46+ layers of delayed-free HBM and triggering ``cudaMalloc`` retries."""
-    depth = env_non_negative_int("HALO_NEMOTRON_MOE_PACER_DEPTH", 4)
+    depth = 4
     if depth <= 0 or device.type != "cuda" or not torch.cuda.is_available():
         return
     idx = device.index if device.index is not None else torch.cuda.current_device()
@@ -81,6 +75,8 @@ def _pace_moe_launch_ahead(device: torch.device) -> None:
     if old_evt is not None and not old_evt.query():
         old_evt.synchronize()
     evt.record(torch.cuda.current_stream(device))
+
+
 _MEMOPT_HITS.setdefault("async_dispatch_overlap", 0)
 _MEMOPT_HITS.setdefault("dual_chunk_moe_fwd", 0)
 _MEMOPT_HITS.setdefault("fused_relu2_fwd_bwd", 0)
@@ -115,7 +111,7 @@ _DEFERRED_WGRAD_HITS: dict[str, int] = {
 def nemotron_cross_layer_defer_wgrad_enabled() -> bool:
     """Defer EP-local routed expert ``dW_down`` / ``dW_up`` across layers to end-of-backward to collapse per-layer
     DeepEP barrier straggler skew and overlap tail FSDP2/DP collectives."""
-    return env_flag("HALO_NEMOTRON_CROSS_LAYER_DEFER_WGRAD", True)
+    return True
 
 
 def get_nemotron_deferred_wgrad_hits() -> dict[str, int]:
@@ -149,16 +145,10 @@ def _should_defer_wgrad_layer(layer_key: int, n_tokens: int) -> bool:
     first ``K`` MoE layers in forward order (default 23 for ``<= 16384`` tokens and 15 for ``> 16384`` tokens when
     ``MAX_TOKENS`` is raised; i.e. the LAST ``K`` MoE layers executed in backward, after forward activations have freed
     and directly overlapping tail FSDP2 ReduceScatter + DP AllReduce)."""
-    max_tokens = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_TOKENS", 16384)
-    if n_tokens > max_tokens:
+    if n_tokens > 16384:
         _DEFERRED_WGRAD_HITS["skip_max_tokens"] += 1
         return False
-    if os.environ.get("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS") is not None:
-        max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS", 23)
-    elif n_tokens <= 16384:
-        max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_SMALL", 23)
-    else:
-        max_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_MAX_LAYERS_LARGE", 15)
+    max_layers = 23 if n_tokens <= 16384 else 15
     if max_layers <= 0:
         _DEFERRED_WGRAD_HITS["skip_max_layers"] += 1
         return False
@@ -200,7 +190,7 @@ def _can_defer_expert_param(param: Any) -> bool:
 def _has_defer_hbm_headroom(device: torch.device, extra_bytes: int) -> bool:
     if device.type != "cuda":
         return True
-    max_frac = env_float("HALO_NEMOTRON_DEFER_WGRAD_MAX_HBM_FRAC", 0.90)
+    max_frac = 0.90
     if max_frac <= 0.0:
         _DEFERRED_WGRAD_HITS["hbm_skipped"] += 1
         return False
@@ -287,14 +277,13 @@ def _maybe_flush_deferred_wgrad_window(*, layer_key: int | None, n_tokens: int) 
     """
     if _DEFERRED_WGRAD_QUEUED_BYTES <= 0 or layer_key is None:
         return 0
-    if os.environ.get("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW") is not None:
-        window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW", 0)
-    elif n_tokens <= 4096:
-        window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_SMALL", 0)
+    small_vram = bool(_DEVICE_TOTAL_VRAM) and min(_DEVICE_TOTAL_VRAM.values()) < 100 * (1024**3)
+    if n_tokens <= 4096 and not small_vram:
+        window_layers = 0
     elif n_tokens <= 16384:
-        window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_MID", 6)
+        window_layers = 6
     else:
-        window_layers = env_non_negative_int("HALO_NEMOTRON_DEFER_WGRAD_FLUSH_WINDOW_LARGE", 3)
+        window_layers = 3
     if window_layers <= 0:
         return 0
     with _DEFERRED_WGRAD_LOCK:
@@ -313,19 +302,17 @@ register_deferred_expert_wgrad_flusher(flush_deferred_expert_wgrads)
 
 def moe_place_fast_scatter_enabled() -> bool:
     """Skip the two inverse/row-sort passes in ``_place_kernel`` via direct unsorted scatter into ``dest``/``inv_map``."""
-    return env_flag("HALO_MOE_PLACE_FAST_SCATTER", True)
+    return True
 
 
 def nemotron_fused_relu2_fwd_bwd_enabled() -> bool:
     """Fuse ``_relu2_fwd`` + ``_relu2_bwd_and_router_wgrad`` into one pass over ``up_out`` in routed backward."""
-    return env_flag("HALO_NEMOTRON_FUSED_RELU2_FWD_BWD", True)
+    return True
 
 
 def nemotron_save_relu2_small_enabled(n_tokens: int) -> bool:
     """Save ``act_out = relu2(up_out)`` across small-batch forwards (``<= 8192`` tokens) to skip recompute in backward."""
-    return env_flag("HALO_NEMOTRON_SAVE_RELU2_SMALL", True) and n_tokens <= env_non_negative_int(
-        "HALO_NEMOTRON_SAVE_RELU2_MAX_TOKENS", 8192
-    )
+    return (True) and n_tokens <= (8192)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -593,7 +580,7 @@ def _routed_chunk_forward(
 ) -> tuple[torch.Tensor, tuple[Any, ...]]:
     """Run local routed expert forward (sort -> permute -> grouped_mm up -> relu2 -> grouped_mm down -> unpermute)."""
     fixed_cap = recv_counts is None
-    track_active_rows = fixed_cap and env_flag("HALO_MOE_ACTIVE_ROWS_SKIP", True)
+    track_active_rows = fixed_cap and (True)
     sorted_inv_map = not moe_place_fast_scatter_enabled()
     if recv_x.is_cuda:
         if track_active_rows:
@@ -618,15 +605,17 @@ def _routed_chunk_forward(
             )
         else:
             active_rows_ptr = None
-            sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map, sort_dest = counting_sort_forward_cuda(
-                recv_topk_idx,
-                recv_topk_weights,
-                num_local_experts,
-                recv_counts,
-                allow_nonlocal=fixed_cap,
-                zero_init_token_idx=False,
-                out_weight_dtype=output_dtype,
-                sorted_inv_map=sorted_inv_map,
+            sorted_token_idx, sorted_weights, _sorted_expert_ids, offs, inv_map, sort_dest = (
+                counting_sort_forward_cuda(
+                    recv_topk_idx,
+                    recv_topk_weights,
+                    num_local_experts,
+                    recv_counts,
+                    allow_nonlocal=fixed_cap,
+                    zero_init_token_idx=False,
+                    out_weight_dtype=output_dtype,
+                    sorted_inv_map=sorted_inv_map,
+                )
             )
     elif track_active_rows:
         (
@@ -843,9 +832,7 @@ def _routed_chunk_backward(
         if is_cuda:
             grad_act, _ = grouped_mm_grads(up_out, down_w_c, grad_expert, offs, True, False)
             act_out = torch.empty_like(up_out)
-            inplace_dx = (
-                grad_act.dtype == up_out.dtype and grad_act.shape == up_out.shape and grad_act.is_contiguous()
-            )
+            inplace_dx = grad_act.dtype == up_out.dtype and grad_act.shape == up_out.shape and grad_act.is_contiguous()
             grad_up_out = grad_act if inplace_dx else torch.empty_like(up_out)
             gw_f32 = (
                 torch.empty((n_sorted,), device=up_out.device, dtype=torch.float32)
@@ -1164,7 +1151,7 @@ def _routed_chunk_backward(
 
 def nemotron_async_moe_overlap_enabled() -> bool:
     """Zero-side-stream native DeepEP ``async_finish=True`` + ``SharedMLP`` dual-window overlap."""
-    return env_flag("HALO_NEMOTRON_ASYNC_MOE_OVERLAP", True) and nemotron_memopt_ffn_enabled()
+    return (True) and nemotron_memopt_ffn_enabled()
 
 
 def get_nemotron_async_moe_overlap_hits() -> int:
@@ -1387,7 +1374,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         )
 
         disp_evt = None
-        if env_flag("HALO_NEMOTRON_ASYNC_DISPATCH_OVERLAP", True) and hasattr(backend, "dispatch_forward_async"):
+        if (True) and hasattr(backend, "dispatch_forward_async"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts, disp_evt = backend.dispatch_forward_async(
                 flat_wire, experts_c, weights_f32
             )
@@ -1412,7 +1399,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         del flat_wire, experts_c, weights_f32
 
         fixed_cap_dispatch = recv_counts is None
-        disable_save_act_fixed_cap = fixed_cap_dispatch and env_flag("HALO_NEMOTRON_FIXED_CAP_NO_SAVE_ACT", True)
+        disable_save_act_fixed_cap = fixed_cap_dispatch and (True)
         save_act = (
             (not offload)
             and (not recompute_up)
@@ -1456,11 +1443,8 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         )
         recv_weights_shape = recv_topk_weights.shape
         save_recv_x = (
-            (
-                flat.shape[0] > env_non_negative_int("HALO_NEMOTRON_MOE_SAVE_RECV_X_MIN_TOKENS", 32768)
-                or (fixed_cap and env_flag("HALO_NEMOTRON_FIXED_CAP_SAVE_RECV_X", True))
-            )
-            and env_flag("HALO_NEMOTRON_MOE_SAVE_RECV_X", True)
+            (flat.shape[0] > (32768) or (fixed_cap and (True)))
+            and (True)
             and wire_padded_cols == 0
             and recv_x.is_contiguous()
             and recv_x.shape[0] * 10 < sorted_tokens.shape[0] * 8
@@ -1541,24 +1525,14 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             saved_shared_h = shared_h
             ctx.recompute_shared_h = False
 
-        if offload and up_out.is_cuda and up_out.numel() > 0:
-            offload_handle = _offload_tensor_async(up_out, kind="ffn")
+        if recompute_up:
             del up_out
             saved_up_out = None
             saved_act = None
-            ctx._offload_handle = offload_handle
-            ctx.recompute_up = False
-            _MEMOPT_HITS["ffn_offload"] += 1
-        elif recompute_up:
-            del up_out
-            saved_up_out = None
-            saved_act = None
-            ctx._offload_handle = None
             ctx.recompute_up = True
             _MEMOPT_HITS["ffn_recompute_up"] += 1
         else:
             saved_up_out = up_out
-            ctx._offload_handle = None
             ctx.recompute_up = False
             if saved_act is not None:
                 _MEMOPT_HITS["save_relu2_small"] = _MEMOPT_HITS.get("save_relu2_small", 0) + 1
@@ -1615,8 +1589,6 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             norm_rstd,
             norm_w,
         ) = ctx.saved_tensors
-        offload_handle = ctx._offload_handle
-        ctx._offload_handle = None
         defer_up_param = getattr(ctx, "_up_param", None)
         defer_down_param = getattr(ctx, "_down_param", None)
         ctx._up_param = None
@@ -1634,16 +1606,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         needs_shared_up = ctx.needs_input_grad[5]
         needs_shared_down = ctx.needs_input_grad[6]
         needs_routed_up_stage = needs_flat or needs_up
-        needs_routed_any = needs_routed_up_stage or needs_weights or needs_down
         needs_shared_any = needs_flat or needs_shared_up or needs_shared_down
-
-        if offload_handle is not None:
-            if needs_routed_any:
-                up_out = _restore_offloaded_tensor(offload_handle, prefetch_hit_key="ffn_prefetch")
-                _MEMOPT_HITS["ffn_reload"] += 1
-            else:
-                _pop_and_prefetch_prev(offload_handle.dev_idx, offload_handle, None)
-                offload_handle.release()
 
         hidden = ctx.flat_hidden
         output_dtype = ctx.output_dtype
@@ -1654,9 +1617,6 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         sd_w = shared_down_w.to(output_dtype)
 
         # Window B1: launch DeepEP combine_backward FIRST, overlap SharedMLP BWD Part 1 on current_stream.
-        # defer_dw_up defaults to False because CUTLASS persistent-CTA grouped_mm (dW_up) contends with DeepEP
-        # dispatch_backward in Window B2 while non-persistent cuBLAS SharedMLP Part 2 co-executes cleanly.
-        defer_dw_up = env_flag("HALO_NEMOTRON_ASYNC_MOE_DEFER_DW_UP", False)
         grad_unperm, combine_bwd_evt = ctx.backend.combine_backward_async(grad_out_wire, ctx.handle)
 
         grad_shared_down_w = None
@@ -1679,30 +1639,10 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
                     a_2d = _relu2_fwd(h_2d)
                     grad_shared_down_w = torch.mm(grad_out_c.t(), a_2d)
                     del a_2d
-                if defer_dw_up:
-                    if needs_flat or needs_shared_up:
-                        grad_a = torch.mm(grad_out_c, sd_w)
-                        grad_h = _relu2_bwd(h_2d, grad_a)
-                        del grad_a, h_2d
-                        grad_a = None
-                        h_2d = None
-                        if needs_shared_up:
-                            grad_shared_up_w = torch.mm(grad_h.t(), flat_c)
-                        if needs_flat:
-                            grad_flat_shared = torch.mm(grad_h, su_w)
-                        del grad_h
-                    elif h_2d is not None:
-                        del h_2d
-                        h_2d = None
-                elif (not ctx.recompute_shared_h) and (needs_flat or needs_shared_up):
+                if (not ctx.recompute_shared_h) and (needs_flat or needs_shared_up):
                     grad_a = torch.mm(grad_out_c, sd_w)
 
         del grad_out_wire, norm_res, norm_rstd, norm_w
-        if defer_dw_up:
-            del grad_out_c
-            if flat_c is not None:
-                del flat_c
-                flat_c = None
 
         if sorted_tokens is None and saved_recv_x is not None:
             if needs_routed_up_stage or ctx.recompute_up:
@@ -1737,7 +1677,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             needs_weights=needs_weights,
             needs_up=needs_up,
             needs_down=needs_down,
-            defer_dw_up=defer_dw_up,
+            defer_dw_up=False,
             saved_a=saved_act,
             sorted_inv_map=ctx.sorted_inv_map,
             defer_down_param=defer_down_param,
@@ -1745,7 +1685,7 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
         )
         del grad_unperm, sorted_tokens, up_out, saved_act
 
-        # Window B2: launch DeepEP dispatch_backward FIRST, overlap routed dW_up (or SharedMLP Part 2) on current_stream.
+        # Window B2: launch DeepEP dispatch_backward FIRST, overlap SharedMLP Part 2 on current_stream.
         grad_recv_x_wire = _prepare_wire_input(grad_recv_x.to(ctx.input_dtype), ctx.backend)
         grad_flat_routed, grad_weights, dispatch_bwd_evt = ctx.backend.dispatch_backward_async(
             grad_recv_x_wire, grad_recv_w, ctx.handle
@@ -1759,26 +1699,23 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
                     else _cpu_grouped_mm_grads(defer_up_args[0], defer_up_args[1], defer_up_args[2], offs, False, True)
                 )
                 defer_up_args = None
-            if not defer_dw_up:
-                if needs_flat or needs_shared_up:
-                    if grad_a is None:
-                        grad_a = torch.mm(grad_out_c, sd_w)
-                    grad_h = _relu2_bwd(h_2d, grad_a)
-                    del grad_a, h_2d
-                    if needs_shared_up:
-                        grad_shared_up_w = torch.mm(grad_h.t(), flat_c)
-                    if needs_flat:
-                        grad_flat_shared = torch.mm(grad_h, su_w)
-                    del grad_h
-                elif h_2d is not None:
-                    del h_2d
+            if needs_flat or needs_shared_up:
+                if grad_a is None:
+                    grad_a = torch.mm(grad_out_c, sd_w)
+                grad_h = _relu2_bwd(h_2d, grad_a)
+                del grad_a, h_2d
+                if needs_shared_up:
+                    grad_shared_up_w = torch.mm(grad_h.t(), flat_c)
+                if needs_flat:
+                    grad_flat_shared = torch.mm(grad_h, su_w)
+                del grad_h
+            elif h_2d is not None:
+                del h_2d
 
         ctx.handle = None
-        del grad_recv_x_wire, grad_recv_x, grad_recv_w, grad_out_2d
-        if not defer_dw_up:
-            del grad_out_c
-            if flat_c is not None:
-                del flat_c
+        del grad_recv_x_wire, grad_recv_x, grad_recv_w, grad_out_2d, grad_out_c
+        if flat_c is not None:
+            del flat_c
         _maybe_flush_deferred_wgrad_window(layer_key=ctx.layer_key, n_tokens=defer_window_tokens)
 
         grad_flat = None
@@ -1815,422 +1752,6 @@ class _NemotronAsyncMoERoutedAndShared(torch.autograd.Function):
             grad_shared_down_w,
             None,
             None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-
-
-class _NemotronDualChunkMoERoutedAndShared(torch.autograd.Function):
-    """Dual-chunk A/B pipelined EP MoE + SharedMLP for large batches (``>=16k`` tokens).
-
-    Splits tokens into Chunk A (``[:mid]``) and Chunk B (``[mid:]``) so only one DeepEP V1 comm op uses the shared
-    buffer at a time while overlapping both forward combines and all four handle-based backward DeepEP ops:
-    - Forward: ``dispatch(A)`` -> ``Routed(A)`` -> ``dispatch(B)`` -> (``combine_async(A)`` || ``Routed(B)``) ->
-      (``combine_async(B)`` || ``SharedMLP(flat)``)
-    - Backward: (``combine_bwd_async(A)`` || ``SharedMLP_bwd Part 1``) ->
-      (``combine_bwd_async(B)`` || ``Routed_bwd(A)``) ->
-      (``dispatch_bwd_async(A)`` || ``Routed_bwd(B)`` + grad accum) ->
-      (``dispatch_bwd_async(B)`` || ``SharedMLP_bwd Part 2``)
-    """
-
-    @staticmethod
-    def forward(
-        ctx,
-        flat: torch.Tensor,
-        experts: torch.Tensor,
-        weights: torch.Tensor,
-        up_proj: torch.Tensor,
-        down_proj: torch.Tensor,
-        shared_up_w: torch.Tensor,
-        shared_down_w: torch.Tensor,
-        backend: Any,
-        num_local_experts: int,
-        output_dtype: torch.dtype,
-        wire_padded_cols: int,
-        layer_key: int,
-        recompute_up: bool,
-        recompute_shared_h: bool,
-        norm_ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
-    ) -> torch.Tensor:
-        mid = flat.shape[0] // 2
-        topk_idx_dtype = _resolve_topk_idx_dtype(backend, experts)
-
-        # 1. Dispatch Chunk A
-        flat_a_wire = _prepare_wire_input(flat[:mid], backend)
-        exp_a = experts[:mid]
-        exp_a_c = (
-            exp_a
-            if (exp_a.dtype == topk_idx_dtype and exp_a.is_contiguous())
-            else exp_a.contiguous().to(topk_idx_dtype)
-        )
-        w_a = weights[:mid]
-        w_a_f32 = w_a if (w_a.dtype == torch.float32 and w_a.is_contiguous()) else w_a.to(dtype=torch.float32).contiguous()
-        recv_x_a, recv_ti_a, recv_tw_a, handle_a, recv_counts_a = backend.dispatch_forward(flat_a_wire, exp_a_c, w_a_f32)
-        del flat_a_wire, exp_a_c, w_a_f32
-
-        # 2. Routed experts Chunk A
-        unperm_a, saved_a = _routed_chunk_forward(
-            recv_x_a,
-            recv_ti_a,
-            recv_tw_a,
-            recv_counts_a,
-            up_proj,
-            down_proj,
-            num_local_experts,
-            output_dtype,
-            wire_padded_cols,
-        )
-        unperm_a_wire = _prepare_wire_input(unperm_a, backend)
-        comb_w_a_f32 = (
-            recv_tw_a
-            if (recv_tw_a.dtype == torch.float32 and recv_tw_a.is_contiguous())
-            else recv_tw_a.to(dtype=torch.float32).contiguous()
-        )
-        recv_weights_shape_a = recv_tw_a.shape
-        del recv_x_a, recv_ti_a, recv_tw_a
-
-        # 3. Dispatch Chunk B (V1 buffer idle before launching async combine A)
-        flat_b_wire = _prepare_wire_input(flat[mid:], backend)
-        exp_b = experts[mid:]
-        exp_b_c = (
-            exp_b
-            if (exp_b.dtype == topk_idx_dtype and exp_b.is_contiguous())
-            else exp_b.contiguous().to(topk_idx_dtype)
-        )
-        w_b = weights[mid:]
-        w_b_f32 = w_b if (w_b.dtype == torch.float32 and w_b.is_contiguous()) else w_b.to(dtype=torch.float32).contiguous()
-        recv_x_b, recv_ti_b, recv_tw_b, handle_b, recv_counts_b = backend.dispatch_forward(flat_b_wire, exp_b_c, w_b_f32)
-        del flat_b_wire, exp_b_c, w_b_f32
-
-        # 4-5. Combine Chunk A (async) || Routed experts Chunk B
-        routed_a, comb_evt_a = backend.combine_forward_async(unperm_a_wire, comb_w_a_f32, handle_a)
-        with _overlap_event(comb_evt_a):
-            unperm_b, saved_b = _routed_chunk_forward(
-                recv_x_b,
-                recv_ti_b,
-                recv_tw_b,
-                recv_counts_b,
-                up_proj,
-                down_proj,
-                num_local_experts,
-                output_dtype,
-                wire_padded_cols,
-            )
-        del unperm_a_wire, unperm_a, comb_w_a_f32
-
-        unperm_b_wire = _prepare_wire_input(unperm_b, backend)
-        comb_w_b_f32 = (
-            recv_tw_b
-            if (recv_tw_b.dtype == torch.float32 and recv_tw_b.is_contiguous())
-            else recv_tw_b.to(dtype=torch.float32).contiguous()
-        )
-        recv_weights_shape_b = recv_tw_b.shape
-        del recv_x_b, recv_ti_b, recv_tw_b
-
-        # 6-7. Combine Chunk B (async) || Full SharedMLP(flat)
-        routed_b, comb_evt_b = backend.combine_forward_async(unperm_b_wire, comb_w_b_f32, handle_b)
-        with _overlap_event(comb_evt_b):
-            flat_c = flat if flat.dtype == output_dtype else flat.to(output_dtype)
-            su_w = shared_up_w if shared_up_w.dtype == output_dtype else shared_up_w.to(output_dtype)
-            sd_w = shared_down_w if shared_down_w.dtype == output_dtype else shared_down_w.to(output_dtype)
-            shared_h = torch.mm(flat_c, su_w.t())
-            shared_a = _relu2_fwd(shared_h)
-            shared_out = torch.mm(shared_a, sd_w.t())
-            del shared_a
-        del unperm_b_wire, unperm_b, comb_w_b_f32
-
-        # 8. In-place accumulate routed chunks onto shared_out ([N, H]) to save a full [N, H] allocation.
-        out = shared_out
-        out[:mid].add_(routed_a if routed_a.dtype == output_dtype else routed_a.to(output_dtype))
-        out[mid:].add_(routed_b if routed_b.dtype == output_dtype else routed_b.to(output_dtype))
-        del routed_a, routed_b
-
-        st_a, up_out_a, _saved_act_a, sw_a, sti_a, inv_a, dest_a, offs_a, act_rows_a, fixed_cap_a, sorted_inv_a = saved_a
-        st_b, up_out_b, _saved_act_b, sw_b, sti_b, inv_b, dest_b, offs_b, act_rows_b, fixed_cap_b, sorted_inv_b = saved_b
-
-        ctx.backend = backend
-        ctx.handle_a = handle_a
-        ctx.handle_b = handle_b
-        ctx.mid = mid
-        ctx.input_dtype = flat.dtype
-        ctx.weights_dtype = weights.dtype
-        ctx.output_dtype = output_dtype
-        ctx.recv_weights_shape_a = recv_weights_shape_a
-        ctx.recv_weights_shape_b = recv_weights_shape_b
-        ctx.top_k = experts.shape[1]
-        ctx.wire_padded_cols = int(wire_padded_cols)
-        ctx.fixed_cap_a = bool(fixed_cap_a)
-        ctx.fixed_cap_b = bool(fixed_cap_b)
-        ctx.sorted_inv_map_a = bool(sorted_inv_a)
-        ctx.sorted_inv_map_b = bool(sorted_inv_b)
-        ctx.layer_key = layer_key
-
-        if recompute_shared_h:
-            del shared_h
-            saved_shared_h = None
-            ctx.recompute_shared_h = True
-            _MEMOPT_HITS["shared_mlp_recompute_h"] += 1
-        else:
-            saved_shared_h = shared_h
-            ctx.recompute_shared_h = False
-
-        if recompute_up:
-            del up_out_a, up_out_b
-            saved_up_a = None
-            saved_up_b = None
-            ctx.recompute_up = True
-            _MEMOPT_HITS["ffn_recompute_up"] += 1
-        else:
-            saved_up_a = up_out_a
-            saved_up_b = up_out_b
-            ctx.recompute_up = False
-
-        ctx.save_for_backward(
-            flat,
-            up_proj,
-            down_proj,
-            shared_up_w,
-            shared_down_w,
-            saved_shared_h,
-            st_a,
-            saved_up_a,
-            sw_a,
-            sti_a,
-            inv_a,
-            dest_a,
-            offs_a,
-            act_rows_a,
-            st_b,
-            saved_up_b,
-            sw_b,
-            sti_b,
-            inv_b,
-            dest_b,
-            offs_b,
-            act_rows_b,
-        )
-        global _ASYNC_MOE_OVERLAP_HITS
-        _ASYNC_MOE_OVERLAP_HITS += 1
-        _MEMOPT_HITS["dual_chunk_moe_fwd"] = _MEMOPT_HITS.get("dual_chunk_moe_fwd", 0) + 1
-        _MEMOPT_HITS["ffn_unpermute_fwd"] += 1
-        _MEMOPT_HITS["ffn_fwd"] += 1
-        _MEMOPT_HITS["shared_mlp_fwd"] += 1
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        (
-            flat,
-            up_proj,
-            down_proj,
-            shared_up_w,
-            shared_down_w,
-            saved_shared_h,
-            st_a,
-            up_out_a,
-            sw_a,
-            sti_a,
-            inv_a,
-            dest_a,
-            offs_a,
-            act_rows_a,
-            st_b,
-            up_out_b,
-            sw_b,
-            sti_b,
-            inv_b,
-            dest_b,
-            offs_b,
-            act_rows_b,
-        ) = ctx.saved_tensors
-
-        needs_flat = ctx.needs_input_grad[0]
-        needs_weights = ctx.needs_input_grad[2]
-        needs_up = ctx.needs_input_grad[3]
-        needs_down = ctx.needs_input_grad[4]
-        needs_shared_up = ctx.needs_input_grad[5]
-        needs_shared_down = ctx.needs_input_grad[6]
-        needs_shared_any = needs_flat or needs_shared_up or needs_shared_down
-
-        hidden = flat.shape[-1]
-        mid = ctx.mid
-        input_dtype = ctx.input_dtype
-        output_dtype = ctx.output_dtype
-        grad_out_2d = grad_out.reshape(-1, hidden)
-        grad_out_a_wire = _prepare_wire_input(grad_out_2d[:mid].to(input_dtype), ctx.backend)
-        grad_out_b_wire = _prepare_wire_input(grad_out_2d[mid:].to(input_dtype), ctx.backend)
-        grad_out_c = grad_out_2d if grad_out_2d.dtype == output_dtype else grad_out_2d.to(output_dtype)
-        flat_c = flat if flat.dtype == output_dtype else flat.to(output_dtype)
-        su_w = shared_up_w if shared_up_w.dtype == output_dtype else shared_up_w.to(output_dtype)
-        sd_w = shared_down_w if shared_down_w.dtype == output_dtype else shared_down_w.to(output_dtype)
-
-        # Window 1: combine_backward_async(A) || SharedMLP BWD Part 1
-        grad_unperm_a, cb_evt_a = ctx.backend.combine_backward_async(grad_out_a_wire, ctx.handle_a)
-        grad_shared_down_w = None
-        grad_shared_up_w = None
-        grad_flat_shared = None
-        grad_h = None
-        with _overlap_event(cb_evt_a):
-            if needs_shared_any:
-                if saved_shared_h is None and ctx.recompute_shared_h:
-                    h_2d = torch.mm(flat_c, su_w.t())
-                else:
-                    h_2d = saved_shared_h.reshape(-1, su_w.shape[0])
-                if needs_shared_down:
-                    a_2d = _relu2_fwd(h_2d)
-                    grad_shared_down_w = torch.mm(grad_out_c.t(), a_2d)
-                    del a_2d
-                if needs_flat or needs_shared_up:
-                    grad_a = torch.mm(grad_out_c, sd_w)
-                    grad_h = _relu2_bwd(h_2d, grad_a)
-                    del grad_a
-                del h_2d
-        del grad_out_a_wire, grad_out_c
-
-        # Window 2: combine_backward_async(B) || Routed_bwd(A)
-        grad_unperm_b, cb_evt_b = ctx.backend.combine_backward_async(grad_out_b_wire, ctx.handle_b)
-        with _overlap_event(cb_evt_b):
-            grad_recv_x_a, grad_recv_w_a, grad_up_a, grad_down_a, _ = _routed_chunk_backward(
-                grad_unperm_a,
-                st_a,
-                up_out_a,
-                sw_a,
-                sti_a,
-                inv_a,
-                dest_a,
-                offs_a,
-                act_rows_a,
-                up_proj,
-                down_proj,
-                input_dtype=input_dtype,
-                output_dtype=output_dtype,
-                recv_weights_shape=ctx.recv_weights_shape_a,
-                top_k=ctx.top_k,
-                wire_padded_cols=ctx.wire_padded_cols,
-                fixed_cap=ctx.fixed_cap_a,
-                recompute_up=ctx.recompute_up,
-                needs_flat=needs_flat,
-                needs_weights=needs_weights,
-                needs_up=needs_up,
-                needs_down=needs_down,
-                defer_dw_up=False,
-                sorted_inv_map=ctx.sorted_inv_map_a,
-            )
-            del grad_unperm_a, st_a, up_out_a, sw_a, sti_a, inv_a, dest_a, offs_a, act_rows_a
-        del grad_out_b_wire
-
-        # Window 3: dispatch_backward_async(A) || Routed_bwd(B) + accumulate expert weight grads
-        grad_recv_x_a_wire = _prepare_wire_input(
-            grad_recv_x_a if grad_recv_x_a.dtype == input_dtype else grad_recv_x_a.to(input_dtype),
-            ctx.backend,
-        )
-        grad_flat_a, grad_w_a, db_evt_a = ctx.backend.dispatch_backward_async(
-            grad_recv_x_a_wire, grad_recv_w_a, ctx.handle_a
-        )
-        with _overlap_event(db_evt_a):
-            grad_recv_x_b, grad_recv_w_b, grad_up_b, grad_down_b, _ = _routed_chunk_backward(
-                grad_unperm_b,
-                st_b,
-                up_out_b,
-                sw_b,
-                sti_b,
-                inv_b,
-                dest_b,
-                offs_b,
-                act_rows_b,
-                up_proj,
-                down_proj,
-                input_dtype=input_dtype,
-                output_dtype=output_dtype,
-                recv_weights_shape=ctx.recv_weights_shape_b,
-                top_k=ctx.top_k,
-                wire_padded_cols=ctx.wire_padded_cols,
-                fixed_cap=ctx.fixed_cap_b,
-                recompute_up=ctx.recompute_up,
-                needs_flat=needs_flat,
-                needs_weights=needs_weights,
-                needs_up=needs_up,
-                needs_down=needs_down,
-                defer_dw_up=False,
-                sorted_inv_map=ctx.sorted_inv_map_b,
-            )
-            del grad_unperm_b, st_b, up_out_b, sw_b, sti_b, inv_b, dest_b, offs_b, act_rows_b
-            if grad_up_a is not None and grad_up_b is not None:
-                grad_up_a.add_(grad_up_b)
-                del grad_up_b
-            elif grad_up_b is not None:
-                grad_up_a = grad_up_b
-            if grad_down_a is not None and grad_down_b is not None:
-                grad_down_a.add_(grad_down_b)
-                del grad_down_b
-            elif grad_down_b is not None:
-                grad_down_a = grad_down_b
-        ctx.handle_a = None
-        del grad_recv_x_a_wire, grad_recv_x_a, grad_recv_w_a
-
-        # Window 4: dispatch_backward_async(B) || SharedMLP BWD Part 2
-        grad_recv_x_b_wire = _prepare_wire_input(
-            grad_recv_x_b if grad_recv_x_b.dtype == input_dtype else grad_recv_x_b.to(input_dtype),
-            ctx.backend,
-        )
-        grad_flat_b, grad_w_b, db_evt_b = ctx.backend.dispatch_backward_async(
-            grad_recv_x_b_wire, grad_recv_w_b, ctx.handle_b
-        )
-        with _overlap_event(db_evt_b):
-            if grad_h is not None:
-                if needs_shared_up:
-                    grad_shared_up_w = torch.mm(grad_h.t(), flat_c)
-                if needs_flat:
-                    grad_flat_shared = torch.mm(grad_h, su_w)
-                del grad_h
-        ctx.handle_b = None
-        del grad_recv_x_b_wire, grad_recv_x_b, grad_recv_w_b, flat_c
-
-        grad_flat = None
-        if needs_flat:
-            gf_a = grad_flat_a if grad_flat_a.dtype == input_dtype else grad_flat_a.to(input_dtype)
-            gf_b = grad_flat_b if grad_flat_b.dtype == input_dtype else grad_flat_b.to(input_dtype)
-            if grad_flat_shared is not None:
-                if grad_flat_shared.dtype != input_dtype:
-                    grad_flat_shared = grad_flat_shared.to(input_dtype)
-                grad_flat_shared[:mid].add_(gf_a)
-                grad_flat_shared[mid:].add_(gf_b)
-                grad_flat = grad_flat_shared
-            else:
-                grad_flat = torch.cat((gf_a, gf_b), dim=0)
-        del grad_flat_a, grad_flat_b
-
-        grad_weights = None
-        if needs_weights and grad_w_a is not None and grad_w_b is not None:
-            grad_weights = torch.cat((grad_w_a, grad_w_b), dim=0)
-            if grad_weights.dtype != ctx.weights_dtype:
-                grad_weights = grad_weights.to(ctx.weights_dtype)
-
-        grad_up = grad_up_a
-        grad_down = grad_down_a
-        if grad_up is not None and grad_up.dtype != up_proj.dtype:
-            grad_up = grad_up.to(up_proj.dtype)
-        if grad_down is not None and grad_down.dtype != down_proj.dtype:
-            grad_down = grad_down.to(down_proj.dtype)
-        if grad_shared_up_w is not None and grad_shared_up_w.dtype != shared_up_w.dtype:
-            grad_shared_up_w = grad_shared_up_w.to(shared_up_w.dtype)
-        if grad_shared_down_w is not None and grad_shared_down_w.dtype != shared_down_w.dtype:
-            grad_shared_down_w = grad_shared_down_w.to(shared_down_w.dtype)
-
-        _pace_moe_launch_ahead(grad_out.device)
-        return (
-            grad_flat,
-            None,
-            grad_weights,
-            grad_up,
-            grad_down,
-            grad_shared_up_w,
-            grad_shared_down_w,
             None,
             None,
             None,
@@ -2322,7 +1843,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _can_fuse_expert_load_counter(self, flat: torch.Tensor) -> bool:
         """True when ``_record_expert_load`` would accumulate unweighted counts and can fuse into the router kernel."""
         if not (
-            env_flag("HALO_NEMOTRON_ROUTER_FUSED_BINCOUNT", True)
+            (True)
             and flat.is_cuda
             and self.training
             and getattr(self, BALANCING_BIASES_ATTR, None) is not None
@@ -2384,7 +1905,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         backend = getattr(getattr(self, "dispatcher", None), "backend", None)
         if backend is not None and getattr(backend, "_is_legacy_v1", False):
             backend._enable_async_worst_tokens = bool(
-                self.training and torch.is_grad_enabled() and self._can_memopt_ffn() and active_recompute_scope() is None
+                self.training
+                and torch.is_grad_enabled()
+                and self._can_memopt_ffn()
+                and active_recompute_scope() is None
             )
 
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
@@ -2404,7 +1928,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             and fused_relu2_enabled()
             and isinstance(self.fc1_latent_proj, nn.Identity)
             and isinstance(self.fc2_latent_proj, nn.Identity)
-            and env_flag("HALO_NEMOTRON_MOE_SCOPE_REPLAY", True)
+            and (True)
         )
 
     def _can_memopt_ffn(self) -> bool:
@@ -2423,10 +1947,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         )
 
     def _should_use_memopt_ffn(self) -> bool:
-        return (
-            getattr(self, "_pre_dispatch_tokens", 0) > env_non_negative_int("HALO_NEMOTRON_MEMOPT_MIN_TOKENS", 8192)
-            and self._can_memopt_ffn()
-        )
+        return getattr(self, "_pre_dispatch_tokens", 0) > (8192) and self._can_memopt_ffn()
 
     def _compute_experts_grouped(
         self,
@@ -2452,8 +1973,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                 )
                 layer_key = id(self)
                 n_tok = getattr(self, "_pre_dispatch_tokens", 0)
-                offload = should_offload_layer(layer_key, n_tok)
-                recompute_up = False if offload else should_recompute_up_layer(layer_key, n_tok)
+                recompute_up = should_recompute_up_layer(layer_key, n_tok)
                 wire_padded_cols = self._wire_padded_cols(tokens.shape[-1])
                 return nemotron_memopt_ffn_and_unpermute(
                     sorted_tokens,
@@ -2465,7 +1985,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
                     inv_map,
                     output_dtype,
                     wire_padded_cols=wire_padded_cols,
-                    offload=offload,
+                    offload=False,
                     layer_key=layer_key,
                     recompute_up=recompute_up,
                     fixed_cap=sync_free_cap,
@@ -2477,10 +1997,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         slot = scope.slot(self, "nemotron_moe_ffn")
         if not scope.is_recompute:
             allow = (
-                tokens.is_cuda
-                and not torch.is_grad_enabled()
-                and getattr(self, "_pre_dispatch_tokens", 0)
-                <= env_non_negative_int("HALO_NEMOTRON_SCOPE_REPLAY_MAX_TOKENS", 16384)
+                tokens.is_cuda and not torch.is_grad_enabled() and getattr(self, "_pre_dispatch_tokens", 0) <= (16384)
             )
             slot["replayed"] = allow
             if not allow:
@@ -2560,8 +2077,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             allow = (
                 hidden_states.is_cuda
                 and not torch.is_grad_enabled()
-                and getattr(self, "_pre_dispatch_tokens", 0)
-                <= env_non_negative_int("HALO_NEMOTRON_SHARED_REPLAY_MAX_TOKENS", 49152)
+                and getattr(self, "_pre_dispatch_tokens", 0) <= (49152)
             )
             slot["replayed"] = allow
             if not allow:
@@ -2588,10 +2104,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             return False
         backend = getattr(getattr(self, "dispatcher", None), "backend", None)
         n_tok = getattr(self, "_pre_dispatch_tokens", 0)
-        min_tokens = env_non_negative_int("HALO_NEMOTRON_SHARED_OVERLAP_MIN_TOKENS", 8192)
-        max_tokens = env_non_negative_int("HALO_NEMOTRON_SHARED_OVERLAP_MAX_TOKENS", 65536)
+        min_tokens = 8192
+        max_tokens = 65536
         default_on = bool(getattr(backend, "_is_legacy_v1", False)) and min_tokens < n_tok <= max_tokens
-        return env_flag("HALO_NEMOTRON_SHARED_OVERLAP", default_on)
+        return default_on
 
     def _can_async_moe_overlap(self, flat: torch.Tensor, shared_mod: nn.Module | None) -> bool:
         backend = getattr(getattr(self, "dispatcher", None), "backend", None)
@@ -2628,54 +2144,27 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             self.dispatcher._ensure_buffer(flat.shape[0], dispatch_experts.shape[1])
             layer_key = id(self)
             n_tok = getattr(self, "_pre_dispatch_tokens", flat.shape[0])
-            offload = should_offload_layer(layer_key, n_tok)
-            recompute_up = False if offload else should_recompute_up_layer(layer_key, n_tok)
+            recompute_up = should_recompute_up_layer(layer_key, n_tok)
             recompute_shared_h = should_recompute_shared_h_layer(layer_key, n_tok)
             wire_padded_cols = self._wire_padded_cols(flat.shape[-1])
-            use_dual_chunk = (
-                env_flag("HALO_NEMOTRON_MOE_DUAL_CHUNK", False)
-                and getattr(self.dispatcher.backend, "_is_legacy_v1", False)
-                and not offload
-                and flat.shape[0] >= env_non_negative_int("HALO_NEMOTRON_MOE_DUAL_CHUNK_MIN_TOKENS", 16384)
-                and flat.shape[0] >= 2
-                and self.experts_per_rank > 0
+            out = _NemotronAsyncMoERoutedAndShared.apply(
+                flat,
+                dispatch_experts,
+                weights,
+                self.up_proj,
+                self.down_proj,
+                shared_mod.up_proj.weight,
+                shared_mod.down_proj.weight,
+                self.dispatcher.backend,
+                self.experts_per_rank,
+                input_dtype,
+                wire_padded_cols,
+                False,
+                layer_key,
+                recompute_up,
+                recompute_shared_h,
+                getattr(self, "_halo_norm_ctx", None),
             )
-            if use_dual_chunk:
-                out = _NemotronDualChunkMoERoutedAndShared.apply(
-                    flat,
-                    dispatch_experts,
-                    weights,
-                    self.up_proj,
-                    self.down_proj,
-                    shared_mod.up_proj.weight,
-                    shared_mod.down_proj.weight,
-                    self.dispatcher.backend,
-                    self.experts_per_rank,
-                    input_dtype,
-                    wire_padded_cols,
-                    layer_key,
-                    recompute_up,
-                    recompute_shared_h,
-                )
-            else:
-                out = _NemotronAsyncMoERoutedAndShared.apply(
-                    flat,
-                    dispatch_experts,
-                    weights,
-                    self.up_proj,
-                    self.down_proj,
-                    shared_mod.up_proj.weight,
-                    shared_mod.down_proj.weight,
-                    self.dispatcher.backend,
-                    self.experts_per_rank,
-                    input_dtype,
-                    wire_padded_cols,
-                    offload,
-                    layer_key,
-                    recompute_up,
-                    recompute_shared_h,
-                    getattr(self, "_halo_norm_ctx", None),
-                )
             return out.view(*orig_shape)
 
         if shared_fn is not None and self._should_overlap_shared(flat):

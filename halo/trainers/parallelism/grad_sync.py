@@ -9,7 +9,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
-from halo.distributed.expert_parallel.moe_layer.grad_sync import flush_pending_dp_average_grads
+from halo.distributed.expert_parallel.parallelize import flush_pending_dp_average_grads
 from halo.distributed.fsdp import (
     complete_fsdp2_post_backward,
     fsdp2_modules,
@@ -19,7 +19,6 @@ from halo.distributed.fsdp import (
 from halo.distributed.grad_reduce import agree_grad_presence, reduce_grads_bucketed
 from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
-from halo.env import env_flag
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
@@ -197,7 +196,7 @@ class GradientSyncMixin:
             inv_divisor = 1.0 / expert_divisor
             if (
                 expert_divisor > 1
-                and env_flag("HALO_EP_DEFER_EXPERT_DIVIDE", True)
+                and (True)
                 and (opt := _expert_divide_deferring_optimizer(self, expert_params)) is not None
             ):
                 self._deferred_expert_divide = (self.state, self.state.global_step, float(expert_divisor))
@@ -244,7 +243,7 @@ class GradientSyncMixin:
         (``is_deferred_dp``: replica-group AVG)."""
         top_model = self._top_level_model()
         caches = getattr(self, "_param_id_caches", None)
-        cache_key = ("deferred_params", id(top_model), bool(ep_cfg.is_deferred_dp))
+        cache_key = ("deferred_params", id(top_model), bool(getattr(ep_cfg, "is_deferred_dp", False)))
         if isinstance(caches, dict) and cache_key in caches:
             return caches[cache_key]
         expert_ids = self._get_sharded_expert_param_ids()
@@ -259,7 +258,7 @@ class GradientSyncMixin:
                 expert_params.append(param)
             elif id(param) in ep_ids or not isinstance(param.data, DTensor):
                 world_params.append(param)
-            elif ep_cfg.is_deferred_dp:
+            elif getattr(ep_cfg, "is_deferred_dp", False):
                 # Valid only when sharded over the EP group (1D mesh); any other mesh averages different slices.
                 mesh = param.data.device_mesh
                 if mesh.ndim != 1 or mesh.size() != ep_cfg.ep_group_size:

@@ -7,7 +7,6 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.env import env_flag
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.triton_launch import fast_launch, int_spec_mask, tensor_spec_mask
 
@@ -25,6 +24,8 @@ def _get_sm_count(device: torch.device) -> int:
         sm = torch.cuda.get_device_properties(idx).multi_processor_count or _DEFAULT_SM_COUNT
         _SM_COUNT_CACHE[idx] = sm
     return sm
+
+
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
 
@@ -39,12 +40,12 @@ _MOE_PERMUTE_HITS: dict[str, int] = {
 
 def moe_fused_wire_pad_enabled() -> bool:
     """Gate fused wire-width zero-padding on MoE gather/unpermute and strided Triton gather/unsort."""
-    return env_flag("HALO_MOE_FUSED_WIRE_PAD", True)
+    return True
 
 
 def moe_permute_v2_enabled() -> bool:
     """Gate V2 MoE permute/unpermute Triton kernels (sentinel skip, BLOCK_H=512, 128-bit vector IO)."""
-    return env_flag("HALO_MOE_PERMUTE_V2", True)
+    return True
 
 
 def get_moe_permute_hits() -> dict[str, int]:

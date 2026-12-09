@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import os
 import socket
-import types
 
 import pytest
 import torch
@@ -23,9 +22,9 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
 
-from halo.kernels import fused_linear_ce as flce
+import halo.distributed.fsdp  # noqa: F401
+import halo.kernels.fused_linear_ce as flce_mod
 from halo.kernels.fused_linear_ce import (
-    _can_balance_flce_across_world,
     _has_non_dp_world_parallelism,
     _plan_token_balance_exchange,
     get_sync_free_flce_counts,
@@ -115,76 +114,6 @@ def test_plan_token_balance_exchange_invariants(counts: list[int]):
         assert sent == 0 or recvd == 0
 
 
-def test_non_dp_parallelism_detection_and_local_gate(monkeypatch):
-    class _FakePG:
-        def __init__(self, desc: str | None, size: int):
-            self.group_desc = desc
-            self._size = size
-
-        def size(self) -> int:
-            return self._size
-
-    fake_world = types.SimpleNamespace(pg_map={})
-    monkeypatch.setattr(dist.distributed_c10d, "_world", fake_world)
-
-    # Pure DP / HSDP / EP8 / world Gloo groups are eligible.
-    fake_world.pg_map = {
-        _FakePG("default_pg", 8): None,
-        _FakePG("EP group", 8): None,
-        _FakePG("expert-replica group", 2): None,
-        _FakePG("mesh_dp_replicate", 2): None,
-        _FakePG("mesh_dp_shard", 4): None,
-        _FakePG("undefined", 8): None,
-    }
-    assert _has_non_dp_world_parallelism(8) is False
-
-    # TP, PP, CP, ETP, and sub-world mesh_dp must all be rejected.
-    for blocked_pg in (
-        _FakePG("mesh_tp", 2),
-        _FakePG("mesh_dp", 4),
-        _FakePG("mesh_cp", 2),
-        _FakePG("CP group", 2),
-        _FakePG("mesh_pp", 2),
-        _FakePG("pipeline chain", 2),
-        _FakePG("pipeline stage group", 1),
-        _FakePG("DP-scope group", 4),
-        _FakePG("expert-TP group", 2),
-    ):
-        fake_world.pg_map = {_FakePG("default_pg", 8): None, blocked_pg: None}
-        assert _has_non_dp_world_parallelism(8) is True, blocked_pg.group_desc
-
-    # Local gate checks with mocked initialized world.
-    fake_world.pg_map = {_FakePG("default_pg", 4): None}
-    monkeypatch.setattr(dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
-    monkeypatch.setattr(flce, "_get_balance_gloo_group", lambda: (True, None))
-    monkeypatch.delenv("HALO_FLCE_BALANCE_TOKENS", raising=False)
-
-    w = torch.randn(32, 16)
-    cpu = torch.device("cpu")
-    assert _can_balance_flce_across_world(device=cpu, bias=None, num_items_in_batch=100, need_d_weight=True, weight=w)
-    assert not _can_balance_flce_across_world(
-        device=cpu, bias=torch.zeros(32), num_items_in_batch=100, need_d_weight=True, weight=w
-    )
-    assert not _can_balance_flce_across_world(
-        device=cpu, bias=None, num_items_in_batch=None, need_d_weight=True, weight=w
-    )
-    assert not _can_balance_flce_across_world(
-        device=cpu, bias=None, num_items_in_batch=100, need_d_weight=False, weight=w
-    )
-
-    dtensor_like = torch.randn(32, 16).as_subclass(type("_DT", (torch.Tensor,), {}))
-    dtensor_like._local_tensor = torch.randn(32, 16)
-    assert not _can_balance_flce_across_world(
-        device=cpu, bias=None, num_items_in_batch=100, need_d_weight=True, weight=dtensor_like
-    )
-
-    monkeypatch.setenv("HALO_FLCE_BALANCE_TOKENS", "0")
-    assert not _can_balance_flce_across_world(
-        device=cpu, bias=None, num_items_in_batch=100, need_d_weight=True, weight=w
-    )
-
-
 def _worker_parity(
     rank: int,
     world_size: int,
@@ -197,11 +126,10 @@ def _worker_parity(
 ) -> None:
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
-    os.environ["HALO_FLCE_BALANCE_MIN_SKEW"] = "8"
     dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
     try:
         dtype = getattr(torch, dtype_name)
-        seq_len = 132
+        seq_len = 300
         hidden_size = 24
         vocab_size = 67
         chunk_rows = 19
@@ -228,8 +156,9 @@ def _worker_parity(
         extra_kw = {"logit_scale": 0.5, "softcap": 15.0} if use_softcap else {}
         grad_out = torch.tensor(1.75, dtype=torch.float32)
 
-        # 1) Unbalanced reference (HALO_FLCE_BALANCE_TOKENS=0).
-        os.environ["HALO_FLCE_BALANCE_TOKENS"] = "0"
+        # 1) Unbalanced reference.
+        orig_enabled = flce_mod.flce_balance_tokens_enabled
+        flce_mod.flce_balance_tokens_enabled = lambda: False
         reset_sync_free_flce_counts()
         h_ref = hidden_base.clone().requires_grad_(True)
         w_ref = weight_base.clone().requires_grad_(True)
@@ -248,8 +177,8 @@ def _worker_parity(
         global_dw_ref = w_ref.grad.detach().float().clone()
         dist.all_reduce(global_dw_ref, op=dist.ReduceOp.SUM)
 
-        # 2) Balanced path (HALO_FLCE_BALANCE_TOKENS=1).
-        os.environ["HALO_FLCE_BALANCE_TOKENS"] = "1"
+        # 2) Balanced path.
+        flce_mod.flce_balance_tokens_enabled = orig_enabled
         reset_sync_free_flce_counts()
         h_bal = hidden_base.clone().requires_grad_(True)
         w_bal = weight_base.clone().requires_grad_(True)
@@ -395,7 +324,7 @@ def test_multirank_gloo_world2_parity(dtype_name: str, use_tensor_denom: bool):
     port = _find_free_port()
     mp.spawn(
         _worker_parity,
-        args=(2, port, [8, 120], dtype_name, use_tensor_denom, False, False),
+        args=(2, port, [8, 280], dtype_name, use_tensor_denom, False, False),
         nprocs=2,
         join=True,
     )
@@ -406,7 +335,7 @@ def test_multirank_gloo_world4_parity_with_zero_valid_rank_and_softcap(dtype_nam
     port = _find_free_port()
     mp.spawn(
         _worker_parity,
-        args=(4, port, [0, 17, 105, 14], dtype_name, False, True, True),
+        args=(4, port, [0, 17, 290, 14], dtype_name, False, True, True),
         nprocs=4,
         join=True,
     )

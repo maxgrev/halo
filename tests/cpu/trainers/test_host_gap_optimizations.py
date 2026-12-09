@@ -20,7 +20,6 @@ import torch
 import torch.nn as nn
 
 from halo.distributed import fsdp
-from halo.models import gradient_checkpointing as gc_mod
 from halo.trainers.distributed_trainer import (
     ALL_ONES_MASK_VERSION_ATTR,
     CPU_CU_SEQLENS_VERSION_ATTR,
@@ -115,14 +114,6 @@ def test_fast_model_train_short_circuits_and_invalidates_on_eval():
     model.train()
     assert train_calls == 4
     assert model.training
-
-
-def test_fast_model_train_respects_env_disable(monkeypatch):
-    monkeypatch.setenv("HALO_FAST_MODEL_TRAIN", "0")
-    model = _TinyModel()
-    trainer = _MinimalTrainer(model)
-    trainer._install_fast_model_train()
-    assert not getattr(model, "_halo_fast_model_train_installed", False)
 
 
 # ---------------------------------------------------------------------------
@@ -442,25 +433,6 @@ def test_classify_deferred_params_caches_and_invalidates():
     trainer._param_id_caches.clear()
     r3 = trainer._classify_deferred_params(ep_cfg)
     assert calls == 2 and len(r3[1]) == len(list(orig_named()))
-
-
-def test_gc_layer0_fsdp_budget_sync_uses_cpu_gloo_on_cuda():
-    fake_gloo = object()
-    seen = []
-
-    def fake_all_reduce(tensor, op=None, group=None):
-        seen.append((tensor.device.type, tensor.dtype, group, tensor.tolist()))
-        tensor[0] = 8192
-        tensor[1] = 42_000_000_000
-
-    with (
-        patch.object(gc_mod, "_get_world_gloo_group", return_value=fake_gloo),
-        patch("halo.models.gradient_checkpointing.dist.all_reduce", side_effect=fake_all_reduce),
-    ):
-        max_toks, max_alloc = gc_mod._sync_fsdp_budget_max(4096, 30_000_000_000, torch.device("cuda", 0))
-
-    assert seen == [("cpu", torch.int64, fake_gloo, [4096, 30_000_000_000])]
-    assert (max_toks, max_alloc) == (8192, 42_000_000_000)
 
 
 if __name__ == "__main__":

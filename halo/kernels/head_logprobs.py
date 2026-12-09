@@ -7,7 +7,6 @@ from dataclasses import dataclass
 
 import torch
 
-from halo.env import env_flag, env_non_negative_int
 from halo.kernels.fp32_matmul import gemm_dtype, mm_fp32
 
 # The working set is a few [seq, vocab] fp32 tiles (4096 × 16384 × 4 B = 256 MiB each); tiles sized well below this
@@ -26,7 +25,7 @@ def _resolve_vocab_tile(device: torch.device, n_rows: int) -> int:
     - A monkeypatched ``VOCAB_TILE != 16384`` is honored (preserves tile-count unit tests).
     - Auto mode on >=80 GiB CUDA with ``n_rows <= 8192`` uses 65536 (2 tiles for V=131,072 instead of 8).
     - Otherwise falls back to ``VOCAB_TILE`` (16384)."""
-    env_tile = env_non_negative_int("HALO_HEAD_LOGPROBS_VOCAB_TILE", 0)
+    env_tile = 0
     if env_tile > 0:
         return env_tile
     if VOCAB_TILE != _DEFAULT_VOCAB_TILE:
@@ -36,6 +35,7 @@ def _resolve_vocab_tile(device: torch.device, n_rows: int) -> int:
         if torch.cuda.get_device_properties(dev_idx).total_memory >= _LARGE_CUDA_MIN_MEMORY_BYTES:
             return _LARGE_CUDA_VOCAB_TILE
     return VOCAB_TILE
+
 
 # A CPU compile costs seconds per graph on a path only tests take, so there the same functions run eagerly.
 _COMPILED_DEVICE_TYPES = frozenset({"cuda"})
@@ -281,12 +281,7 @@ def _logprobs_backward(
     needs_hidden, needs_weight, needs_bias, needs_low_rank = needs_grad
 
     use_direct_bf16_dw = (
-        needs_weight
-        and not low_rank
-        and weight.dtype == torch.bfloat16
-        and n_rows > 0
-        and vocab_size > 0
-        and env_flag("HALO_HEAD_LOGPROBS_BF16_DW", True)
+        needs_weight and not low_rank and weight.dtype == torch.bfloat16 and n_rows > 0 and vocab_size > 0 and (True)
     )
 
     grad_hidden = torch.zeros(hidden.shape, device=hidden.device, dtype=torch.float32) if needs_hidden else None

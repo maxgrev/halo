@@ -9,14 +9,12 @@ import torch.nn as nn
 
 from halo.optimizers import adamw_bf16
 from halo.optimizers.adamw_bf16 import (
-    _BLOCKS_PER_PROGRAM,
     _ROW_PRE_SCALE,
     AdamWBF16,
     _fused_update,
     _launch_fused,
     _launch_tables,
 )
-from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE
 
 
 class _CudaParameter(nn.Parameter):
@@ -161,63 +159,6 @@ def test_launch_tables_builds_9_row_hparams_with_pre_scale():
     _, hparams_uniform, _ = _launch_tables(u_uniform)
     assert hparams_uniform.shape == (9, 2)
     assert torch.equal(hparams_uniform[_ROW_PRE_SCALE.value], torch.tensor([0.125, 0.125], dtype=torch.float32))
-
-
-def test_fused_step_populates_9_row_hparams_and_env_knobs(monkeypatch):
-    """Fused launch reads ``HALO_ADAM_MAXNREG`` (0 omits ``maxnreg``), ``HALO_ADAM_BLOCKS_PER_PROGRAM``, and dispatches
-    to ``_adam_bf16_sr_prescale_kernel`` when ``defer_param_grad_scale`` is active."""
-    recorded: list[tuple[str, tuple, dict]] = []
-
-    class _FakeKernel:
-        def __init__(self, tag: str) -> None:
-            self.tag = tag
-
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                recorded.append((self.tag, grid, kwargs))
-
-            return launch
-
-    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_kernel", _FakeKernel("plain"))
-    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_prescale_kernel", _FakeKernel("prescale"))
-    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
-    adamw_bf16._tensors_per_launch.cache_clear()
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (9, 0))
-
-    try:
-        p_exp = _CudaParameter(torch.zeros(SR_BLOCK_SIZE * 8, dtype=torch.bfloat16))
-        p_dense = _CudaParameter(torch.zeros(SR_BLOCK_SIZE * 8, dtype=torch.bfloat16))
-        p_exp.grad = torch.ones_like(p_exp)
-        p_dense.grad = torch.ones_like(p_dense)
-        opt = AdamWBF16([("expert", p_exp), ("dense", p_dense)], lr=1e-3)
-
-        monkeypatch.setenv("HALO_ADAM_MAXNREG", "48")
-        monkeypatch.setenv("HALO_ADAM_BLOCKS_PER_PROGRAM", "4")
-        opt.defer_param_grad_scale({id(p_exp)}, 0.125)
-        opt.step()
-
-        assert len(recorded) == 1
-        tag, grid, kwargs = recorded[0]
-        # 8 blocks per tensor / 4 blocks per program = 2 programs per tensor -> 4 total.
-        assert tag == "prescale"
-        assert grid == (4,)
-        assert kwargs["BLOCKS_PER_PROGRAM"] == 4
-        assert kwargs["maxnreg"] == 48
-
-        # HALO_ADAM_MAXNREG=0 omits maxnreg (uncapped), and plain step dispatches to _adam_bf16_sr_kernel.
-        recorded.clear()
-        monkeypatch.setenv("HALO_ADAM_MAXNREG", "0")
-        monkeypatch.delenv("HALO_ADAM_BLOCKS_PER_PROGRAM", raising=False)
-        opt.step()
-
-        assert len(recorded) == 1
-        tag, grid, kwargs = recorded[0]
-        assert tag == "plain"
-        assert grid == (2,)
-        assert kwargs["BLOCKS_PER_PROGRAM"] == _BLOCKS_PER_PROGRAM
-        assert "maxnreg" not in kwargs
-    finally:
-        adamw_bf16._tensors_per_launch.cache_clear()
 
 
 def test_launch_fused_selects_prescale_kernel_from_hparams_rows(monkeypatch):

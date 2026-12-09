@@ -14,7 +14,7 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import sdpa_attention as _sdpa_mod
 from transformers.integrations.flex_attention import WrappedFlexAttention, flex_attention
 
-from halo.env import env_flag, env_pinned
+from halo.env import env_pinned
 from halo.hardware import is_hopper_gpu
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -123,7 +123,7 @@ def patch_transformers_flash_unpad_memo() -> None:
 
 
 def flash_posids_memo_enabled() -> bool:
-    return env_flag("HALO_FLASH_POSIDS_MEMO", True)
+    return True
 
 
 def patch_transformers_flash_posids_memo() -> None:

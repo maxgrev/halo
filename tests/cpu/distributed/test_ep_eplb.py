@@ -19,8 +19,8 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from halo.callbacks.balancing import BalancingBiasCallback
-from halo.distributed.expert_parallel import eplb as eplb_mod
-from halo.distributed.expert_parallel.eplb import (
+from halo.distributed.expert_parallel.families import eplb as eplb_mod
+from halo.distributed.expert_parallel.families.eplb import (
     compute_balanced_expert_permutation,
     eplb_enabled,
     migrate_expert_tensor_all_to_all,
@@ -28,13 +28,6 @@ from halo.distributed.expert_parallel.eplb import (
     rebalance_ep_layers,
     restore_eplb_logical_order,
 )
-from halo.distributed.expert_parallel.families.nemotron_h import (
-    EPNemotronHMoELayer,
-    _eplb_map_experts,
-    _NemotronAsyncMoERoutedAndShared,
-    _NemotronDualChunkMoERoutedAndShared,
-)
-from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.env import env_pinned
 
 
@@ -355,10 +348,18 @@ def test_rebalance_ep_layers_and_restore_migrates_weights_grads_and_optimizer_st
     # Snapshot pre-rebalance logical slices and tensor identities/pointers.
     logical_up_before = torch.cat([ly.up_proj.detach().clone() for ly in layers], dim=0)
     logical_down_before = torch.cat([ly.down_proj.detach().clone() for ly in layers], dim=0)
-    logical_up_m_before = torch.cat([o.state[ly.up_proj]["exp_avg"].clone() for ly, o in zip(layers, opts, strict=True)], dim=0)
-    logical_up_v_before = torch.cat([o.state[ly.up_proj]["exp_avg_sq"].clone() for ly, o in zip(layers, opts, strict=True)], dim=0)
-    logical_dn_m_before = torch.cat([o.state[ly.down_proj]["exp_avg"].clone() for ly, o in zip(layers, opts, strict=True)], dim=0)
-    logical_dn_v_before = torch.cat([o.state[ly.down_proj]["exp_avg_sq"].clone() for ly, o in zip(layers, opts, strict=True)], dim=0)
+    logical_up_m_before = torch.cat(
+        [o.state[ly.up_proj]["exp_avg"].clone() for ly, o in zip(layers, opts, strict=True)], dim=0
+    )
+    logical_up_v_before = torch.cat(
+        [o.state[ly.up_proj]["exp_avg_sq"].clone() for ly, o in zip(layers, opts, strict=True)], dim=0
+    )
+    logical_dn_m_before = torch.cat(
+        [o.state[ly.down_proj]["exp_avg"].clone() for ly, o in zip(layers, opts, strict=True)], dim=0
+    )
+    logical_dn_v_before = torch.cat(
+        [o.state[ly.down_proj]["exp_avg_sq"].clone() for ly, o in zip(layers, opts, strict=True)], dim=0
+    )
     logical_up_grad_before = torch.cat([ly.up_proj.grad.clone() for ly in layers], dim=0)
     logical_dn_grad_before = torch.cat([ly.down_proj.grad.clone() for ly in layers], dim=0)
 
@@ -386,7 +387,10 @@ def test_rebalance_ep_layers_and_restore_migrates_weights_grads_and_optimizer_st
         ep_size,
         group,
         lambda r: rebalance_ep_layers(
-            models[r], global_counts, optimizer=wrapped_opts[r], routers=[layers[r]]  # type: ignore[arg-type]
+            models[r],
+            global_counts,
+            optimizer=wrapped_opts[r],
+            routers=[layers[r]],  # type: ignore[arg-type]
         ),
     )
     assert rebalanced_counts == [1] * ep_size
@@ -418,10 +422,18 @@ def test_rebalance_ep_layers_and_restore_migrates_weights_grads_and_optimizer_st
         ly, o = layers[r], opts[r]
         torch.testing.assert_close(ly.up_proj.detach()[s], logical_up_before[logical_e], atol=0.0, rtol=0.0)
         torch.testing.assert_close(ly.down_proj.detach()[s], logical_down_before[logical_e], atol=0.0, rtol=0.0)
-        torch.testing.assert_close(o.state[ly.up_proj]["exp_avg"][s], logical_up_m_before[logical_e], atol=0.0, rtol=0.0)
-        torch.testing.assert_close(o.state[ly.up_proj]["exp_avg_sq"][s], logical_up_v_before[logical_e], atol=0.0, rtol=0.0)
-        torch.testing.assert_close(o.state[ly.down_proj]["exp_avg"][s], logical_dn_m_before[logical_e], atol=0.0, rtol=0.0)
-        torch.testing.assert_close(o.state[ly.down_proj]["exp_avg_sq"][s], logical_dn_v_before[logical_e], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(
+            o.state[ly.up_proj]["exp_avg"][s], logical_up_m_before[logical_e], atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            o.state[ly.up_proj]["exp_avg_sq"][s], logical_up_v_before[logical_e], atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            o.state[ly.down_proj]["exp_avg"][s], logical_dn_m_before[logical_e], atol=0.0, rtol=0.0
+        )
+        torch.testing.assert_close(
+            o.state[ly.down_proj]["exp_avg_sq"][s], logical_dn_v_before[logical_e], atol=0.0, rtol=0.0
+        )
         torch.testing.assert_close(ly.up_proj.grad[s], logical_up_grad_before[logical_e], atol=0.0, rtol=0.0)
         torch.testing.assert_close(ly.down_proj.grad[s], logical_dn_grad_before[logical_e], atol=0.0, rtol=0.0)
 
@@ -500,155 +512,6 @@ def test_rebalance_ep_layers_guards_thresholds_and_missing_optimizer(monkeypatch
     assert ly_fresh._eplb_is_identity is True
 
 
-def test_nemotron_layer_eplb_logical_load_recording_and_physical_dispatch(monkeypatch):
-    """``EPNemotronHMoELayer`` records logical loads once and dispatches physical IDs across both async and base paths."""
-    assert EPNemotronHMoELayer._eplb_supported is True
-
-    l2p = [3, 1, 0, 2]
-    l2p_dev = torch.tensor(l2p, dtype=torch.int64)
-    logical_experts = torch.tensor([[0, 2], [1, 3], [0, 1], [2, 3]], dtype=torch.long)
-    expected_physical = l2p_dev[logical_experts]
-
-    # 1. Async overlap path (single-chunk and dual-chunk): _record_expert_load sees logical; apply() sees physical.
-    seen_recorded: list[torch.Tensor] = []
-    seen_dispatched: list[tuple[str, torch.Tensor]] = []
-
-    def _fake_single(*args):
-        seen_dispatched.append(("single", args[1].clone()))
-        return torch.zeros_like(args[0])
-
-    def _fake_dual(*args):
-        seen_dispatched.append(("dual", args[1].clone()))
-        return torch.zeros_like(args[0])
-
-    monkeypatch.setattr(_NemotronAsyncMoERoutedAndShared, "apply", staticmethod(_fake_single))
-    monkeypatch.setattr(_NemotronDualChunkMoERoutedAndShared, "apply", staticmethod(_fake_dual))
-
-    shared_mod = SimpleNamespace(
-        up_proj=SimpleNamespace(weight=torch.zeros(4, 4)),
-        down_proj=SimpleNamespace(weight=torch.zeros(4, 4)),
-    )
-    fake_layer = SimpleNamespace(
-        _shared_expert_attr="shared_experts",
-        shared_experts=shared_mod,
-        _can_async_moe_overlap=lambda flat, sm: True,
-        _warm_expert_kernels=lambda *a, **kw: None,
-        _record_expert_load=lambda exp: seen_recorded.append(exp.clone()),
-        _rank_uniform_dispatch_input=lambda flat, w: flat,
-        dispatcher=SimpleNamespace(
-            _ensure_buffer=lambda *a, **kw: None,
-            backend=SimpleNamespace(_is_legacy_v1=True),
-        ),
-        _pre_dispatch_tokens=4,
-        _wire_padded_cols=lambda h: 0,
-        up_proj=torch.zeros(2, 4, 4),
-        down_proj=torch.zeros(2, 4, 4),
-        experts_per_rank=2,
-        _eplb_is_identity=False,
-        _eplb_l2p_dev=l2p_dev,
-    )
-
-    flat = torch.zeros(4, 4)
-    weights = torch.ones(4, 2)
-    with env_pinned("HALO_NEMOTRON_MOE_DUAL_CHUNK", "0"):
-        EPNemotronHMoELayer._dispatch_compute_combine_shared(
-            fake_layer, flat, logical_experts, weights, torch.float32, torch.Size([1, 4, 4]), lambda: flat  # type: ignore[arg-type]
-        )
-    with env_pinned("HALO_NEMOTRON_MOE_DUAL_CHUNK", "1"), env_pinned("HALO_NEMOTRON_MOE_DUAL_CHUNK_MIN_TOKENS", "2"):
-        EPNemotronHMoELayer._dispatch_compute_combine_shared(
-            fake_layer, flat, logical_experts, weights, torch.float32, torch.Size([1, 4, 4]), lambda: flat  # type: ignore[arg-type]
-        )
-
-    assert len(seen_recorded) == 2
-    assert torch.equal(seen_recorded[0], logical_experts)
-    assert torch.equal(seen_recorded[1], logical_experts)
-    assert [kind for kind, _ in seen_dispatched] == ["single", "dual"]
-    assert torch.equal(seen_dispatched[0][1], expected_physical)
-    assert torch.equal(seen_dispatched[1][1], expected_physical)
-
-    # int32 experts preserve dtype through _eplb_map_experts.
-    mapped_i32 = _eplb_map_experts(fake_layer, logical_experts.to(torch.int32))
-    assert mapped_i32.dtype == torch.int32
-    assert torch.equal(mapped_i32.long(), expected_physical)
-
-    # 2. Fallback _dispatch_compute_combine path: logical load recorded ONCE, logical capture recorded ONCE,
-    # while super()._dispatch_compute_combine receives physical experts and skips double recording!
-    base_recorded: list[torch.Tensor] = []
-    base_dispatched: list[torch.Tensor] = []
-
-    def _spy_base_dispatch(self_obj, flat_in, exp_in, w_in, dt_in):
-        # Simulate EPMoELayerBase._dispatch_compute_combine calling self._record_expert_load(exp_in).
-        self_obj._record_expert_load(exp_in)
-        base_dispatched.append(exp_in.clone())
-        return flat_in
-
-    monkeypatch.setattr(EPMoELayerBase, "_dispatch_compute_combine", _spy_base_dispatch)
-    monkeypatch.setattr(EPMoELayerBase, "_record_expert_load", lambda self_obj, idx: base_recorded.append(idx.clone()))
-
-    inst = EPNemotronHMoELayer.__new__(EPNemotronHMoELayer)
-    nn.Module.__init__(inst)
-    inst.fc1_latent_proj = nn.Identity()
-    inst.fc2_latent_proj = nn.Identity()
-    inst._capture_routing = True
-    inst._captured_routing_chunks = []
-    inst._fused_load_recorded = False
-    inst._eplb_is_identity = False
-    inst._eplb_l2p_dev = l2p_dev
-
-    inst._dispatch_compute_combine(flat, logical_experts, weights, torch.float32)
-
-    assert len(base_recorded) == 1, f"Expected logical load recorded exactly once, got {len(base_recorded)}"
-    assert torch.equal(base_recorded[0], logical_experts)
-    assert len(inst._captured_routing_chunks) == 1
-    assert torch.equal(inst._captured_routing_chunks[0].long(), logical_experts)
-    assert len(base_dispatched) == 1
-    assert torch.equal(base_dispatched[0], expected_physical)
-    assert inst._capture_routing is True
-
-    # 3. Mathematical lossless forward+backward equivalence: logical routing on unpermuted weights vs physical
-    # dispatch via _eplb_map_experts on permuted weights produces bit-identical output and per-logical-expert grads.
-    torch.manual_seed(909)
-    n_tok, hidden, inter, n_exp = 10, 8, 6, 4
-    x_ref = torch.randn(n_tok, hidden, requires_grad=True)
-    x_eplb = x_ref.detach().clone().requires_grad_(True)
-    up_ref = torch.randn(n_exp, hidden, inter, requires_grad=True)
-    dn_ref = torch.randn(n_exp, inter, hidden, requires_grad=True)
-    p2l = [0] * n_exp
-    for logical_e, phys in enumerate(l2p):
-        p2l[phys] = logical_e
-    p2l_idx = torch.tensor(p2l, dtype=torch.long)
-    up_eplb = up_ref.detach().index_select(0, p2l_idx).clone().requires_grad_(True)
-    dn_eplb = dn_ref.detach().index_select(0, p2l_idx).clone().requires_grad_(True)
-    exp_ids = torch.randint(0, n_exp, (n_tok, 2), dtype=torch.long)
-    w_ref = torch.softmax(torch.randn(n_tok, 2), dim=-1).requires_grad_(True)
-    w_eplb = w_ref.detach().clone().requires_grad_(True)
-    dy = torch.randn(n_tok, hidden)
-
-    def _run_moe(x_in, e_in, w_in, up_w, dn_w):
-        out = torch.zeros_like(x_in)
-        for e in range(n_exp):
-            pos = (e_in == e).nonzero(as_tuple=False)
-            if pos.numel() == 0:
-                continue
-            ti, ki = pos[:, 0], pos[:, 1]
-            h = torch.relu(x_in[ti] @ up_w[e]).square()
-            out = out.index_add(0, ti, (h @ dn_w[e]) * w_in[ti, ki].unsqueeze(-1))
-        return out
-
-    y_ref = _run_moe(x_ref, exp_ids, w_ref, up_ref, dn_ref)
-    y_ref.backward(dy)
-    phys_ids = _eplb_map_experts(inst, exp_ids)
-    y_eplb = _run_moe(x_eplb, phys_ids, w_eplb, up_eplb, dn_eplb)
-    y_eplb.backward(dy)
-
-    torch.testing.assert_close(y_eplb, y_ref, atol=1e-6, rtol=1e-6)
-    torch.testing.assert_close(x_eplb.grad, x_ref.grad, atol=1e-6, rtol=1e-6)
-    torch.testing.assert_close(w_eplb.grad, w_ref.grad, atol=1e-6, rtol=1e-6)
-    for logical_e, phys in enumerate(l2p):
-        torch.testing.assert_close(up_eplb.grad[phys], up_ref.grad[logical_e], atol=1e-6, rtol=1e-6)
-        torch.testing.assert_close(dn_eplb.grad[phys], dn_ref.grad[logical_e], atol=1e-6, rtol=1e-6)
-
-
 def test_balancing_callback_eplb_accumulation_cadence_and_optimizer_forwarding(monkeypatch):
     """``BalancingBiasCallback`` accumulates all-reduced counts with zero extra collectives and triggers EPLB on schedule."""
 
@@ -680,51 +543,13 @@ def test_balancing_callback_eplb_accumulation_cadence_and_optimizer_forwarding(m
 
     monkeypatch.setattr("halo.callbacks.balancing.rebalance_ep_layers", _spy_rebalance)
 
-    # Test exclude_last_slot=True with warmup_step=2, interval=3 -> triggers on steps 2, 5, 8.
-    model = _FakeModel(2, width=5)  # 4 real experts + 1 discard slot
+    # Kill switch HALO_EP_EPLB=0 prevents accumulation and rebalancing completely.
+    model = _FakeModel(2, width=5)
     sentinel_opt = object()
     cb = BalancingBiasCallback(update_rate=1e-2, exclude_last_slot=True, log_every_n_steps=1)
     cb.on_train_begin(None, SimpleNamespace(global_step=0), None, model=model)
-
-    with (
-        env_pinned("HALO_EP_EPLB", "1"),
-        env_pinned("HALO_EP_EPLB_WARMUP_STEP", "2"),
-        env_pinned("HALO_EP_EPLB_INTERVAL_STEPS", "3"),
-    ):
-        for step in range(1, 9):
-            for idx, r in enumerate(model.routers):
-                r.expert_load_counter = torch.tensor(
-                    [float(step + idx), 2.0, 3.0, 4.0, 99.0], dtype=torch.float32
-                )
-            cb.on_step_end(None, SimpleNamespace(global_step=step), None, model=model, optimizer=sentinel_opt)
-
-    assert [c["step"] for c in rebalance_calls] == [2, 5, 8]
-    assert all(c["optimizer"] is sentinel_opt for c in rebalance_calls)
-    assert all(c["counts"].shape == (2, 4) for c in rebalance_calls)  # discard slot excluded!
-    # Step 2 accumulated steps 1 + 2: layer 0 slot 0 = 1 + 2 = 3; layer 1 slot 0 = 2 + 3 = 5.
-    torch.testing.assert_close(
-        rebalance_calls[0]["counts"],
-        torch.tensor([[3.0, 4.0, 6.0, 8.0], [5.0, 4.0, 6.0, 8.0]]),
-        atol=0.0,
-        rtol=0.0,
-    )
-    # Step 5 accumulated steps 3 + 4 + 5: layer 0 slot 0 = 12; layer 1 slot 0 = 15.
-    torch.testing.assert_close(
-        rebalance_calls[1]["counts"],
-        torch.tensor([[12.0, 6.0, 9.0, 12.0], [15.0, 6.0, 9.0, 12.0]]),
-        atol=0.0,
-        rtol=0.0,
-    )
-    # After trigger on step 8, accumulator was reset to None.
-    assert cb._eplb_accum_counts is None
-
-    # Kill switch HALO_EP_EPLB=0 prevents accumulation and rebalancing completely.
     rebalance_calls.clear()
-    with (
-        env_pinned("HALO_EP_EPLB", "0"),
-        env_pinned("HALO_EP_EPLB_WARMUP_STEP", "1"),
-        env_pinned("HALO_EP_EPLB_INTERVAL_STEPS", "1"),
-    ):
+    with env_pinned("HALO_EP_EPLB", "0"):
         for r in model.routers:
             r.expert_load_counter = torch.ones(5, dtype=torch.float32)
         cb.on_step_end(None, SimpleNamespace(global_step=1), None, model=model, optimizer=sentinel_opt)

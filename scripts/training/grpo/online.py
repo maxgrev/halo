@@ -106,19 +106,6 @@ def build_rlvr_row_fn(args: OnlineGRPOScriptArguments, tokenizer):
     return process_for_rlvr
 
 
-def _loss_forward_importance_weights_kwargs(args: OnlineGRPOScriptArguments) -> dict[str, bool]:
-    """Pass ``loss_forward_importance_weights`` only when explicitly configured (CLI/YAML) or ``True``; when omitted
-    at default ``False``, omit the kwarg so ``DistributedOnlineGRPOTrainer`` can auto-enable it when unblocked."""
-    explicit_keys = getattr(args, "_explicit_keys", None)
-    if (
-        explicit_keys is None
-        or "loss_forward_importance_weights" in explicit_keys
-        or args.loss_forward_importance_weights
-    ):
-        return {"loss_forward_importance_weights": args.loss_forward_importance_weights}
-    return {}
-
-
 def rlvr_map_features(args: OnlineGRPOScriptArguments, features: Features) -> Features:
     """The RLVR map's columns over a split typed ``features``, pinned: ``datasets`` would type ``conversation``, a
     column the map adds, from each worker's first rows, so messages that differ in keys, or a key null in all of a
@@ -335,7 +322,7 @@ def main():
         packed_microbatch_tokens=args.packed_microbatch_tokens,
         rollout_weight_precision=args.rollout_weight_precision,
         balance_rank_tokens=args.balance_rank_tokens,
-        **_loss_forward_importance_weights_kwargs(args),
+        loss_forward_importance_weights=args.loss_forward_importance_weights,
         save_completions=args.save_completions,
         **args.build_sdpg_kwargs(),
     )

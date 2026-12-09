@@ -179,3 +179,30 @@ def reduce_grads_bucketed(
                 _finish_flat_chunk(inflight.pop(0), divisor=divisor)
         for pending in inflight:
             _finish_flat_chunk(pending, divisor=divisor)
+
+
+_FSDP_ASYNC_RS_DRAINER = None
+_EP_POST_BACKWARD_FLUSHER = None
+
+
+def register_fsdp_async_rs_drainer(fn) -> None:
+    """Register FSDP2's completed async reduce-scatter drainer for opportunistic mid-backward calls."""
+    global _FSDP_ASYNC_RS_DRAINER
+    _FSDP_ASYNC_RS_DRAINER = fn
+
+
+def drain_registered_fsdp_async_rs() -> int:
+    fn = _FSDP_ASYNC_RS_DRAINER
+    return int(fn()) if fn is not None else 0
+
+
+def register_ep_post_backward_flusher(fn) -> None:
+    """Register EP's deferred expert-wgrad & DP-average flusher for FSDP2's root finalize_backward."""
+    global _EP_POST_BACKWARD_FLUSHER
+    _EP_POST_BACKWARD_FLUSHER = fn
+
+
+def run_registered_ep_post_backward_flusher() -> None:
+    fn = _EP_POST_BACKWARD_FLUSHER
+    if fn is not None:
+        fn()

@@ -3,8 +3,6 @@ policy and the protected-token entropy mask."""
 
 import inspect
 import logging
-import os
-import time
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -340,9 +338,6 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         included) before the sweep runs on the unwrapped module. The call goes as keyword arguments, so the hooks that
         read the batch (the refusal of a batch holding no image) see it. An armed completion term's values come back as
         an output of that forward, so FSDP2 gathers the head again before the backward recomputes them."""
-        diag_enabled = bool(os.environ.get("HALO_GRPO_DIAG_DIR")) and is_global_main_process()
-        if diag_enabled:
-            self._grpo_diag_marks = {"t0_entry": time.perf_counter()}
         unwrapped = self.accelerator.unwrap_model(model)
         logps, entropies, term_values = self._redirect_hidden_state_forward(
             model,
@@ -376,9 +371,6 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
     ):
         """``(logps, entropies, term_values)``, the last the armed completion term's ``[rows, C]`` values, else
         ``None``. ``vision_inputs`` are a composite's processor tensors for the whole batch."""
-        marks = getattr(self, "_grpo_diag_marks", None)
-        if marks is not None:
-            marks["t1_impl"] = time.perf_counter()
         batch_size = batch_size or input_ids.size(0)
         if self._packs_microbatches and self.model.training:
             if vision_inputs:
@@ -478,9 +470,6 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         picked the micro-batch). Each row's positions restart at 0, so it scores as it does alone."""
         if self._armed_completion_term is not None:
             raise RuntimeError("Packed micro-batches score no completion term for a loss that needs one.")
-        marks = getattr(self, "_grpo_diag_marks", None)
-        if marks is not None:
-            marks["t2_packed"] = time.perf_counter()
         spans, n_comps = (
             self._row_spans_for(attention_mask, logits_to_keep) if precomputed_spans is None else precomputed_spans
         )
@@ -498,8 +487,6 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             pad_token_id=pad_token_id,
             include_cu_seq_lens=include_cu,
         )
-        if marks is not None:
-            marks["t3_rows_built"] = time.perf_counter()
         hidden = self._packed_hidden_state(unwrapped_model, rows)
         if head is None:
             head = self._head_projector(unwrapped_model)
@@ -584,14 +571,9 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
 
     def _packed_hidden_state(self, unwrapped_model, rows):
         """Hidden states at the rows' scored positions, from one backbone call under one EP capacity scope."""
-        marks = getattr(self, "_grpo_diag_marks", None)
         bump_forward_generation()
         self._prefetch_packed_ep_capacity(unwrapped_model, rows.input_ids)
-        if marks is not None:
-            marks["t4_ep_prefetch"] = time.perf_counter()
         backbone = self._cached_hidden_state_backbone(unwrapped_model)
-        if marks is not None:
-            marks["t5_backbone_call"] = time.perf_counter()
         hidden = backbone(
             input_ids=rows.input_ids,
             attention_mask=None,
@@ -599,23 +581,6 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
             use_cache=False,
             **rows.kwargs,
         ).last_hidden_state
-        if marks is not None:
-            t6 = time.perf_counter()
-            step_n = int(getattr(getattr(self, "state", None), "global_step", -1))
-            if step_n in (20, 21, 50, 51):
-                t0 = marks.get("t0_entry", t6)
-                logger.info(
-                    "[r2-diag step=%d] redirect=%.3fms impl->pack=%.3fms build_rows=%.3fms ep_prefetch=%.3fms "
-                    "backbone_lookup=%.3fms backbone_call=%.3fms",
-                    step_n,
-                    (marks.get("t1_impl", t0) - t0) * 1e3,
-                    (marks.get("t2_packed", t0) - marks.get("t1_impl", t0)) * 1e3,
-                    (marks.get("t3_rows_built", t0) - marks.get("t2_packed", t0)) * 1e3,
-                    (marks.get("t4_ep_prefetch", t0) - marks.get("t3_rows_built", t0)) * 1e3,
-                    (marks.get("t5_backbone_call", t0) - marks.get("t4_ep_prefetch", t0)) * 1e3,
-                    (t6 - marks.get("t5_backbone_call", t0)) * 1e3,
-                )
-            self._grpo_diag_marks = None
         return hidden[0, rows.hidden_index]
 
     def _row_spans_for(self, attention_mask, logits_to_keep) -> tuple[list[tuple[int, int]], list[int]]:

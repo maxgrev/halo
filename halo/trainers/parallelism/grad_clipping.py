@@ -58,7 +58,12 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
     target_device = torch.device(device)
-    if target_device.type == "cuda" and fused_grad_norm_available() and fused_grad_norm_enabled():
+    if (
+        target_device.type == "cuda"
+        and all(s.is_cuda for s in shards)
+        and fused_grad_norm_available()
+        and fused_grad_norm_enabled()
+    ):
         return fused_local_grad_norm_sq(shards, device=target_device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
@@ -241,12 +246,12 @@ class GradientClippingMixin:
             if norm_type != 2:
                 return base_clip(parameters, max_norm, norm_type)
             params = self._fast_trainable_clip_params(parameters)
-            device = current_device()
             if not params:
-                return torch.zeros((), device=device, dtype=torch.float32)
+                return torch.zeros((), device=current_device(), dtype=torch.float32)
             shards = local_grad_shards(params)
             if not shards:
-                return torch.zeros((), device=device, dtype=torch.float32)
+                return torch.zeros((), device=params[0].device, dtype=torch.float32)
+            device = shards[0].device
             local_sq = local_grad_norm_sq(shards, device=device)
             total_norm = local_sq.sqrt()
             if not is_clipping_enabled(max_norm):
@@ -337,9 +342,7 @@ class GradientClippingMixin:
             caches[cache_key] = group
         return group
 
-    def _same_process_group(
-        self, fsdp_group: dist.ProcessGroup | None, ep_group: dist.ProcessGroup | None
-    ) -> bool:
+    def _same_process_group(self, fsdp_group: dist.ProcessGroup | None, ep_group: dist.ProcessGroup | None) -> bool:
         """True when ``fsdp_group`` and ``ep_group`` provably span the exact same process group / rank set."""
         if fsdp_group is ep_group:
             return True
@@ -370,7 +373,9 @@ class GradientClippingMixin:
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
         buckets = self._bucket_grad_shards(params)
-        total_norm_sq: torch.Tensor | None = local_grad_norm_sq(buckets["other"], device=device) if buckets["other"] else None
+        total_norm_sq: torch.Tensor | None = (
+            local_grad_norm_sq(buckets["other"], device=device) if buckets["other"] else None
+        )
 
         ep_cfg = self._ep_config
         fused_fsdp_ep = False

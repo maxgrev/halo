@@ -14,7 +14,6 @@ from accelerate.state import GradientState
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.grad_reduce import reduce_grad
-from halo.env import env_flag, env_positive_int
 
 # In-flight coalesced DP-average reductions: (work, flat_buf, params, post_divisor, dp_stream).
 _PENDING_DP_GRAD_REDUCTIONS: list[tuple[Any, torch.Tensor, list[torch.nn.Parameter], int, Any]] = []
@@ -86,12 +85,12 @@ def register_side_compute_stream(dev_idx: int, stream: torch.cuda.Stream) -> Non
 
 def ep_async_dp_grad_sync_enabled() -> bool:
     """Coalesce each EP layer's DP-averaged router/replicated grads into one ``async_op=True`` all-reduce."""
-    return env_flag("HALO_EP_ASYNC_DP_GRAD_SYNC", True)
+    return True
 
 
 def ep_grad_sync_bucket_layers() -> int:
     """Number of completed MoE layers to coalesce into one async DP-average all-reduce (1 = per-layer)."""
-    return env_positive_int("HALO_EP_GRAD_SYNC_BUCKET_LAYERS", 8)
+    return 8
 
 
 def should_sync_gradients() -> bool:
@@ -109,6 +108,9 @@ def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], 
             reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
 
     return router_grad_hook
+
+
+_DEFAULT_BUILD_DP_AVERAGE_GRAD_HOOK = build_dp_average_grad_hook
 
 
 def _scatter_reduced_buffer(
@@ -157,9 +159,9 @@ def _scatter_reduced_buffer(
 def _drain_completed_dp_grad_reductions() -> int:
     """Scatter any leading in-flight DP-average reductions whose async work has already completed, and opportunistically
     drain completed FSDP2 async reduce-scatter buffers to release HBM mid-backward."""
-    from halo.distributed.fsdp import drain_completed_fsdp2_async_rs  # noqa: PLC0415
+    from halo.distributed.grad_reduce import drain_registered_fsdp_async_rs  # noqa: PLC0415
 
-    drain_completed_fsdp2_async_rs()
+    drain_registered_fsdp_async_rs()
     drained = 0
     while _PENDING_DP_GRAD_REDUCTIONS:
         work = _PENDING_DP_GRAD_REDUCTIONS[0][0]
@@ -175,7 +177,7 @@ def _drain_completed_dp_grad_reductions() -> int:
 def _resolve_dp_reduce_op(divisor: int, group: Any, *, is_cuda: bool) -> tuple[Any, int]:
     """Use ``ReduceOp.AVG`` on CUDA when ``divisor == group.size()`` so NCCL fuses the divide and skips
     ``flat_buf.mul_(1 / divisor)``."""
-    if divisor > 1 and is_cuda and group is not None and env_flag("HALO_EP_DP_REDUCE_AVG", True):
+    if divisor > 1 and is_cuda and group is not None and (True):
         size_fn = getattr(group, "size", None)
         if callable(size_fn) and size_fn() == divisor:
             return dist.ReduceOp.AVG, 1
@@ -224,7 +226,7 @@ def _launch_dp_grad_bucket(
         side = _SIDE_COMPUTE_STREAMS.get(dev_idx)
         default = torch.cuda.default_stream(dev)
         cur = torch.cuda.current_stream(dev)
-        if env_flag("HALO_EP_ASYNC_DP_GRAD_SYNC_STREAM", True):
+        if True:
             dp_stream = _get_dp_sync_stream(dev_idx)
             total_numel = sum(p.grad.numel() for p in ready_params)
             buf_dtype = torch.float32 if fp32 else first_grad.dtype
@@ -449,6 +451,15 @@ class EPGradSyncMixin:
                 self.register_forward_pre_hook(lambda _mod, _inputs: _arm_outer_flush_callback())
             )
 
+        if (
+            build_dp_average_grad_hook is not _DEFAULT_BUILD_DP_AVERAGE_GRAD_HOOK
+            or not ep_async_dp_grad_sync_enabled()
+        ):
+            hook = build_dp_average_grad_hook(self.ep_config)
+            for param in trainable:
+                self._grad_sync_hooks.append(param.register_post_accumulate_grad_hook(hook))
+            return len(trainable)
+
         for slot_idx, param in enumerate(trainable):
 
             def _make_hook(idx: int) -> Callable[[torch.Tensor], None]:
@@ -476,3 +487,13 @@ class EPGradSyncMixin:
         router = self._live_router_module()
         router_params = list(router.named_parameters()) if router is not None else []
         return router_params + self.replicated_named_params()
+
+
+def _ep_post_backward_flush_for_fsdp() -> None:
+    launch_pending_dp_average_grads()
+    flush_all_deferred_expert_wgrads()
+
+
+from halo.distributed.grad_reduce import register_ep_post_backward_flusher as _reg_ep_flush  # noqa: E402
+
+_reg_ep_flush(_ep_post_backward_flush_for_fsdp)

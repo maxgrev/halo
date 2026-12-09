@@ -10,9 +10,8 @@ from halo.callbacks.moe_metrics import (
     compute_moe_load_metrics,
     compute_moe_load_metrics_async,
 )
-from halo.distributed.expert_parallel.eplb import eplb_enabled, prewarm_eplb_comm, rebalance_ep_layers
+from halo.distributed.expert_parallel.families.eplb import eplb_enabled, prewarm_eplb_comm, rebalance_ep_layers
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.env import env_non_negative_int
 from halo.models.introspection.config_access import (
     config_model_types,
     get_config_field,
@@ -520,8 +519,8 @@ class BalancingBiasCallback(MoELoadMetricsBase):
 
         if eplb_enabled() and self._eplb_accum_counts is not None:
             step_num = int(getattr(state, "global_step", 0))
-            warmup_step = env_non_negative_int("HALO_EP_EPLB_WARMUP_STEP", 3)
-            interval = env_non_negative_int("HALO_EP_EPLB_INTERVAL_STEPS", 200)
+            warmup_step = 3
+            interval = 200
             should_rebalance = (warmup_step > 0 and step_num == warmup_step) or (
                 interval > 0 and step_num > warmup_step and (step_num - warmup_step) % interval == 0
             )

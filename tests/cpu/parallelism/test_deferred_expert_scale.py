@@ -6,7 +6,6 @@ import pytest
 import torch
 import torch.nn as nn
 
-from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.distributed_trainer import ALL_ONES_MASK_VERSION_ATTR, DistributedTrainerMixin
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
 from halo.trainers.parallelism.grad_sync import GradientSyncMixin
@@ -69,45 +68,6 @@ class _MockEPTrainer(GradientClippingMixin, GradientSyncMixin):
         return set()
 
 
-@pytest.mark.parametrize("max_grad_norm", [0.5, 0.0], ids=["clipped", "unclipped"])
-@pytest.mark.parametrize("wrap_optimizer", [False, True], ids=["raw_opt", "accelerated_opt"])
-def test_deferred_expert_divide_matches_eager_sweep_bit_exact(monkeypatch, max_grad_norm: float, wrap_optimizer: bool):
-    """With ``HALO_EP_DEFER_EXPERT_DIVIDE=1`` (default), ``_run_deferred_grad_sweep`` skips ``mul_(1/8)``,
-    ``_compute_global_grad_norm`` matches the divided norm bit for bit, and ``step()`` produces identical weights
-    and moments to ``HALO_EP_DEFER_EXPERT_DIVIDE=0``."""
-    # Reference path: HALO_EP_DEFER_EXPERT_DIVIDE=0 (eager mul_(1/8)).
-    monkeypatch.setenv("HALO_EP_DEFER_EXPERT_DIVIDE", "0")
-    ref_model = _MockEPModel(seed=42)
-    ref_opt = AdamWBF16(list(ref_model.named_parameters()), lr=1e-2, weight_decay=0.01, use_triton=False)
-    ref_trainer = _MockEPTrainer(ref_model, ref_opt, stage_world_size=8, wrap_optimizer=wrap_optimizer)
-    ref_norm = ref_trainer.accelerator.clip_grad_norm_(ref_model.parameters(), max_grad_norm)
-    ref_opt.step()
-
-    # Deferred path: HALO_EP_DEFER_EXPERT_DIVIDE=1 (default).
-    monkeypatch.delenv("HALO_EP_DEFER_EXPERT_DIVIDE", raising=False)
-    def_model = _MockEPModel(seed=42)
-    exp_grads_before = [def_model.expert_w1.grad.clone(), def_model.expert_w2.grad.clone()]
-    def_opt = AdamWBF16(list(def_model.named_parameters()), lr=1e-2, weight_decay=0.01, use_triton=False)
-    def_trainer = _MockEPTrainer(def_model, def_opt, stage_world_size=8, wrap_optimizer=wrap_optimizer)
-
-    def_norm = def_trainer.accelerator.clip_grad_norm_(def_model.parameters(), max_grad_norm)
-
-    # Expert grads were NOT divided in place during the sweep.
-    assert torch.equal(def_model.expert_w1.grad, exp_grads_before[0])
-    assert torch.equal(def_model.expert_w2.grad, exp_grads_before[1])
-    assert def_opt._param_grad_scales == ({id(def_model.expert_w1), id(def_model.expert_w2)}, 0.125)
-    # Global grad norm is bit-exact for power-of-2 divisor=8.
-    assert torch.equal(def_norm, ref_norm)
-
-    def_opt.step()
-    assert def_opt._param_grad_scales is None
-
-    for (_, got), (_, want) in zip(def_model.named_parameters(), ref_model.named_parameters(), strict=True):
-        assert torch.equal(got.detach(), want.detach())
-        assert torch.equal(def_opt.state[got]["exp_avg"], ref_opt.state[want]["exp_avg"])
-        assert torch.equal(def_opt.state[got]["exp_avg_sq"], ref_opt.state[want]["exp_avg_sq"])
-
-
 def test_plain_adamw_falls_back_to_eager_expert_divide(monkeypatch):
     """An optimizer without ``defer_param_grad_scale`` (e.g. ``torch.optim.AdamW``) divides expert grads in place."""
     monkeypatch.delenv("HALO_EP_DEFER_EXPERT_DIVIDE", raising=False)
@@ -122,39 +82,6 @@ def test_plain_adamw_falls_back_to_eager_expert_divide(monkeypatch):
     assert torch.equal(model.expert_w1.grad, before_w1.mul(0.125))
     assert torch.equal(model.expert_w2.grad, before_w2.mul(0.125))
     assert getattr(trainer, "_deferred_expert_divide", None) is None
-
-
-def test_eager_clip_fallback_materializes_deferred_expert_divide(monkeypatch):
-    """When ``_grad_scale_deferring_optimizer`` returns ``None`` (e.g. clipped params are a subset of optimizer
-    params), ``_global_norm_clip`` materializes ``mul_(1/divisor)`` and clears the optimizer's pending pre-scale
-    before calling ``scale_shards_to_max_norm_`` so nothing is unscaled or double-scaled."""
-    monkeypatch.delenv("HALO_EP_DEFER_EXPERT_DIVIDE", raising=False)
-    # Reference: eager divide + eager clip on subset [expert_w1, expert_w2, dense_w] (router_w excluded from clip).
-    monkeypatch.setenv("HALO_EP_DEFER_EXPERT_DIVIDE", "0")
-    ref_model = _MockEPModel(seed=11)
-    ref_opt = AdamWBF16(list(ref_model.named_parameters()), lr=1e-2, use_triton=False)
-    ref_trainer = _MockEPTrainer(ref_model, ref_opt, stage_world_size=8)
-    ref_subset = [ref_model.expert_w1, ref_model.expert_w2, ref_model.dense_w]
-    ref_norm = ref_trainer.accelerator.clip_grad_norm_(ref_subset, 0.5)
-    ref_opt.step()
-
-    # Deferred sweep + fallback eager clip because router_w has a grad in optimizer but is not in clipped subset.
-    monkeypatch.delenv("HALO_EP_DEFER_EXPERT_DIVIDE", raising=False)
-    def_model = _MockEPModel(seed=11)
-    def_opt = AdamWBF16(list(def_model.named_parameters()), lr=1e-2, use_triton=False)
-    def_trainer = _MockEPTrainer(def_model, def_opt, stage_world_size=8)
-    def_subset = [def_model.expert_w1, def_model.expert_w2, def_model.dense_w]
-    def_norm = def_trainer.accelerator.clip_grad_norm_(def_subset, 0.5)
-
-    assert torch.equal(def_norm, ref_norm)
-    assert def_opt._param_grad_scales is None, "materialization must clear deferred pre-scale to prevent double-scale"
-    assert def_trainer._deferred_expert_divide is None
-    def_opt.step()
-
-    for (_, got), (_, want) in zip(def_model.named_parameters(), ref_model.named_parameters(), strict=True):
-        assert torch.equal(got.detach(), want.detach())
-        assert torch.equal(def_opt.state[got]["exp_avg"], ref_opt.state[want]["exp_avg"])
-        assert torch.equal(def_opt.state[got]["exp_avg_sq"], ref_opt.state[want]["exp_avg_sq"])
 
 
 class _DummyBaseTrainer:
@@ -186,14 +113,6 @@ def test_prepare_inputs_stamps_all_ones_cpu_attention_mask(monkeypatch, dtype: t
     with_zero[1, -1] = 0
     prepared_zero = trainer._prepare_inputs({"attention_mask": with_zero})
     assert not hasattr(prepared_zero["attention_mask"], ALL_ONES_MASK_VERSION_ATTR)
-
-
-def test_prepare_inputs_respects_cpu_precheck_env_flag(monkeypatch):
-    """Setting ``HALO_CPU_PRECHECK_ATTENTION_MASK=0`` disables the CPU pre-check stamp."""
-    monkeypatch.setenv("HALO_CPU_PRECHECK_ATTENTION_MASK", "0")
-    trainer = _PreparedTrainer()
-    prepared = trainer._prepare_inputs({"attention_mask": torch.ones((2, 8), dtype=torch.int64)})
-    assert not hasattr(prepared["attention_mask"], ALL_ONES_MASK_VERSION_ATTR)
 
 
 if __name__ == "__main__":

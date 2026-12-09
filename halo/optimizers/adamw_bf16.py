@@ -18,7 +18,6 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from halo.env import env_flag, env_non_negative_int, env_positive_int
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -83,11 +82,11 @@ _DIVISIBILITY_FLAGS = ("NUMEL_DIVISIBLE", "P_ALIGNED", "GRAD_ALIGNED", "EA_ALIGN
 
 
 def _blocks_per_program() -> int:
-    return env_positive_int("HALO_ADAM_BLOCKS_PER_PROGRAM", _BLOCKS_PER_PROGRAM)
+    return _BLOCKS_PER_PROGRAM
 
 
 def _adam_max_registers() -> int:
-    return env_non_negative_int("HALO_ADAM_MAXNREG", _DEFAULT_ADAM_MAX_REGISTERS)
+    return _DEFAULT_ADAM_MAX_REGISTERS
 
 
 _FSDP_DONE_EVENTS: dict[int, torch.cuda.Event] = {}
@@ -102,16 +101,17 @@ def _noop_flush_prefetch_tail(_deferred, *, ready_event=None):
     return 0
 
 
-def _fsdp_prefetch_tail_helpers():
-    try:
-        from halo.distributed.fsdp import (  # noqa: PLC0415
-            defer_fsdp2_prefetch_tail,
-            flush_deferred_fsdp2_prefetch_tail,
-        )
+_PREFETCH_TAIL_HELPERS = (_noop_defer_prefetch_tail, _noop_flush_prefetch_tail)
 
-        return defer_fsdp2_prefetch_tail, flush_deferred_fsdp2_prefetch_tail
-    except Exception:
-        return _noop_defer_prefetch_tail, _noop_flush_prefetch_tail
+
+def register_fsdp_prefetch_tail_hooks(defer_fn, flush_fn) -> None:
+    """Registered by ``halo.distributed.fsdp`` so ``optimizers`` never imports ``distributed`` upward."""
+    global _PREFETCH_TAIL_HELPERS
+    _PREFETCH_TAIL_HELPERS = (defer_fn, flush_fn)
+
+
+def _fsdp_prefetch_tail_helpers():
+    return _PREFETCH_TAIL_HELPERS
 
 
 def _record_fsdp_done_event(device: torch.device) -> torch.cuda.Event | None:
@@ -923,7 +923,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     ) -> bool:
         if _launch_fused is not _DEFAULT_LAUNCH_FUSED:
             return False
-        if not env_flag("HALO_ADAMW_FAST_PLAN", True):
+        if not (True):
             return False
         if plan.split_fsdp != split_fsdp:
             return False
@@ -1241,7 +1241,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         fast_meta = self._fast_param_meta
         step_mix_cache: dict[int, int] = {}
         div_val = _DIVISIBILITY.value
-        can_build_steady = env_flag("HALO_ADAMW_FAST_PLAN", True) and _launch_fused is _DEFAULT_LAUNCH_FUSED
+        can_build_steady = (True) and _launch_fused is _DEFAULT_LAUNCH_FUSED
         steady_meta_by_pid: dict[int, tuple[dict, Tensor, Tensor, int, int, bool]] = {}
         steady_fp32_records: list[tuple[Tensor, dict, int, bool]] = []
         for group_idx, group in enumerate(self.param_groups):
@@ -1429,7 +1429,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         index_dev = _stage_to_device(index_cpu, device)
                         hparams_dev = _stage_to_device(hparams_cpu, device)
                         out.append(
-                            (chunk, index_cpu, hparams_cpu, index_dev, hparams_dev, num_programs, _tensors_per_launch(device))
+                            (
+                                chunk,
+                                index_cpu,
+                                hparams_cpu,
+                                index_dev,
+                                hparams_dev,
+                                num_programs,
+                                _tensors_per_launch(device),
+                            )
                         )
                     return out
 
@@ -1501,7 +1509,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     index_dev = _stage_to_device(index_cpu, device)
                     hparams_dev = _stage_to_device(hparams_cpu, device)
                     staged.append(
-                        (chunk, index_cpu, hparams_cpu, index_dev, hparams_dev, num_programs, _tensors_per_launch(device))
+                        (
+                            chunk,
+                            index_cpu,
+                            hparams_cpu,
+                            index_dev,
+                            hparams_dev,
+                            num_programs,
+                            _tensors_per_launch(device),
+                        )
                     )
                 for chunk, _, _, index_dev, hparams_dev, num_programs, table_size in staged:
                     _launch_fused(chunk, index_dev, hparams_dev, num_programs, grad_scale, skip, table_size)

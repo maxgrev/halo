@@ -12,7 +12,7 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag
 from halo.kernels.triton_launch import fast_launch, int_spec_mask, tensor_spec_mask
 
 _BT = 64
@@ -36,37 +36,37 @@ def nemotron_kernels_enabled() -> bool:
 
 
 def nemotron_ssd_enabled() -> bool:
-    return env_flag("HALO_NEMOTRON_SSD", True) and nemotron_kernels_enabled()
+    return (True) and nemotron_kernels_enabled()
 
 
 def nemotron_gated_norm_enabled() -> bool:
-    return env_flag("HALO_NEMOTRON_GATED_NORM", True) and nemotron_kernels_enabled()
+    return (True) and nemotron_kernels_enabled()
 
 
 def nemotron_gated_norm_bwd_v2_enabled() -> bool:
     """Vectorized V2 grouped gated RMSNorm fwd (1.30x) and 1D-per-row bwd (2.31x on H200)."""
-    return env_flag("HALO_NEMOTRON_GATED_NORM_BWD_V2", True) and nemotron_gated_norm_enabled()
+    return (True) and nemotron_gated_norm_enabled()
 
 
 def nemotron_ssd_bf16_dot_enabled() -> bool:
-    return env_flag("HALO_NEMOTRON_SSD_BF16_DOT", True)
+    return True
 
 
 def nemotron_ssd_bf16_states_enabled() -> bool:
     """Store inter-chunk SSD ``h_starts`` / ``dh_ends`` in BF16 when ``use_bf16_dot`` is active (FP32 recurrence)."""
-    return env_flag("HALO_NEMOTRON_SSD_BF16_STATES", True) and nemotron_kernels_enabled()
+    return (True) and nemotron_kernels_enabled()
 
 
 def nemotron_ssd_save_states_enabled() -> bool:
-    return env_flag("HALO_NEMOTRON_SSD_SAVE_STATES", True)
+    return True
 
 
 def nemotron_ssd_save_states_max_tokens() -> int:
-    return env_non_negative_int("HALO_NEMOTRON_SSD_SAVE_STATES_MAX_TOKENS", 16384)
+    return 16384
 
 
 def nemotron_ssd_bwd_v2_enabled() -> bool:
-    return env_flag("HALO_NEMOTRON_SSD_BWD_V2", True) and nemotron_kernels_enabled()
+    return (True) and nemotron_kernels_enabled()
 
 
 def _should_save_ssd_states(grad_enabled: bool, batch: int, seq_len: int) -> bool:
@@ -79,10 +79,10 @@ def _should_save_ssd_states(grad_enabled: bool, batch: int, seq_len: int) -> boo
 def _read_ssd_forward_flags(grad_enabled: bool, batch: int, seq_len: int, is_bf16: bool) -> tuple[bool, bool, bool]:
     """Read forward-path SSD env flags once per call without caching across calls (preserves ``monkeypatch``)."""
     kernels_on = env_flag("HALO_NEMOTRON_KERNELS", True)
-    cast_free = kernels_on and env_flag("HALO_NEMOTRON_SSD_CAST_FREE", True)
-    use_bf16_dot = is_bf16 and env_flag("HALO_NEMOTRON_SSD_BF16_DOT", True)
-    if grad_enabled and env_flag("HALO_NEMOTRON_SSD_SAVE_STATES", True):
-        max_tokens = env_non_negative_int("HALO_NEMOTRON_SSD_SAVE_STATES_MAX_TOKENS", 16384)
+    cast_free = kernels_on and (True)
+    use_bf16_dot = is_bf16 and (True)
+    if grad_enabled and (True):
+        max_tokens = 16384
         save_states = max_tokens == 0 or (batch * seq_len <= max_tokens)
     else:
         save_states = False
@@ -90,11 +90,11 @@ def _read_ssd_forward_flags(grad_enabled: bool, batch: int, seq_len: int, is_bf1
 
 
 def nemotron_ssd_cast_free_enabled() -> bool:
-    return env_flag("HALO_NEMOTRON_SSD_CAST_FREE", True) and nemotron_kernels_enabled()
+    return (True) and nemotron_kernels_enabled()
 
 
 def nemotron_mamba_zero_cat_enabled() -> bool:
-    return env_flag("HALO_NEMOTRON_MAMBA_ZERO_CAT", True) and nemotron_kernels_enabled()
+    return (True) and nemotron_kernels_enabled()
 
 
 def _get_sm_count(device: torch.device) -> int:
@@ -1248,377 +1248,6 @@ def _ssd_state_bwd_kernel(
     if HAS_INIT_STATE:
         p_dis = d_init_state_ptr + ((i_b * H + i_h) * P + offs_p[:, None]) * N + offs_n[None, :]
         tl.store(p_dis, b_dh_next, mask=mask_p[:, None] & mask_n[None, :])
-
-
-@triton.jit(do_not_specialize=["T", "NT"])
-def _ssd_dx_dg_bwd_kernel(
-    x_ptr,
-    dt_raw_ptr,
-    dt_out_ptr,
-    A_ptr,
-    B_ptr,
-    C_ptr,
-    D_ptr,
-    dt_bias_ptr,
-    g_cs_ptr,
-    seq_idx_ptr,
-    h_starts_ptr,
-    dh_ends_ptr,
-    cb_ptr,
-    dout_ptr,
-    dx_ptr,
-    d_dt_ptr,
-    d_A_part_ptr,
-    d_D_part_ptr,
-    d_dt_bias_part_ptr,
-    stride_x_b,
-    stride_x_t,
-    stride_x_h,
-    stride_dt_b,
-    stride_dt_t,
-    stride_B_b,
-    stride_B_t,
-    stride_B_g,
-    stride_C_b,
-    stride_C_t,
-    stride_C_g,
-    stride_seq_b,
-    stride_seq_t,
-    stride_dout_b,
-    stride_dout_t,
-    stride_dout_h,
-    stride_dx_b,
-    stride_dx_t,
-    T,
-    NT,
-    H: tl.constexpr,
-    G: tl.constexpr,
-    P: tl.constexpr,
-    N: tl.constexpr,
-    BT: tl.constexpr,
-    BP: tl.constexpr,
-    BK: tl.constexpr,
-    Q: tl.constexpr,
-    dt_min,
-    dt_max,
-    DT_SOFTPLUS: tl.constexpr,
-    HAS_DT_BIAS: tl.constexpr,
-    HAS_DT_MAX: tl.constexpr,
-    HAS_SEQ_IDX: tl.constexpr,
-    USE_BF16_DOT: tl.constexpr,
-    A_IS_LOG: tl.constexpr = False,
-):
-    i_c = tl.program_id(0).to(tl.int64)
-    i_bh = tl.program_id(1).to(tl.int64)
-    i_b = i_bh // H
-    i_h = i_bh % H
-    i_g = i_h // Q
-
-    offs_l = tl.arange(0, BT)
-    t = i_c * BT + offs_l
-    valid = t < T
-    last_idx = tl.minimum(BT, T - i_c * BT) - 1
-
-    p_gcs = g_cs_ptr + ((i_b * NT + i_c) * H + i_h) * BT
-    g_cs = tl.load(p_gcs + offs_l)
-    g_last = tl.load(p_gcs + last_idx)
-    dt_c = tl.load(dt_out_ptr + ((i_b * T + t) * H + i_h), mask=valid, other=0.0)
-    a_h = tl.load(A_ptr + i_h).to(tl.float32)
-    if A_IS_LOG:
-        a_h = -tl.exp(a_h)
-    d_h = tl.load(D_ptr + i_h).to(tl.float32)
-
-    if HAS_SEQ_IDX:
-        s_id = tl.load(seq_idx_ptr + i_b * stride_seq_b + t * stride_seq_t, mask=valid, other=-1)
-        s_start = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT) * stride_seq_t)
-        s_end = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT + last_idx) * stride_seq_t)
-        span_all = s_start == s_end
-        m_intra = (
-            (offs_l[:, None] >= offs_l[None, :]) & valid[:, None] & valid[None, :] & (s_id[:, None] == s_id[None, :])
-        )
-        m_off = valid & (s_id == s_start)
-        m_end = valid & (s_id == s_end)
-        same_doc_inc = (s_id[:, None] == s_id[None, :]) & (offs_l[:, None] >= offs_l[None, :]) & valid[:, None]
-    else:
-        span_all = True
-        m_intra = (offs_l[:, None] >= offs_l[None, :]) & valid[:, None] & valid[None, :]
-        m_off = valid
-        m_end = valid
-        same_doc_inc = (offs_l[:, None] >= offs_l[None, :]) & valid[:, None] & valid[None, :]
-
-    b_cb = tl.load(
-        cb_ptr + ((i_b * NT + i_c) * G + i_g) * BT * BT + offs_l[:, None] * BT + offs_l[None, :],
-    )
-
-    decay_mat = tl.where(m_intra, tl.exp(g_cs[:, None] - g_cs[None, :]), 0.0)
-    b_M = tl.where(m_intra, b_cb * decay_mat, 0.0)
-    decay_end = tl.where(m_end, tl.exp(g_last - g_cs), 0.0)
-    exp_off = tl.where(m_off, tl.exp(g_cs), 0.0)
-
-    ddt_from_x = tl.zeros([BT], dtype=tl.float32)
-    dD_acc = 0.0
-    dot_hh = 0.0
-    dL_M_acc = tl.zeros([BT, BT], dtype=tl.float32)
-    dg_off = tl.zeros([BT], dtype=tl.float32)
-    u_end = tl.zeros([BT], dtype=tl.float32)
-
-    for ip in range(0, tl.cdiv(P, BP)):
-        offs_p = ip * BP + tl.arange(0, BP)
-        mask_p = offs_p < P
-
-        x_raw = tl.load(
-            x_ptr + i_b * stride_x_b + t[:, None] * stride_x_t + i_h * stride_x_h + offs_p[None, :],
-            mask=valid[:, None] & mask_p[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        dout_tile = tl.load(
-            dout_ptr + i_b * stride_dout_b + t[:, None] * stride_dout_t + i_h * stride_dout_h + offs_p[None, :],
-            mask=valid[:, None] & mask_p[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        x_scaled = x_raw * dt_c[:, None]
-        if USE_BF16_DOT:
-            dout_dot = dout_tile.to(tl.bfloat16)
-            dx_diag = tl.dot(tl.trans(b_M).to(tl.bfloat16), dout_dot)
-            dL_M_acc += b_M * tl.dot(dout_dot, tl.trans(x_scaled.to(tl.bfloat16)))
-        else:
-            dx_diag = tl.dot(tl.trans(b_M), dout_tile, input_precision="ieee")
-            dL_M_acc += b_M * tl.dot(dout_tile, tl.trans(x_scaled), input_precision="ieee")
-
-        b_off = tl.zeros([BT, BP], dtype=tl.float32)
-        b_Bdh = tl.zeros([BT, BP], dtype=tl.float32)
-        for ik in range(0, tl.cdiv(N, BK)):
-            offs_k = ik * BK + tl.arange(0, BK)
-            mask_k = offs_k < N
-            c_tile = tl.load(
-                C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
-                mask=valid[:, None] & mask_k[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            b_tile = tl.load(
-                B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g + offs_k[None, :],
-                mask=valid[:, None] & mask_k[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            hs_tile = tl.load(
-                h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
-                mask=mask_p[:, None] & mask_k[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            dhe_tile = tl.load(
-                dh_ends_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
-                mask=mask_p[:, None] & mask_k[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            dot_hh += tl.sum(hs_tile * dhe_tile)
-            if USE_BF16_DOT:
-                b_off += tl.dot(c_tile.to(tl.bfloat16), tl.trans(hs_tile.to(tl.bfloat16)))
-                b_Bdh += tl.dot(b_tile.to(tl.bfloat16), tl.trans(dhe_tile.to(tl.bfloat16)))
-            else:
-                b_off += tl.dot(c_tile, tl.trans(hs_tile), input_precision="ieee")
-                b_Bdh += tl.dot(b_tile, tl.trans(dhe_tile), input_precision="ieee")
-
-        dx_scaled = dx_diag + b_Bdh * decay_end[:, None]
-        d_x_tile = dx_scaled * dt_c[:, None] + d_h * dout_tile
-        tl.store(
-            dx_ptr + i_b * stride_dx_b + t[:, None] * stride_dx_t + i_h * P + offs_p[None, :],
-            d_x_tile,
-            mask=valid[:, None] & mask_p[None, :],
-        )
-
-        ddt_from_x += tl.sum(dx_scaled * x_raw, axis=1)
-        dD_acc += tl.sum(dout_tile * x_raw)
-        dg_off += tl.sum(dout_tile * b_off, axis=1) * exp_off
-        u_end += tl.sum(x_scaled * b_Bdh, axis=1) * decay_end
-
-    d_chunk_decay = tl.where(span_all, tl.exp(g_last) * dot_hh, 0.0)
-
-    dg_cs = dg_off + tl.sum(dL_M_acc, axis=1) - tl.sum(dL_M_acc, axis=0) - u_end
-    add_last = tl.sum(u_end, axis=0) + d_chunk_decay
-    dg_cs = tl.where(offs_l == last_idx, dg_cs + add_last, dg_cs)
-
-    # Exact transpose of `g_cs[l] = sum_k same_doc_inc[l, k] * g[k]`.
-    dg = tl.sum(tl.where(same_doc_inc, dg_cs[:, None], 0.0), axis=0)
-
-    dA_chunk = tl.sum(dg * dt_c)
-    ddt_clamped = ddt_from_x + dg * a_h
-
-    dt_raw = tl.load(dt_raw_ptr + i_b * stride_dt_b + t * stride_dt_t + i_h, mask=valid, other=0.0).to(tl.float32)
-    if HAS_DT_BIAS:
-        dt_raw = dt_raw + tl.load(dt_bias_ptr + i_h).to(tl.float32)
-    if DT_SOFTPLUS:
-        dt_sp = tl.where(dt_raw > 20.0, dt_raw, tl.log(1.0 + tl.exp(dt_raw)))
-        sp_grad = tl.sigmoid(dt_raw)
-    else:
-        dt_sp = dt_raw
-        sp_grad = 1.0
-    in_clamp = (dt_sp >= dt_min) & valid
-    if HAS_DT_MAX:
-        in_clamp = in_clamp & (dt_sp <= dt_max)
-    ddt_pre = tl.where(in_clamp, ddt_clamped * sp_grad, 0.0)
-
-    tl.store(d_dt_ptr + ((i_b * T + t) * H + i_h), ddt_pre, mask=valid)
-    tl.store(d_A_part_ptr + (i_b * NT + i_c) * H + i_h, dA_chunk)
-    tl.store(d_D_part_ptr + (i_b * NT + i_c) * H + i_h, dD_acc)
-    if HAS_DT_BIAS:
-        tl.store(d_dt_bias_part_ptr + (i_b * NT + i_c) * H + i_h, tl.sum(ddt_pre))
-
-
-@triton.jit(do_not_specialize=["T", "NT"])
-def _ssd_dBC_bwd_kernel(
-    x_ptr,
-    dt_out_ptr,
-    B_ptr,
-    C_ptr,
-    g_cs_ptr,
-    seq_idx_ptr,
-    h_starts_ptr,
-    dh_ends_ptr,
-    dout_ptr,
-    dB_ptr,
-    dC_ptr,
-    stride_x_b,
-    stride_x_t,
-    stride_x_h,
-    stride_B_b,
-    stride_B_t,
-    stride_B_g,
-    stride_C_b,
-    stride_C_t,
-    stride_C_g,
-    stride_seq_b,
-    stride_seq_t,
-    stride_dout_b,
-    stride_dout_t,
-    stride_dout_h,
-    stride_dB_b,
-    stride_dB_t,
-    stride_dC_b,
-    stride_dC_t,
-    T,
-    NT,
-    H: tl.constexpr,
-    G: tl.constexpr,
-    P: tl.constexpr,
-    N: tl.constexpr,
-    BT: tl.constexpr,
-    BP: tl.constexpr,
-    BK: tl.constexpr,
-    NK: tl.constexpr,
-    Q: tl.constexpr,
-    HAS_SEQ_IDX: tl.constexpr,
-    USE_BF16_DOT: tl.constexpr,
-):
-    i_c = tl.program_id(0).to(tl.int64)
-    i_bgk = tl.program_id(1).to(tl.int64)
-    ik = i_bgk % NK
-    i_bg = i_bgk // NK
-    i_b = i_bg // G
-    i_g = i_bg % G
-
-    offs_l = tl.arange(0, BT)
-    t = i_c * BT + offs_l
-    valid = t < T
-    last_idx = tl.minimum(BT, T - i_c * BT) - 1
-
-    if HAS_SEQ_IDX:
-        s_id = tl.load(seq_idx_ptr + i_b * stride_seq_b + t * stride_seq_t, mask=valid, other=-1)
-        s_start = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT) * stride_seq_t)
-        s_end = tl.load(seq_idx_ptr + i_b * stride_seq_b + (i_c * BT + last_idx) * stride_seq_t)
-        m_intra = (
-            (offs_l[:, None] >= offs_l[None, :]) & valid[:, None] & valid[None, :] & (s_id[:, None] == s_id[None, :])
-        )
-        m_off = valid & (s_id == s_start)
-        m_end = valid & (s_id == s_end)
-    else:
-        m_intra = (offs_l[:, None] >= offs_l[None, :]) & valid[:, None] & valid[None, :]
-        m_off = valid
-        m_end = valid
-
-    offs_k = ik * BK + tl.arange(0, BK)
-    mask_k = offs_k < N
-    b_tile = tl.load(
-        B_ptr + i_b * stride_B_b + t[:, None] * stride_B_t + i_g * stride_B_g + offs_k[None, :],
-        mask=valid[:, None] & mask_k[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    c_tile = tl.load(
-        C_ptr + i_b * stride_C_b + t[:, None] * stride_C_t + i_g * stride_C_g + offs_k[None, :],
-        mask=valid[:, None] & mask_k[None, :],
-        other=0.0,
-    ).to(tl.float32)
-
-    dB_acc = tl.zeros([BT, BK], dtype=tl.float32)
-    dC_acc = tl.zeros([BT, BK], dtype=tl.float32)
-
-    for q in range(0, Q):
-        i_h = i_g * Q + q
-        p_gcs = g_cs_ptr + ((i_b * NT + i_c) * H + i_h) * BT
-        g_cs = tl.load(p_gcs + offs_l)
-        g_last = tl.load(p_gcs + last_idx)
-        dt_c = tl.load(dt_out_ptr + ((i_b * T + t) * H + i_h), mask=valid, other=0.0)
-        decay_end = tl.where(m_end, tl.exp(g_last - g_cs), 0.0)
-        exp_off = tl.where(m_off, tl.exp(g_cs), 0.0)
-        decay_mat = tl.where(m_intra, tl.exp(g_cs[:, None] - g_cs[None, :]), 0.0)
-
-        dM_sum = tl.zeros([BT, BT], dtype=tl.float32)
-        for ip in range(0, tl.cdiv(P, BP)):
-            offs_p = ip * BP + tl.arange(0, BP)
-            mask_p = offs_p < P
-
-            x_raw = tl.load(
-                x_ptr + i_b * stride_x_b + t[:, None] * stride_x_t + i_h * stride_x_h + offs_p[None, :],
-                mask=valid[:, None] & mask_p[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            dout_tile = tl.load(
-                dout_ptr + i_b * stride_dout_b + t[:, None] * stride_dout_t + i_h * stride_dout_h + offs_p[None, :],
-                mask=valid[:, None] & mask_p[None, :],
-                other=0.0,
-            ).to(tl.float32)
-
-            x_scaled = x_raw * dt_c[:, None]
-            x_dec = x_scaled * decay_end[:, None]
-            dout_off = dout_tile * exp_off[:, None]
-
-            hs_tile = tl.load(
-                h_starts_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
-                mask=mask_p[:, None] & mask_k[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            dhe_tile = tl.load(
-                dh_ends_ptr + (((i_b * NT + i_c) * H + i_h) * P + offs_p[:, None]) * N + offs_k[None, :],
-                mask=mask_p[:, None] & mask_k[None, :],
-                other=0.0,
-            ).to(tl.float32)
-
-            if USE_BF16_DOT:
-                dM_sum += tl.dot(dout_tile.to(tl.bfloat16), tl.trans(x_scaled.to(tl.bfloat16)))
-                dC_acc += tl.dot(dout_off.to(tl.bfloat16), hs_tile.to(tl.bfloat16))
-                dB_acc += tl.dot(x_dec.to(tl.bfloat16), dhe_tile.to(tl.bfloat16))
-            else:
-                dM_sum += tl.dot(dout_tile, tl.trans(x_scaled), input_precision="ieee")
-                dC_acc += tl.dot(dout_off, hs_tile, input_precision="ieee")
-                dB_acc += tl.dot(x_dec, dhe_tile, input_precision="ieee")
-
-        dM_masked = tl.where(m_intra, dM_sum * decay_mat, 0.0)
-        if USE_BF16_DOT:
-            dC_acc += tl.dot(dM_masked.to(tl.bfloat16), b_tile.to(tl.bfloat16))
-            dB_acc += tl.dot(tl.trans(dM_masked).to(tl.bfloat16), c_tile.to(tl.bfloat16))
-        else:
-            dC_acc += tl.dot(dM_masked, b_tile, input_precision="ieee")
-            dB_acc += tl.dot(tl.trans(dM_masked), c_tile, input_precision="ieee")
-
-    tl.store(
-        dB_ptr + i_b * stride_dB_b + t[:, None] * stride_dB_t + i_g * N + offs_k[None, :],
-        dB_acc,
-        mask=valid[:, None] & mask_k[None, :],
-    )
-    tl.store(
-        dC_ptr + i_b * stride_dC_b + t[:, None] * stride_dC_t + i_g * N + offs_k[None, :],
-        dC_acc,
-        mask=valid[:, None] & mask_k[None, :],
-    )
 
 
 @triton.jit(do_not_specialize=["T", "NT"])
@@ -2797,291 +2426,118 @@ def _ssd_backward_core(
 
     has_dt_max = math.isfinite(float(dt_limit[1]))
     dt_max = float(dt_limit[1]) if has_dt_max else 0.0
-    use_bwd_v2 = nemotron_ssd_bwd_v2_enabled()
-    if use_bwd_v2:
-        _KERNEL_HITS["ssd_bwd_v2"] += 1
-        # Rolled K loop (two_k_tiles_dx=False) cuts register pressure in _ssd_dx_dg_bwd_v2_kernel (1.184x on H200);
-        # _ssd_dBC_bwd_v2_kernel keeps two_k_tiles=True where NK=1 + 3-stage pipeline is fastest.
-        two_k_tiles = bk < state_size <= 2 * bk
-        two_k_tiles_dx = two_k_tiles and env_flag("HALO_NEMOTRON_SSD_DX_DG_TWO_K_TILES", False)
-        aligned_p8 = (
-            (head_dim % 8 == 0)
-            and (x_s0 % 8 == 0)
-            and (x_s1 % 8 == 0)
-            and (x_s2 % 8 == 0)
-            and (dout_s0 % 8 == 0)
-            and (dout_s1 % 8 == 0)
-            and (dout_s2 % 8 == 0)
-            and (dx_s0 % 8 == 0)
-            and (dx_s1 % 8 == 0)
-        )
-        aligned_n8 = (
-            (state_size % 8 == 0)
-            and (b_s0 % 8 == 0)
-            and (b_s1 % 8 == 0)
-            and (b_s2 % 8 == 0)
-            and (c_s0 % 8 == 0)
-            and (c_s1 % 8 == 0)
-            and (c_s2 % 8 == 0)
-        )
-        v2_stages = 3 if use_bf16_dot else 2
-        dx_dg_warps = env_non_negative_int("HALO_NEMOTRON_SSD_DX_DG_V2_WARPS", 4) or 4
-        dx_dg_stages = env_non_negative_int("HALO_NEMOTRON_SSD_DX_DG_V2_STAGES", 2) or 2
-        dt_min_f = float(dt_limit[0])
-        fast_launch(
-            _ssd_dx_dg_bwd_v2_kernel,
-            (
-                hidden_states.dtype,
-                dt.dtype,
-                A.dtype,
-                B.dtype,
-                C.dtype,
-                D.dtype,
-                dt_bias_arg.dtype,
-                seq_arg.dtype,
-                h_starts.dtype,
-                dh_ends.dtype,
-                dout.dtype,
-                dx.dtype,
-                d_dt.dtype,
-                heads,
-                groups,
-                head_dim,
-                state_size,
-                _BT,
-                bp,
-                bk,
-                two_k_tiles_dx,
-                q_per_group,
-                dt_softplus,
-                has_dt_bias,
-                has_dt_max,
-                has_seq,
-                use_bf16_dot,
-                aligned_p8,
-                aligned_n8,
-                a_is_log,
-                dx_dg_warps,
-                dx_dg_stages,
-                tensor_spec_mask(
-                    (
-                        hidden_states,
-                        dt,
-                        dt_out,
-                        A,
-                        B,
-                        C,
-                        D,
-                        dt_bias_arg,
-                        g_cs,
-                        seq_arg,
-                        h_starts,
-                        dh_ends,
-                        cb,
-                        dout,
-                        dx,
-                        d_dt,
-                        dA_part,
-                        dD_part,
-                        d_dt_bias_part,
-                    )
-                ),
-                int_spec_mask(
-                    (
-                        x_s0,
-                        x_s1,
-                        x_s2,
-                        dt_s0,
-                        dt_s1,
-                        b_s0,
-                        b_s1,
-                        b_s2,
-                        c_s0,
-                        c_s1,
-                        c_s2,
-                        seq_s0,
-                        seq_s1,
-                        dout_s0,
-                        dout_s1,
-                        dout_s2,
-                        dx_s0,
-                        dx_s1,
-                    )
-                ),
+    _KERNEL_HITS["ssd_bwd_v2"] += 1
+    # Rolled K loop (two_k_tiles_dx=False) cuts register pressure in _ssd_dx_dg_bwd_v2_kernel (1.184x on H200);
+    # _ssd_dBC_bwd_v2_kernel keeps two_k_tiles=True where NK=1 + 3-stage pipeline is fastest.
+    two_k_tiles = bk < state_size <= 2 * bk
+    two_k_tiles_dx = False
+    aligned_p8 = (
+        (head_dim % 8 == 0)
+        and (x_s0 % 8 == 0)
+        and (x_s1 % 8 == 0)
+        and (x_s2 % 8 == 0)
+        and (dout_s0 % 8 == 0)
+        and (dout_s1 % 8 == 0)
+        and (dout_s2 % 8 == 0)
+        and (dx_s0 % 8 == 0)
+        and (dx_s1 % 8 == 0)
+    )
+    aligned_n8 = (
+        (state_size % 8 == 0)
+        and (b_s0 % 8 == 0)
+        and (b_s1 % 8 == 0)
+        and (b_s2 % 8 == 0)
+        and (c_s0 % 8 == 0)
+        and (c_s1 % 8 == 0)
+        and (c_s2 % 8 == 0)
+    )
+    v2_stages = 3 if use_bf16_dot else 2
+    dx_dg_warps = 4
+    dx_dg_stages = 2
+    dt_min_f = float(dt_limit[0])
+    fast_launch(
+        _ssd_dx_dg_bwd_v2_kernel,
+        (
+            hidden_states.dtype,
+            dt.dtype,
+            A.dtype,
+            B.dtype,
+            C.dtype,
+            D.dtype,
+            dt_bias_arg.dtype,
+            seq_arg.dtype,
+            h_starts.dtype,
+            dh_ends.dtype,
+            dout.dtype,
+            dx.dtype,
+            d_dt.dtype,
+            heads,
+            groups,
+            head_dim,
+            state_size,
+            _BT,
+            bp,
+            bk,
+            two_k_tiles_dx,
+            q_per_group,
+            dt_softplus,
+            has_dt_bias,
+            has_dt_max,
+            has_seq,
+            use_bf16_dot,
+            aligned_p8,
+            aligned_n8,
+            a_is_log,
+            dx_dg_warps,
+            dx_dg_stages,
+            tensor_spec_mask(
+                (
+                    hidden_states,
+                    dt,
+                    dt_out,
+                    A,
+                    B,
+                    C,
+                    D,
+                    dt_bias_arg,
+                    g_cs,
+                    seq_arg,
+                    h_starts,
+                    dh_ends,
+                    cb,
+                    dout,
+                    dx,
+                    d_dt,
+                    dA_part,
+                    dD_part,
+                    d_dt_bias_part,
+                )
             ),
-            (nt, batch * heads),
-            (
-                hidden_states,
-                dt,
-                dt_out,
-                A,
-                B,
-                C,
-                D,
-                dt_bias_arg,
-                g_cs,
-                seq_arg,
-                h_starts,
-                dh_ends,
-                cb,
-                dout,
-                dx,
-                d_dt,
-                dA_part,
-                dD_part,
-                d_dt_bias_part,
-                x_s0,
-                x_s1,
-                x_s2,
-                dt_s0,
-                dt_s1,
-                b_s0,
-                b_s1,
-                b_s2,
-                c_s0,
-                c_s1,
-                c_s2,
-                seq_s0,
-                seq_s1,
-                dout_s0,
-                dout_s1,
-                dout_s2,
-                dx_s0,
-                dx_s1,
-                seq_len,
-                nt,
-                dt_min_f,
-                dt_max,
+            int_spec_mask(
+                (
+                    x_s0,
+                    x_s1,
+                    x_s2,
+                    dt_s0,
+                    dt_s1,
+                    b_s0,
+                    b_s1,
+                    b_s2,
+                    c_s0,
+                    c_s1,
+                    c_s2,
+                    seq_s0,
+                    seq_s1,
+                    dout_s0,
+                    dout_s1,
+                    dout_s2,
+                    dx_s0,
+                    dx_s1,
+                )
             ),
-            {
-                "H": heads,
-                "G": groups,
-                "P": head_dim,
-                "N": state_size,
-                "BT": _BT,
-                "BP": bp,
-                "BK": bk,
-                "TWO_K_TILES": two_k_tiles_dx,
-                "Q": q_per_group,
-                "DT_SOFTPLUS": dt_softplus,
-                "HAS_DT_BIAS": has_dt_bias,
-                "HAS_DT_MAX": has_dt_max,
-                "HAS_SEQ_IDX": has_seq,
-                "USE_BF16_DOT": use_bf16_dot,
-                "ALIGNED_P8": aligned_p8,
-                "ALIGNED_N8": aligned_n8,
-                "A_IS_LOG": a_is_log,
-                "num_warps": dx_dg_warps,
-                "num_stages": dx_dg_stages,
-            },
-            dev_idx=dev_idx,
-        )
-
-        nk_grid = 1 if state_size <= 2 * bk else triton.cdiv(state_size, bk)
-        fast_launch(
-            _ssd_dBC_bwd_v2_kernel,
-            (
-                hidden_states.dtype,
-                B.dtype,
-                C.dtype,
-                seq_arg.dtype,
-                h_starts.dtype,
-                dh_ends.dtype,
-                dout.dtype,
-                dB.dtype,
-                dC.dtype,
-                heads,
-                groups,
-                head_dim,
-                state_size,
-                _BT,
-                bp,
-                bk,
-                nk_grid,
-                two_k_tiles,
-                q_per_group,
-                has_seq,
-                use_bf16_dot,
-                num_warps_block,
-                v2_stages,
-                tensor_spec_mask((hidden_states, dt_out, B, C, g_cs, seq_arg, h_starts, dh_ends, dout, dB, dC)),
-                int_spec_mask(
-                    (
-                        x_s0,
-                        x_s1,
-                        x_s2,
-                        b_s0,
-                        b_s1,
-                        b_s2,
-                        c_s0,
-                        c_s1,
-                        c_s2,
-                        seq_s0,
-                        seq_s1,
-                        dout_s0,
-                        dout_s1,
-                        dout_s2,
-                        dB_s0,
-                        dB_s1,
-                        dC_s0,
-                        dC_s1,
-                    )
-                ),
-            ),
-            (nt, batch * groups * nk_grid),
-            (
-                hidden_states,
-                dt_out,
-                B,
-                C,
-                g_cs,
-                seq_arg,
-                h_starts,
-                dh_ends,
-                dout,
-                dB,
-                dC,
-                x_s0,
-                x_s1,
-                x_s2,
-                b_s0,
-                b_s1,
-                b_s2,
-                c_s0,
-                c_s1,
-                c_s2,
-                seq_s0,
-                seq_s1,
-                dout_s0,
-                dout_s1,
-                dout_s2,
-                dB_s0,
-                dB_s1,
-                dC_s0,
-                dC_s1,
-                seq_len,
-                nt,
-            ),
-            {
-                "H": heads,
-                "G": groups,
-                "P": head_dim,
-                "N": state_size,
-                "BT": _BT,
-                "BP": bp,
-                "BK": bk,
-                "NK": nk_grid,
-                "TWO_K_TILES": two_k_tiles,
-                "Q": q_per_group,
-                "HAS_SEQ_IDX": has_seq,
-                "USE_BF16_DOT": use_bf16_dot,
-                "num_warps": num_warps_block,
-                "num_stages": v2_stages,
-            },
-            dev_idx=dev_idx,
-        )
-    else:
-        _ssd_dx_dg_bwd_kernel[(nt, batch * heads)](
+        ),
+        (nt, batch * heads),
+        (
             hidden_states,
             dt,
             dt_out,
@@ -3121,27 +2577,86 @@ def _ssd_backward_core(
             dx_s1,
             seq_len,
             nt,
-            H=heads,
-            G=groups,
-            P=head_dim,
-            N=state_size,
-            BT=_BT,
-            BP=bp,
-            BK=bk,
-            Q=q_per_group,
-            dt_min=float(dt_limit[0]),
-            dt_max=dt_max,
-            DT_SOFTPLUS=dt_softplus,
-            HAS_DT_BIAS=has_dt_bias,
-            HAS_DT_MAX=has_dt_max,
-            HAS_SEQ_IDX=has_seq,
-            USE_BF16_DOT=use_bf16_dot,
-            A_IS_LOG=a_is_log,
-            num_warps=num_warps_block,
-        )
+            dt_min_f,
+            dt_max,
+        ),
+        {
+            "H": heads,
+            "G": groups,
+            "P": head_dim,
+            "N": state_size,
+            "BT": _BT,
+            "BP": bp,
+            "BK": bk,
+            "TWO_K_TILES": two_k_tiles_dx,
+            "Q": q_per_group,
+            "DT_SOFTPLUS": dt_softplus,
+            "HAS_DT_BIAS": has_dt_bias,
+            "HAS_DT_MAX": has_dt_max,
+            "HAS_SEQ_IDX": has_seq,
+            "USE_BF16_DOT": use_bf16_dot,
+            "ALIGNED_P8": aligned_p8,
+            "ALIGNED_N8": aligned_n8,
+            "A_IS_LOG": a_is_log,
+            "num_warps": dx_dg_warps,
+            "num_stages": dx_dg_stages,
+        },
+        dev_idx=dev_idx,
+    )
 
-        nk = triton.cdiv(state_size, bk)
-        _ssd_dBC_bwd_kernel[(nt, batch * groups * nk)](
+    nk_grid = 1 if state_size <= 2 * bk else triton.cdiv(state_size, bk)
+    fast_launch(
+        _ssd_dBC_bwd_v2_kernel,
+        (
+            hidden_states.dtype,
+            B.dtype,
+            C.dtype,
+            seq_arg.dtype,
+            h_starts.dtype,
+            dh_ends.dtype,
+            dout.dtype,
+            dB.dtype,
+            dC.dtype,
+            heads,
+            groups,
+            head_dim,
+            state_size,
+            _BT,
+            bp,
+            bk,
+            nk_grid,
+            two_k_tiles,
+            q_per_group,
+            has_seq,
+            use_bf16_dot,
+            num_warps_block,
+            v2_stages,
+            tensor_spec_mask((hidden_states, dt_out, B, C, g_cs, seq_arg, h_starts, dh_ends, dout, dB, dC)),
+            int_spec_mask(
+                (
+                    x_s0,
+                    x_s1,
+                    x_s2,
+                    b_s0,
+                    b_s1,
+                    b_s2,
+                    c_s0,
+                    c_s1,
+                    c_s2,
+                    seq_s0,
+                    seq_s1,
+                    dout_s0,
+                    dout_s1,
+                    dout_s2,
+                    dB_s0,
+                    dB_s1,
+                    dC_s0,
+                    dC_s1,
+                )
+            ),
+        ),
+        (nt, batch * groups * nk_grid),
+        (
             hidden_states,
             dt_out,
             B,
@@ -3173,20 +2688,25 @@ def _ssd_backward_core(
             dC_s1,
             seq_len,
             nt,
-            H=heads,
-            G=groups,
-            P=head_dim,
-            N=state_size,
-            BT=_BT,
-            BP=bp,
-            BK=bk,
-            NK=nk,
-            Q=q_per_group,
-            HAS_SEQ_IDX=has_seq,
-            USE_BF16_DOT=use_bf16_dot,
-            A_IS_LOG=a_is_log,
-            num_warps=num_warps_block,
-        )
+        ),
+        {
+            "H": heads,
+            "G": groups,
+            "P": head_dim,
+            "N": state_size,
+            "BT": _BT,
+            "BP": bp,
+            "BK": bk,
+            "NK": nk_grid,
+            "TWO_K_TILES": two_k_tiles,
+            "Q": q_per_group,
+            "HAS_SEQ_IDX": has_seq,
+            "USE_BF16_DOT": use_bf16_dot,
+            "num_warps": num_warps_block,
+            "num_stages": v2_stages,
+        },
+        dev_idx=dev_idx,
+    )
 
     if cast_free:
         _KERNEL_HITS["ssd_fused_param_reduce"] += 1

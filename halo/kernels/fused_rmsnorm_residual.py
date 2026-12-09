@@ -1,19 +1,10 @@
-"""Fused vectorized Triton kernels for Nemotron-H's ``NemotronHRMSNorm`` and residual-add + RMSNorm.
-
-Computes exact FP32 variance, reciprocal RMS, and FP32 weight multiplication before casting to the input dtype,
-matching upstream ``NemotronHRMSNorm.forward`` (Gemma-style FP32 weight multiply) without materializing intermediate
-FP32 tensors or launching 7-8 unfused eager ATen kernels per norm.
-
-Backward uses a persistent strided CTA kernel that accumulates ``dw`` per CTA in registers and reduces partial
-sums in a single small deterministic launch (zero float32 atomic contention).
-"""
+"""Fused vectorized Triton kernels for Nemotron-H RMSNorm and residual-add + RMSNorm."""
 
 from __future__ import annotations
 
 import torch
 import triton
 import triton.language as tl
-from torch.distributed.tensor import DTensor
 
 from halo.env import env_flag
 from halo.kernels.triton_launch import fast_launch, int_spec_mask, tensor_spec_mask
@@ -29,7 +20,7 @@ _ADD_RMSNORM_HITS = 0
 
 def fused_rmsnorm_enabled() -> bool:
     """Read dynamically so shared-weights in-process A/B benchmarks can toggle without reloading."""
-    return env_flag("HALO_NEMOTRON_FUSED_RMSNORM", True) and env_flag("HALO_NEMOTRON_KERNELS", True)
+    return (True) and env_flag("HALO_NEMOTRON_KERNELS", True)
 
 
 def get_fused_rmsnorm_hits() -> int:
@@ -109,7 +100,7 @@ def _can_use_fused_rmsnorm(x: torch.Tensor, weight: torch.Tensor) -> bool:
         return False
     if torch.compiler.is_compiling():
         return False
-    if isinstance(x, DTensor) or isinstance(weight, DTensor):
+    if hasattr(x, "_local_tensor") or hasattr(weight, "_local_tensor"):
         return False
     if x.dtype not in _SUPPORTED_DTYPES or weight.dtype not in _SUPPORTED_DTYPES:
         return False
@@ -124,7 +115,7 @@ def _can_use_fused_add_rmsnorm(residual: torch.Tensor, delta: torch.Tensor, weig
         return False
     if torch.compiler.is_compiling():
         return False
-    if isinstance(residual, DTensor) or isinstance(delta, DTensor) or isinstance(weight, DTensor):
+    if hasattr(residual, "_local_tensor") or hasattr(delta, "_local_tensor") or hasattr(weight, "_local_tensor"):
         return False
     if residual.dtype not in _SUPPORTED_DTYPES or delta.dtype not in _SUPPORTED_DTYPES:
         return False
@@ -736,7 +727,9 @@ class _FusedAddRMSNormWithRstd(torch.autograd.Function):
         return upd.view(orig_shape), y.view(orig_shape), rstd
 
     @staticmethod
-    def backward(ctx, grad_upd: torch.Tensor | None, grad_normed: torch.Tensor | None, _grad_rstd: torch.Tensor | None):
+    def backward(
+        ctx, grad_upd: torch.Tensor | None, grad_normed: torch.Tensor | None, _grad_rstd: torch.Tensor | None
+    ):
         return _FusedAddRMSNorm.backward(ctx, grad_upd, grad_normed)
 
 

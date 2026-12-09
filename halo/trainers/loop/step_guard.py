@@ -15,7 +15,6 @@ from accelerate.optimizer import AcceleratedOptimizer
 
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
 from halo.distributed.fsdp import _get_world_gloo_group, reshard_fsdp2_modules
-from halo.env import env_flag
 from halo.log import KEY_PREVIEW_COUNT
 from halo.optimizers.step_skip import DeviceStepSkipMixin
 from halo.runtime.consensus import reject_across_ranks
@@ -135,7 +134,7 @@ class NonFiniteStepGuardMixin:
             self._verdict_copied = torch.cuda.Event() if norm.is_cuda else None
         self._verdict_norm.copy_(norm, non_blocking=True)
         if (
-            env_flag("HALO_ASYNC_TR_LOSS_LOG", True)
+            (True)
             and hasattr(self, "_tr_loss")
             and isinstance(self._tr_loss, torch.Tensor)
             and self._tr_loss.ndim == 0
@@ -143,7 +142,7 @@ class NonFiniteStepGuardMixin:
             if self._verdict_tr_loss is None:
                 self._verdict_tr_loss = torch.empty((), dtype=torch.float32, pin_memory=norm.is_cuda)
             self._verdict_tr_loss.copy_(self._tr_loss.detach().float(), non_blocking=True)
-        if env_flag("HALO_ASYNC_TR_LOSS_LOG", True):
+        if True:
             for attr in ("_loss_metrics", "_sign_metrics"):
                 metric_dict = getattr(self, attr, None)
                 if isinstance(metric_dict, dict):
@@ -261,7 +260,7 @@ class NonFiniteStepGuardMixin:
         self._window_loss_scale = window / applied if applied else math.nan
         self._fast_log_tr_loss_override = None
         if (
-            env_flag("HALO_ASYNC_TR_LOSS_LOG", True)
+            (True)
             and control.should_log
             and not control.should_evaluate
             and not control.should_save
@@ -274,7 +273,7 @@ class NonFiniteStepGuardMixin:
         ):
             local_val = float(self._verdict_tr_loss)
             if dist.is_initialized() and dist.get_world_size() > 1:
-                use_gloo = (not tr_loss.is_cuda) or env_flag("HALO_GLOO_SCALAR_COLLECTIVES", False)
+                use_gloo = (not tr_loss.is_cuda) or (False)
                 gloo_pg = _get_world_gloo_group() if use_gloo else None
                 if gloo_pg is not None:
                     t_cpu = torch.tensor([local_val], dtype=torch.float32)

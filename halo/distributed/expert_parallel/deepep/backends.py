@@ -34,7 +34,6 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
-from halo.env import env_flag, env_non_negative_int
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -405,9 +404,9 @@ class _ElasticBackend(DeepEPBackend):
             and self._padded_hidden >= 2048
             and torch.cuda.is_available()
             and torch.cuda.get_device_capability() == (9, 0)
-            and env_flag("HALO_DEEPEP_HOPPER_WIDE_SMS", True)
+            and (True)
         ):
-            wide_sms = env_non_negative_int("HALO_DEEPEP_HOPPER_WIDE_SMS_COUNT", 48)
+            wide_sms = 48
             return max(theoretical, wide_sms)
         return theoretical
 
@@ -473,7 +472,7 @@ class _ElasticBackend(DeepEPBackend):
             and t.shape[0] > 0
             and (t.storage_offset() + t.shape[0] * self._padded_hidden) * t.element_size()
             <= t.untyped_storage().nbytes()
-            and env_flag("HALO_MOE_FUSED_WIRE_PAD", True)
+            and (True)
         ):
             global _DEEPEP_PAD_BYPASS_HITS
             _DEEPEP_PAD_BYPASS_HITS += 1
@@ -527,11 +526,7 @@ class _LegacyBackend(DeepEPBackend):
     def needs_capacity_allreduce(self) -> bool:
         """True only when ``_enable_async_worst_tokens`` will consult ``capacity_scope`` (prevents a
         synchronous fallback ``all_reduce + .item()`` inside ``_resolve_async_worst_tokens``)."""
-        return bool(
-            self._enable_async_worst_tokens
-            and env_flag("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", True)
-            and self._d.ep_size > 1
-        )
+        return bool(self._enable_async_worst_tokens and (True) and self._d.ep_size > 1)
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)
@@ -582,7 +577,7 @@ class _LegacyBackend(DeepEPBackend):
             resolved_sms = DEEPEP_NUM_SMS
             buffer_cls.set_num_sms(resolved_sms)
         elif torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0):
-            hopper_sms = env_non_negative_int("HALO_DEEPEP_HOPPER_LEGACY_SMS", 64)
+            hopper_sms = 64
             if hopper_sms > 0 and hasattr(buffer_cls, "set_num_sms"):
                 resolved_sms = max(2, hopper_sms - (hopper_sms % 2))
                 buffer_cls.set_num_sms(resolved_sms)
@@ -601,13 +596,17 @@ class _LegacyBackend(DeepEPBackend):
 
     @staticmethod
     def _default_async_max_tokens(device: torch.device) -> int:
-        """Default token ceiling for zero-CPU-sync intranode fixed-capacity dispatch: ``7168`` on ``>=100 GiB``
-        CUDA GPUs (keeps Offline GRPO ~4k-6.7k packed batches sync-free while 8k+ SFT batches stay at 0), ``4096``
-        elsewhere."""
+        """Device-HBM-derived local-token ceiling for zero-CPU-sync fixed-capacity intranode dispatch.
+
+        Allocates up to 20% of device HBM across the MoE layer stack and deferred-wgrad buffers (~4 MiB per
+        local-token slot when saving ``recv_x``), rounded to 256-token tiles.
+        """
         if device.type == "cuda" and torch.cuda.is_available():
             dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-            if torch.cuda.get_device_properties(dev_idx).total_memory >= 100 * 1024**3:
-                return 7168
+            total_bytes = int(torch.cuda.get_device_properties(dev_idx).total_memory)
+            budget_bytes = int(total_bytes * 0.20)
+            bytes_per_rank_token = 4 * 1024 * 1024
+            return max(1024, ((budget_bytes // bytes_per_rank_token + 128) // 256) * 256)
         return 4096
 
     _async_worst_hwm: dict[tuple[int, int], int] = {}
@@ -616,17 +615,14 @@ class _LegacyBackend(DeepEPBackend):
         """Return ``ep_size * max_tokens_per_rank`` for zero-CPU-sync intranode dispatch at small batches, else 0."""
         if not (
             self._enable_async_worst_tokens
-            and env_flag("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", True)
+            and (True)
             and self._d.ep_size > 1
             and capacity_scope.open_forwards > 0
             and EP_CAPACITY_DEDUP
         ):
             self._last_max_per_rank = 0
             return 0
-        max_allowed = env_non_negative_int(
-            "HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS",
-            self._default_async_max_tokens(device),
-        )
+        max_allowed = self._default_async_max_tokens(device)
         if max_allowed <= 0:
             self._last_max_per_rank = 0
             return 0
@@ -637,11 +633,11 @@ class _LegacyBackend(DeepEPBackend):
             dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=self._d.dispatch_group)
             max_per_rank = ep_dispatch_capacity(int(cap.item()))
             capacity_scope.store(self._d.dispatch_group, gid, num_topk, max_per_rank)
-        align = env_non_negative_int("HALO_DEEPEP_LEGACY_ASYNC_ALIGN", 1024)
+        align = 1024
         if align > 0 and max_per_rank > 0:
             max_per_rank = ((max_per_rank + align - 1) // align) * align
         if 0 < max_per_rank <= max_allowed:
-            if env_flag("HALO_DEEPEP_LEGACY_ASYNC_MONOTONE", True):
+            if True:
                 hwm_key = (gid, int(num_topk))
                 prev_hwm = self._async_worst_hwm.get(hwm_key, 0)
                 if max_per_rank > prev_hwm:
@@ -714,7 +710,7 @@ class _LegacyBackend(DeepEPBackend):
             self._allow_sync_free_counts = True
             return recv_x, recv_topk_idx, recv_topk_weights, handle, None, event
         self._allow_sync_free_counts = False
-        if env_flag("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", False):
+        if False:
             prev_event = deep_ep().Buffer.capture()
             recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, event = self.buffer.dispatch(
                 x,
@@ -791,7 +787,7 @@ class _LegacyBackend(DeepEPBackend):
 def _can_auto_select_hopper_legacy(dispatcher: DeepEPDispatcher) -> bool:
     """True when Hopper intranode NVLink can safely auto-select the faster V1 CUDA-IPC ``Buffer``."""
     if (
-        not env_flag("HALO_DEEPEP_HOPPER_LEGACY_V1", True)
+        not (True)
         or dispatcher.spans_domains
         or not torch.cuda.is_available()
         or torch.cuda.get_device_capability() != (9, 0)

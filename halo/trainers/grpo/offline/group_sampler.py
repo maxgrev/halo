@@ -10,8 +10,8 @@ from torch.utils.data import BatchSampler, DataLoader, Dataset, Sampler
 from transformers.trainer_utils import seed_worker
 
 from halo.runtime.consensus import rank_min
-from halo.runtime.ranks import get_global_world_size
-from halo.trainers.distributed_trainer import _wrap_dataloader_stamp_all_ones_mask, is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
+from halo.trainers.distributed_trainer import _wrap_dataloader_stamp_all_ones_mask
 from halo.trainers.loop.dataloaders import resolve_data_seed
 
 logger = logging.getLogger(__name__)

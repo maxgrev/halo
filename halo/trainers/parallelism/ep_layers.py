@@ -7,9 +7,12 @@ import logging
 from collections.abc import Callable
 
 import torch
+import torch.distributed as dist
 
+from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, ep_dispatch_capacity
+from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
-from halo.env import env_flag, env_int
+from halo.env import env_flag
 from halo.hardware import current_device
 from halo.kernels.nemotron_mamba_memopt import nemotron_mamba_memopt_enabled
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
@@ -67,6 +70,40 @@ def require_ep_config(ep_config):
     return ep_config
 
 
+def _resolve_rank_uniform_tokens(
+    local_tokens: int,
+    device: torch.device,
+    token_sync_spec: tuple[object, int] | None,
+) -> int:
+    """Resolve a rank-uniform token count across an EP dispatch group by sharing DeepEP's ``capacity_scope``."""
+    if token_sync_spec is None:
+        return local_tokens
+    dispatch_group, top_k = token_sync_spec
+    if dispatch_group is None or top_k <= 0 or not dist.is_initialized():
+        return local_tokens
+    if not (EP_CAPACITY_DEDUP and capacity_scope.open_forwards > 0):
+        return local_tokens
+    if dist.get_world_size(dispatch_group) <= 1:
+        return local_tokens
+    gid = id(dispatch_group)
+    cached = capacity_scope.lookup(gid, top_k, expected_local_tokens=local_tokens)
+    if cached is not None:
+        return cached
+    cap = torch.empty((1,), device=device, dtype=torch.int64).fill_(int(local_tokens))
+    dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=dispatch_group)
+    needed = ep_dispatch_capacity(int(cap.item()))
+    capacity_scope.store(dispatch_group, gid, top_k, needed)
+    return needed
+
+
+def _make_token_sync_fn(token_sync_spec: tuple[object, int]) -> Callable[[int, torch.device], int]:
+    def _sync(local_tokens: int, device: torch.device) -> int:
+        return _resolve_rank_uniform_tokens(local_tokens, device, token_sync_spec)
+
+    _sync._token_sync_spec = token_sync_spec
+    return _sync
+
+
 def _resolve_ep_adaptive_gc_thresholds(ep_config, parallelism_config) -> tuple[int, int]:
     """Return ``(direct_max_tokens, selective_max_tokens)`` for ZeRO-2 EP on >=120 GiB GPUs, else ``(0, 0)``."""
     if not (
@@ -79,22 +116,17 @@ def _resolve_ep_adaptive_gc_thresholds(ep_config, parallelism_config) -> tuple[i
     ):
         return 0, 0
     total_gib = torch.cuda.get_device_properties(current_device()).total_memory / (1024**3)
-    default_direct = 8192 if total_gib >= 120.0 else 0
-    direct_max_tokens = max(0, env_int("HALO_EP_DIRECT_GC_MAX_TOKENS", default_direct))
-    if direct_max_tokens <= 0:
+    if total_gib < 120.0:
         return 0, 0
-    default_selective = 24576 if total_gib >= 170.0 else (16384 if total_gib >= 120.0 else 0)
-    selective_max_tokens = max(0, env_int("HALO_EP_SELECTIVE_GC_MAX_TOKENS", default_selective))
-    if selective_max_tokens <= direct_max_tokens:
-        selective_max_tokens = 0
+    direct_max_tokens = 8192
+    selective_max_tokens = 24576 if total_gib >= 170.0 else 16384
     return direct_max_tokens, selective_max_tokens
 
 
 def _resolve_ep_high_gc_budget(
     ep_config, parallelism_config, direct_max_tokens: int, selective_max_tokens: int
 ) -> tuple[int, int]:
-    """Return ``(high_max_tokens, high_max_layers)`` for budgeted Attn+MoE direct-grad up to 49k tokens on >=120 GiB
-    ZeRO-2 EP GPUs, else ``(0, 0)``."""
+    """Return ``(high_max_tokens, high_max_layers)`` for HBM-budgeted Attn+MoE direct-grad on >=120 GiB ZeRO-2 EP GPUs."""
     if not (
         direct_max_tokens > 0
         and env_flag("HALO_EP_ADAPTIVE_GC", True)
@@ -108,16 +140,12 @@ def _resolve_ep_high_gc_budget(
     total_gib = torch.cuda.get_device_properties(current_device()).total_memory / (1024**3)
     if total_gib < 120.0:
         return 0, 0
-    high_max_tokens = max(0, env_int("HALO_EP_HIGH_GC_MAX_TOKENS", 49152))
+    # Bound high-tier uncheckpointed token budget by device HBM (32k on ~140 GiB H200, 48k on >=170 GiB B200/B300)
+    # so larger variable-length or large-batch forwards drop safely into RecomputeScope checkpointing without OOM.
+    high_max_tokens = 49152 if total_gib >= 170.0 else 32768
     if high_max_tokens <= max(direct_max_tokens, selective_max_tokens):
         return 0, 0
-    # With programmatic expandable_segments + pure-HBM tiered memopt direct MoE FFN (bottom layers drop up_out on
-    # <170 GiB H200, keeping all 29 non-heavy layers direct with zero MoE checkpoint recompute spike).
-    default_layers = 29
-    high_max_layers = max(0, env_int("HALO_EP_HIGH_GC_MAX_LAYERS", default_layers))
-    if high_max_layers <= 0:
-        return 0, 0
-    return high_max_tokens, high_max_layers
+    return high_max_tokens, 29
 
 
 def _resolve_ep_high_mamba_budget(ep_config, parallelism_config, high_max_tokens: int) -> int:
@@ -136,8 +164,7 @@ def _resolve_ep_high_mamba_budget(ep_config, parallelism_config, high_max_tokens
     total_gib = torch.cuda.get_device_properties(current_device()).total_memory / (1024**3)
     if total_gib < 120.0:
         return 0
-    default_mamba_layers = 23 if (total_gib >= 170.0 or nemotron_mamba_memopt_enabled()) else 0
-    return max(0, env_int("HALO_EP_HIGH_MAMBA_MAX_LAYERS", default_mamba_layers))
+    return 23 if (total_gib >= 170.0 or nemotron_mamba_memopt_enabled()) else 0
 
 
 class EPLayersMixin:
@@ -226,7 +253,7 @@ class EPLayersMixin:
             first_group = getattr(first_disp, "dispatch_group", None)
             first_topk = int(getattr(ep_layers[0], "top_k", 0) or 0)
             if first_group is not None and first_topk > 0:
-                gc_extra["token_sync_spec"] = (first_group, first_topk)
+                gc_extra["token_sync_fn"] = _make_token_sync_fn((first_group, first_topk))
         enable_scoped_gradient_checkpointing(self.model, gradient_checkpointing_kwargs=gc_kwargs, **gc_extra)
         # TRL's disable_gradient_checkpointing context manager re-enables GC from these kwargs on exit. Left on,
         # transformers' Trainer re-installs a bare checkpoint in train().

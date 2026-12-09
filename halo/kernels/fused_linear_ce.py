@@ -1,12 +1,4 @@
-"""Sync-free large-slab Fused Linear Cross-Entropy (FLCE) for causal LM training.
-
-Replaces Liger's ``LigerForCausalLMLoss`` hot path on CUDA with a 100% device-resident forward/backward:
-- Zero host-device synchronizations on forward or backward (no scalar readbacks, no tensor equality checks, no dynamic boolean indexing).
-- Fixed-cap slab chunking (4096 rows on >=75 GiB GPUs for ``V <= 160_000`` in 16-bit), executing a full
-  ``4096x1`` microbatch in a single cuBLAS GEMM + single Triton FP32 online-softmax CE launch with one reused
-  slab buffer (zero variable-shape allocator staircases).
-- Fused on-device ``token_accuracy`` computation with exact smallest-index argmax tie-breaking.
-"""
+"""Sync-free chunked Fused Linear Cross-Entropy (FLCE) for causal LM training."""
 
 from __future__ import annotations
 
@@ -17,9 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.distributed as dist
 
-from halo.env import env_flag, env_non_negative_int
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 try:
@@ -70,17 +60,17 @@ _COMPACT_MAX_KEEP_RATIO = 0.88
 
 def sync_free_flce_enabled() -> bool:
     """Read dynamically so shared-weights in-process A/B benchmarks can toggle without reloading."""
-    return env_flag("HALO_SYNC_FREE_FLCE", True)
+    return True
 
 
 def flce_compact_masked_enabled() -> bool:
     """Read dynamically so in-process A/B benchmarks can toggle masked-row compaction without reloading."""
-    return env_flag("HALO_FLCE_COMPACT_MASKED", True)
+    return True
 
 
 def flce_balance_tokens_enabled() -> bool:
     """Read dynamically so in-process A/B benchmarks can toggle cross-rank FLCE token balancing without reloading."""
-    return env_flag("HALO_FLCE_BALANCE_TOKENS", True)
+    return True
 
 
 def _plan_token_balance_exchange(
@@ -120,43 +110,27 @@ def _plan_token_balance_exchange(
     return targets, send_matrix, recv_matrix
 
 
+_FLCE_DIST_OPS: dict[str, Any] | None = None
+
+
+def register_flce_balance_ops(ops: dict[str, Any]) -> None:
+    """Registered by ``halo.distributed.fsdp`` so ``halo.kernels`` stays 100% tool-safe."""
+    global _FLCE_DIST_OPS
+    _FLCE_DIST_OPS = ops
+
+
 def _has_non_dp_world_parallelism(world_size: int) -> bool:
-    """True when active TP/PP/CP/ETP process groups split the world away from pure DP/FSDP2."""
-    world = getattr(dist.distributed_c10d, "_world", None)
-    pg_map = getattr(world, "pg_map", None)
-    if not pg_map:
+    ops = _FLCE_DIST_OPS
+    if ops is None:
         return False
-    for pg in pg_map:
-        desc = getattr(pg, "group_desc", None)
-        if desc in _NON_DP_GROUP_DESCS:
-            if desc in ("pipeline chain", "pipeline stage group", "DP-scope group"):
-                return True
-            try:
-                if pg.size() > 1:
-                    return True
-            except Exception:
-                return True
-        elif desc == "mesh_dp":
-            try:
-                if pg.size() < world_size:
-                    return True
-            except Exception:
-                return True
-    return False
+    return bool(ops["has_non_dp"](world_size, _NON_DP_GROUP_DESCS))
 
 
-def _get_balance_gloo_group() -> tuple[bool, dist.ProcessGroup | None]:
-    """Return ``(ok, group)`` for a CPU Gloo world all-gather, avoiding CUDA stream syncs on NCCL."""
-    backend = dist.get_backend()
-    if backend == dist.Backend.GLOO:
-        return True, None
-    if backend == dist.Backend.NCCL:
-        from halo.distributed.fsdp import _get_world_gloo_group  # noqa: PLC0415
-
-        gloo_pg = _get_world_gloo_group()
-        if gloo_pg is not None:
-            return True, gloo_pg
-    return False, None
+def _get_balance_gloo_group() -> tuple[bool, Any]:
+    ops = _FLCE_DIST_OPS
+    if ops is None:
+        return False, None
+    return ops["get_gloo_group"]()
 
 
 def _encode_balance_denom(
@@ -202,16 +176,16 @@ def _can_balance_flce_across_world(
         return False
     if weight is not None and hasattr(weight, "_local_tensor"):
         return False
-    if not (dist.is_initialized() and dist.get_world_size() > 1):
+    if _FLCE_DIST_OPS is None or not (_FLCE_DIST_OPS["is_initialized"]() and _FLCE_DIST_OPS["get_world_size"]() > 1):
         return False
     if device.type == "cuda":
         if torch.cuda.is_current_stream_capturing():
             return False
-        if n_rows is not None and n_rows < env_non_negative_int("HALO_FLCE_BALANCE_MIN_ROWS", 8192):
+        if n_rows is not None and n_rows < (8192):
             return False
     elif device.type != "cpu":
         return False
-    if _has_non_dp_world_parallelism(dist.get_world_size()):
+    if _has_non_dp_world_parallelism(_FLCE_DIST_OPS["get_world_size"]()):
         return False
     gloo_ok, _ = _get_balance_gloo_group()
     return gloo_ok
@@ -314,14 +288,16 @@ def choose_slab_rows(
         and vocab_size <= 160_000
         and elem_bytes <= 2
         and vram_gib >= 120.0
-        and env_flag("HALO_FLCE_LARGE_SLAB", True)
+        and (True)
     ):
         cap = 8192
         max_bytes = int(2.5 * (1024**3))
     else:
-        cap = 4096 if device.type == "cuda" and vocab_size <= 160_000 and elem_bytes <= 2 and vram_gib >= 75.0 else 2048
+        cap = (
+            4096 if device.type == "cuda" and vocab_size <= 160_000 and elem_bytes <= 2 and vram_gib >= 75.0 else 2048
+        )
         if device.type == "cuda" and vocab_size > 160_000 and elem_bytes <= 2 and vram_gib >= 75.0:
-            if vram_gib >= 120.0 and vocab_size <= 220_000 and env_flag("HALO_FLCE_LARGE_SLAB", True):
+            if vram_gib >= 120.0 and vocab_size <= 220_000 and (True):
                 cap = 4096
                 max_bytes = int(1.75 * (1024**3))
             else:
@@ -461,9 +437,9 @@ if _HAS_TRITON:
                 block_max = tl.max(x, axis=0)
                 new_m = tl.maximum(m, block_max)
                 if USE_EXP2:
-                    d = tl.where(
-                        m == -float("inf"), 0.0, d * tl.math.exp2((m - new_m) * LOG2E)
-                    ) + tl.sum(tl.math.exp2((x - new_m) * LOG2E), axis=0)
+                    d = tl.where(m == -float("inf"), 0.0, d * tl.math.exp2((m - new_m) * LOG2E)) + tl.sum(
+                        tl.math.exp2((x - new_m) * LOG2E), axis=0
+                    )
                 else:
                     d = tl.where(m == -float("inf"), 0.0, d * tl.exp(m - new_m)) + tl.sum(tl.exp(x - new_m), axis=0)
                 m = new_m
@@ -1076,19 +1052,20 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
                 local_ready = True
 
             denom_flag, denom_bits = _encode_balance_denom(num_items_in_batch, local_ready=local_ready)
+            assert _FLCE_DIST_OPS is not None
             _, gloo_pg = _get_balance_gloo_group()
-            balance_world_size = dist.get_world_size()
-            balance_rank = dist.get_rank()
+            balance_world_size = _FLCE_DIST_OPS["get_world_size"]()
+            balance_rank = _FLCE_DIST_OPS["get_rank"]()
             local_meta = torch.tensor([balance_k_valid, denom_flag, denom_bits], dtype=torch.int64)
             gathered_meta = [torch.empty(3, dtype=torch.int64) for _ in range(balance_world_size)]
-            dist.all_gather(gathered_meta, local_meta, group=gloo_pg)
+            _FLCE_DIST_OPS["all_gather"](gathered_meta, local_meta, gloo_pg)
             meta_rows = [t.tolist() for t in gathered_meta]
             world_counts = [int(r[0]) for r in meta_rows]
             world_flags = [int(r[1]) for r in meta_rows]
             world_bits = [int(r[2]) for r in meta_rows]
 
             default_min_skew = 1024 if device.type == "cuda" else 256
-            min_skew = env_non_negative_int("HALO_FLCE_BALANCE_MIN_SKEW", default_min_skew)
+            min_skew = default_min_skew
             skew = max(world_counts) - min(world_counts)
             all_flag1_agree = all(f == 1 for f in world_flags) and len(set(world_bits)) == 1
             all_flag2_agree = device.type == "cuda" and all(f == 2 for f in world_flags)
@@ -1148,11 +1125,7 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
             active_rows = k_aligned if use_compaction else n_rows
             multi_chunk = active_rows > slab_rows
         bf16_addmm_ok = (
-            device.type == "cuda"
-            and compute_dtype == torch.bfloat16
-            and slab_rows >= 4096
-            and multi_chunk
-            and env_flag("HALO_FLCE_BF16_ADDMM", True)
+            device.type == "cuda" and compute_dtype == torch.bfloat16 and slab_rows >= 4096 and multi_chunk and (True)
         )
         use_fp32_dweight = compute_dtype == torch.float16 or (
             multi_chunk and compute_dtype == torch.bfloat16 and not bf16_addmm_ok
@@ -1184,7 +1157,7 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
                 safe_denom_dev = torch.where(valid_denom, denom_dev, torch.ones_like(denom_dev))
                 inv_denom_dev = torch.where(valid_denom, safe_denom_dev.reciprocal(), torch.zeros_like(denom_dev))
                 all_inv_denom = torch.empty((balance_world_size,), device=device, dtype=torch.float32)
-                dist.all_gather_into_tensor(all_inv_denom, inv_denom_dev.reshape(1))
+                _FLCE_DIST_OPS["all_gather_into_tensor"](all_inv_denom, inv_denom_dev.reshape(1))
                 max_inv_denom = all_inv_denom.max()
                 safe_max_inv = torch.where(max_inv_denom > 0, max_inv_denom, torch.ones_like(max_inv_denom))
                 rel_scales = torch.where(
@@ -1223,13 +1196,13 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
 
             recv_h = torch.empty((recv_total, hidden_size), device=device, dtype=compute_dtype)
             recv_t = torch.empty((recv_total,), device=device, dtype=torch.int64)
-            dist.all_to_all_single(
+            _FLCE_DIST_OPS["all_to_all_single"](
                 recv_h,
                 send_h,
                 output_split_sizes=balance_recv_splits,
                 input_split_sizes=balance_send_splits,
             )
-            dist.all_to_all_single(
+            _FLCE_DIST_OPS["all_to_all_single"](
                 recv_t,
                 send_t,
                 output_split_sizes=balance_recv_splits,
@@ -1370,7 +1343,7 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
             if need_d_hidden and d_hidden is not None:
                 assert dh_recv is not None
                 dh_sent = torch.empty((send_total, hidden_size), device=device, dtype=compute_dtype)
-                dist.all_to_all_single(
+                _FLCE_DIST_OPS["all_to_all_single"](
                     dh_sent,
                     dh_recv.contiguous(),
                     output_split_sizes=balance_send_splits,
@@ -1396,7 +1369,7 @@ class _SyncFreeFusedLinearCE(torch.autograd.Function):
                         peer_stats_send[src, 1] = recv_stats[2, offset : offset + cnt].sum()
                         offset += cnt
             peer_stats_recv = torch.empty((balance_world_size, 2), device=device, dtype=torch.float32)
-            dist.all_to_all_single(peer_stats_recv, peer_stats_send)
+            _FLCE_DIST_OPS["all_to_all_single"](peer_stats_recv, peer_stats_send)
             returned_totals = peer_stats_recv.sum(dim=0)
             loss_sum = local_loss_sum + returned_totals[0]
             correct_count = local_correct_sum + returned_totals[1]

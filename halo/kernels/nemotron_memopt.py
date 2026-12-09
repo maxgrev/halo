@@ -1,75 +1,48 @@
-"""Memory-efficient direct-grad Nemotron-H MoE FFN and shared MLP with opt-in async pinned-CPU offload.
-
-Eliminates intermediate ``act_out = relu2(up_out)`` activation storage (~1.04 GiB/layer for routed experts and
-~0.35 GiB/layer for shared MLP at 49k tokens) by recomputing the cheap elementwise ``relu2`` (~0.2 ms) directly
-from ``up_out`` during backward via Triton kernels (no nested ``torch.enable_grad()``).
-
-Multi-rank EP8 defaults to pure HBM (``HALO_NEMOTRON_ASYNC_OFFLOAD=0``) to avoid rank-skewed PCIe barrier stalls
-and cross-stream allocator fragmentation. For single-GPU or uniform-PCIe workloads at long sequences
-(``> HALO_NEMOTRON_OFFLOAD_MIN_TOKENS``, default 16,384), opting in with ``HALO_NEMOTRON_ASYNC_OFFLOAD=1`` lets the
-first ``HALO_NEMOTRON_OFFLOAD_MAX_LAYERS`` (default 12) MoE layers asynchronously offload ``up_out`` to a reusable
-pinned-CPU buffer pool on a dedicated D2H stream and prefetch it back on a dedicated H2D stream one layer ahead
-during backward, hiding transfers behind compute with zero per-step ``pin_memory()`` allocations after step 1.
-"""
+"""Memory-optimized fused ReLU-squared MoE FFN, unpermute, and shared-MLP operators for Nemotron-H."""
 
 from __future__ import annotations
 
-import contextlib
 import threading
-import weakref
 
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag
 from halo.kernels import moe_permute
 from halo.kernels.fused_glu import _as_rows
 from halo.kernels.fused_relu2 import _launch_relu2_bwd, _launch_relu2_fwd, fused_relu2
 from halo.kernels.grouped_mm import grouped_mm, grouped_mm_grads
 
-_PINNED_ALIGN_BYTES = 4 * 1024 * 1024  # 4 MiB rounding granularity
-_PINNED_HEADROOM = 1.15
-
 _MEMOPT_HITS: dict[str, int] = {
     "ffn_fwd": 0,
     "ffn_unpermute_fwd": 0,
     "ffn_recompute_up": 0,
-    "ffn_offload": 0,
-    "ffn_reload": 0,
-    "ffn_prefetch": 0,
     "shared_mlp_fwd": 0,
     "shared_mlp_recompute_h": 0,
-    "shared_mlp_offload": 0,
-    "shared_mlp_reload": 0,
 }
 
-_OFFLOAD_LAYER_ORDER: dict[int, int] = {}
 _RECOMPUTE_UP_LAYER_ORDER: dict[int, int] = {}
 _RECOMPUTE_SHARED_H_LAYER_ORDER: dict[int, int] = {}
-_D2H_STREAMS: dict[int, torch.cuda.Stream] = {}
-_H2D_STREAMS: dict[int, torch.cuda.Stream] = {}
-_ACTIVE_OFFLOADS: dict[int, list[weakref.ref[_OffloadHandle]]] = {}
 _STATE_LOCK = threading.Lock()
 
 
 def nemotron_memopt_ffn_enabled() -> bool:
     """Read dynamically so in-process A/B tests and benchmarks can toggle without reloading."""
-    return env_flag("HALO_NEMOTRON_MEMOPT_FFN", True) and env_flag("HALO_NEMOTRON_KERNELS", True)
+    return env_flag("HALO_NEMOTRON_KERNELS", True)
 
 
 def get_nemotron_memopt_hits() -> dict[str, int]:
-    """Snapshot of memopt FFN, shared MLP, offload, prefetch, and reload counters."""
+    """Snapshot of memopt FFN, shared MLP, and recompute counters."""
     return dict(_MEMOPT_HITS)
 
 
 def reset_nemotron_memopt_hits() -> None:
-    """Zero memopt counters and clear the ordered offload and recompute-up layer registries."""
+    """Zero memopt counters and clear the ordered recompute-up layer registries."""
     for key in _MEMOPT_HITS:
         _MEMOPT_HITS[key] = 0
     with _STATE_LOCK:
-        _OFFLOAD_LAYER_ORDER.clear()
         _RECOMPUTE_UP_LAYER_ORDER.clear()
         _RECOMPUTE_SHARED_H_LAYER_ORDER.clear()
 
@@ -85,7 +58,7 @@ def should_recompute_up_layer(layer_key: int, n_tokens: int) -> bool:
     """
     if not nemotron_memopt_ffn_enabled():
         return False
-    min_tokens = env_non_negative_int("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_MIN_TOKENS", 16384)
+    min_tokens = 16384
     if n_tokens <= min_tokens:
         return False
     if torch.cuda.is_available():
@@ -93,7 +66,7 @@ def should_recompute_up_layer(layer_key: int, n_tokens: int) -> bool:
         default_recompute = 0 if vram_gib >= 135.0 else 4
     else:
         default_recompute = 4
-    max_layers = env_non_negative_int("HALO_NEMOTRON_MEMOPT_RECOMPUTE_UP_LAYERS", default_recompute)
+    max_layers = default_recompute
     if max_layers <= 0:
         return False
     with _STATE_LOCK:
@@ -111,7 +84,7 @@ def should_recompute_shared_h_layer(layer_key: int, n_tokens: int) -> bool:
     ``HALO_NEMOTRON_SHARED_RECOMPUTE_H_LAYERS`` layers (default 23 on <170 GiB H200, 0 on >=170 GiB B200)."""
     if not nemotron_memopt_ffn_enabled():
         return False
-    min_tokens = env_non_negative_int("HALO_NEMOTRON_SHARED_RECOMPUTE_H_MIN_TOKENS", 16384)
+    min_tokens = 16384
     if n_tokens <= min_tokens:
         return False
     default_recompute = (
@@ -122,7 +95,7 @@ def should_recompute_shared_h_layer(layer_key: int, n_tokens: int) -> bool:
         )
         else 23
     )
-    max_layers = env_non_negative_int("HALO_NEMOTRON_SHARED_RECOMPUTE_H_LAYERS", default_recompute)
+    max_layers = default_recompute
     if max_layers <= 0:
         return False
     with _STATE_LOCK:
@@ -131,296 +104,6 @@ def should_recompute_shared_h_layer(layer_key: int, n_tokens: int) -> bool:
             rank = len(_RECOMPUTE_SHARED_H_LAYER_ORDER)
             _RECOMPUTE_SHARED_H_LAYER_ORDER[layer_key] = rank
     return rank < max_layers
-
-
-def should_offload_layer(layer_key: int, n_tokens: int) -> bool:
-    """Return True when opt-in ``HALO_NEMOTRON_ASYNC_OFFLOAD=1`` is set, ``layer_key`` is within the first
-    ``HALO_NEMOTRON_OFFLOAD_MAX_LAYERS`` MoE layers, and ``n_tokens`` exceeds ``HALO_NEMOTRON_OFFLOAD_MIN_TOKENS``."""
-    if not nemotron_memopt_ffn_enabled():
-        return False
-    if not env_flag("HALO_NEMOTRON_ASYNC_OFFLOAD", False):
-        return False
-    max_layers = env_non_negative_int("HALO_NEMOTRON_OFFLOAD_MAX_LAYERS", 12)
-    if max_layers <= 0:
-        return False
-    min_tokens = env_non_negative_int("HALO_NEMOTRON_OFFLOAD_MIN_TOKENS", 16384)
-    if n_tokens <= min_tokens:
-        return False
-    with _STATE_LOCK:
-        rank = _OFFLOAD_LAYER_ORDER.get(layer_key)
-        if rank is None:
-            rank = len(_OFFLOAD_LAYER_ORDER)
-            _OFFLOAD_LAYER_ORDER[layer_key] = rank
-    return rank < max_layers
-
-
-def _cuda_device_index(device: torch.device) -> int:
-    return device.index if device.index is not None else torch.cuda.current_device()
-
-
-def _get_d2h_stream(dev_idx: int) -> torch.cuda.Stream:
-    stream = _D2H_STREAMS.get(dev_idx)
-    if stream is None:
-        stream = torch.cuda.Stream(device=dev_idx)
-        _D2H_STREAMS[dev_idx] = stream
-    return stream
-
-
-def _get_h2d_stream(dev_idx: int) -> torch.cuda.Stream:
-    stream = _H2D_STREAMS.get(dev_idx)
-    if stream is None:
-        stream = torch.cuda.Stream(device=dev_idx)
-        _H2D_STREAMS[dev_idx] = stream
-    return stream
-
-
-def _round_pinned_bytes(needed_bytes: int) -> int:
-    target = int(needed_bytes * _PINNED_HEADROOM) + _PINNED_ALIGN_BYTES - 1
-    return max(_PINNED_ALIGN_BYTES, (target // _PINNED_ALIGN_BYTES) * _PINNED_ALIGN_BYTES)
-
-
-class _PinnedEntry:
-    __slots__ = ("storage", "ready_event")
-
-    def __init__(self, storage: torch.Tensor) -> None:
-        self.storage = storage
-        self.ready_event: torch.cuda.Event | None = None
-
-
-class _PinnedBufferPool:
-    """Reusable flat 1D pinned-CPU byte buffers keyed by ``(dev_idx, kind)`` for zero per-step ``pin_memory()``
-    allocations across dynamic MoE routing shapes."""
-
-    def __init__(self) -> None:
-        self._free: dict[tuple[int, str], list[_PinnedEntry]] = {}
-        self._lock = threading.Lock()
-
-    def acquire(
-        self,
-        pool_key: tuple[int, str],
-        needed_bytes: int,
-        wait_stream: torch.cuda.Stream | None = None,
-    ) -> _PinnedEntry:
-        evict_entry: _PinnedEntry | None = None
-        chosen: _PinnedEntry | None = None
-        with self._lock:
-            bucket = self._free.setdefault(pool_key, [])
-            best_idx = -1
-            best_size = -1
-            for idx, entry in enumerate(bucket):
-                size = entry.storage.numel()
-                if size >= needed_bytes and (best_idx < 0 or size < best_size):
-                    best_idx = idx
-                    best_size = size
-            if best_idx >= 0:
-                chosen = bucket.pop(best_idx)
-            elif bucket:
-                # Sequence length or routing skew outgrew existing pooled buffers: drop the smallest undersized one
-                # so pinned host memory stays bounded instead of accumulating dead tiers.
-                smallest_idx = min(range(len(bucket)), key=lambda i: bucket[i].storage.numel())
-                evict_entry = bucket.pop(smallest_idx)
-
-        if evict_entry is not None:
-            evt = evict_entry.ready_event
-            if evt is not None and not evt.query():
-                evt.synchronize()
-            evict_entry.ready_event = None
-            del evict_entry
-
-        if chosen is not None:
-            evt = chosen.ready_event
-            if evt is not None and wait_stream is not None:
-                wait_stream.wait_event(evt)
-            chosen.ready_event = None
-            return chosen
-
-        alloc_bytes = _round_pinned_bytes(needed_bytes)
-        storage = torch.empty(alloc_bytes, dtype=torch.uint8, device="cpu", pin_memory=True)
-        return _PinnedEntry(storage)
-
-    def release(
-        self,
-        pool_key: tuple[int, str],
-        entry: _PinnedEntry,
-        ready_event: torch.cuda.Event | None,
-    ) -> None:
-        entry.ready_event = ready_event
-        with self._lock:
-            self._free.setdefault(pool_key, []).append(entry)
-
-
-_PINNED_POOL = _PinnedBufferPool()
-
-
-class _OffloadHandle:
-    """Tracks one in-flight D2H/H2D activation offload and returns its pinned buffer to the pool on finish or GC."""
-
-    __slots__ = (
-        "pool_key",
-        "dev_idx",
-        "entry",
-        "pinned_view",
-        "d2h_done",
-        "shape",
-        "dtype",
-        "device",
-        "prefetched_gpu",
-        "h2d_done",
-        "prefetch_started",
-        "released",
-        "__weakref__",
-    )
-
-    def __init__(
-        self,
-        *,
-        pool_key: tuple[int, str],
-        dev_idx: int,
-        entry: _PinnedEntry,
-        pinned_view: torch.Tensor,
-        d2h_done: torch.cuda.Event,
-        shape: torch.Size,
-        dtype: torch.dtype,
-        device: torch.device,
-    ) -> None:
-        self.pool_key = pool_key
-        self.dev_idx = dev_idx
-        self.entry: _PinnedEntry | None = entry
-        self.pinned_view: torch.Tensor | None = pinned_view
-        self.d2h_done: torch.cuda.Event | None = d2h_done
-        self.shape = shape
-        self.dtype = dtype
-        self.device = device
-        self.prefetched_gpu: torch.Tensor | None = None
-        self.h2d_done: torch.cuda.Event | None = None
-        self.prefetch_started = False
-        self.released = False
-
-    def start_h2d(self, h2d_stream: torch.cuda.Stream) -> bool:
-        """Kick off non-blocking H2D reload on ``h2d_stream``. Returns True if newly launched."""
-        if self.prefetch_started or self.released or self.pinned_view is None:
-            return False
-        if self.d2h_done is not None:
-            h2d_stream.wait_event(self.d2h_done)
-        with torch.cuda.stream(h2d_stream):
-            gpu_buf = torch.empty(self.shape, dtype=self.dtype, device=self.device)
-            gpu_buf.copy_(self.pinned_view, non_blocking=True)
-        h2d_done = torch.cuda.Event()
-        h2d_done.record(h2d_stream)
-        self.prefetched_gpu = gpu_buf
-        self.h2d_done = h2d_done
-        self.prefetch_started = True
-        return True
-
-    def finish_h2d(self, cur_stream: torch.cuda.Stream) -> torch.Tensor:
-        """Synchronize ``cur_stream`` with the H2D copy, register ``cur_stream`` on the GPU tensor, and recycle the
-        pinned buffer back to the pool once ``h2d_done`` completes."""
-        if self.h2d_done is not None:
-            cur_stream.wait_event(self.h2d_done)
-        gpu_buf = self.prefetched_gpu
-        assert gpu_buf is not None
-        gpu_buf.record_stream(cur_stream)
-        self.release(ready_event=self.h2d_done)
-        return gpu_buf
-
-    def release(self, ready_event: torch.cuda.Event | None = None) -> None:
-        if self.released:
-            return
-        self.released = True
-        evt = (
-            ready_event if ready_event is not None else (self.h2d_done if self.h2d_done is not None else self.d2h_done)
-        )
-        entry = self.entry
-        self.entry = None
-        self.pinned_view = None
-        self.prefetched_gpu = None
-        self.d2h_done = None
-        self.h2d_done = None
-        if entry is not None:
-            _PINNED_POOL.release(self.pool_key, entry, evt)
-
-    def __del__(self) -> None:
-        if not self.released:
-            with contextlib.suppress(Exception):
-                self.release()
-
-
-def _offload_tensor_async(tensor: torch.Tensor, *, kind: str) -> _OffloadHandle:
-    """Asynchronously copy a CUDA tensor to a reusable pinned-CPU buffer on the device's D2H stream."""
-    tensor_c = tensor.contiguous()
-    dev_idx = _cuda_device_index(tensor_c.device)
-    pool_key = (dev_idx, kind)
-    needed_bytes = tensor_c.numel() * tensor_c.element_size()
-
-    cur_stream = torch.cuda.current_stream(tensor_c.device)
-    d2h_stream = _get_d2h_stream(dev_idx)
-    entry = _PINNED_POOL.acquire(pool_key, needed_bytes, wait_stream=d2h_stream)
-    d2h_stream.wait_stream(cur_stream)
-
-    pinned_view = entry.storage[:needed_bytes].view(tensor_c.dtype).view(tensor_c.shape)
-    with torch.cuda.stream(d2h_stream):
-        pinned_view.copy_(tensor_c, non_blocking=True)
-    d2h_done = torch.cuda.Event()
-    d2h_done.record(d2h_stream)
-    tensor_c.record_stream(d2h_stream)
-
-    handle = _OffloadHandle(
-        pool_key=pool_key,
-        dev_idx=dev_idx,
-        entry=entry,
-        pinned_view=pinned_view,
-        d2h_done=d2h_done,
-        shape=tensor_c.shape,
-        dtype=tensor_c.dtype,
-        device=tensor_c.device,
-    )
-    with _STATE_LOCK:
-        stack = _ACTIVE_OFFLOADS.setdefault(dev_idx, [])
-        stack[:] = [ref for ref in stack if ref() is not None]
-        stack.append(weakref.ref(handle))
-    return handle
-
-
-def _pop_and_prefetch_prev(
-    dev_idx: int,
-    handle: _OffloadHandle,
-    h2d_stream: torch.cuda.Stream | None,
-) -> bool:
-    """Remove ``handle`` from the per-device offload stack and prefetch the immediately preceding offloaded layer."""
-    prev_handle: _OffloadHandle | None = None
-    with _STATE_LOCK:
-        stack = _ACTIVE_OFFLOADS.get(dev_idx)
-        if stack is not None:
-            live: list[_OffloadHandle] = []
-            for ref in stack:
-                obj = ref()
-                if obj is not None and not obj.released:
-                    live.append(obj)
-            match_idx = -1
-            for idx in range(len(live) - 1, -1, -1):
-                if live[idx] is handle:
-                    match_idx = idx
-                    break
-            if match_idx >= 0:
-                if match_idx > 0:
-                    prev_handle = live[match_idx - 1]
-                live.pop(match_idx)
-            stack[:] = [weakref.ref(obj) for obj in live]
-
-    if prev_handle is not None and h2d_stream is not None and env_flag("HALO_NEMOTRON_OFFLOAD_PREFETCH", True):
-        return prev_handle.start_h2d(h2d_stream)
-    return False
-
-
-def _restore_offloaded_tensor(handle: _OffloadHandle, *, prefetch_hit_key: str | None = None) -> torch.Tensor:
-    """Reload an offloaded CUDA tensor on ``h2d_stream``, immediately prefetching the previous offloaded layer."""
-    h2d_stream = _get_h2d_stream(handle.dev_idx)
-    cur_stream = torch.cuda.current_stream(handle.device)
-    handle.start_h2d(h2d_stream)
-    prefetched = _pop_and_prefetch_prev(handle.dev_idx, handle, h2d_stream)
-    if prefetched and prefetch_hit_key is not None:
-        _MEMOPT_HITS[prefetch_hit_key] += 1
-    return handle.finish_h2d(cur_stream)
 
 
 def _relu2_fwd(x: torch.Tensor, *, active_rows_ptr: torch.Tensor | None = None) -> torch.Tensor:
@@ -590,22 +273,13 @@ class _MemOptNemotronFFNAndUnpermute(torch.autograd.Function):
         ctx.layer_key = layer_key
         ctx.fixed_cap = bool(fixed_cap)
 
-        if offload and up_out.is_cuda and up_out.numel() > 0:
-            handle = _offload_tensor_async(up_out, kind="ffn")
+        if recompute_up:
             del up_out
             ctx.save_for_backward(sorted_tokens, None, sw, sorted_token_idx.contiguous(), up_proj, down_proj, offs)
-            ctx._offload_handle = handle
-            ctx.recompute_up = False
-            _MEMOPT_HITS["ffn_offload"] += 1
-        elif recompute_up:
-            del up_out
-            ctx.save_for_backward(sorted_tokens, None, sw, sorted_token_idx.contiguous(), up_proj, down_proj, offs)
-            ctx._offload_handle = None
             ctx.recompute_up = True
             _MEMOPT_HITS["ffn_recompute_up"] += 1
         else:
             ctx.save_for_backward(sorted_tokens, up_out, sw, sorted_token_idx.contiguous(), up_proj, down_proj, offs)
-            ctx._offload_handle = None
             ctx.recompute_up = False
 
         _MEMOPT_HITS["ffn_unpermute_fwd"] += 1
@@ -615,8 +289,6 @@ class _MemOptNemotronFFNAndUnpermute(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         sorted_tokens, up_out, sw, sorted_token_idx, up_proj, down_proj, offs = ctx.saved_tensors
-        handle: _OffloadHandle | None = ctx._offload_handle
-        ctx._offload_handle = None
 
         needs_sorted = ctx.needs_input_grad[0]
         needs_weights = ctx.needs_input_grad[1]
@@ -624,15 +296,6 @@ class _MemOptNemotronFFNAndUnpermute(torch.autograd.Function):
         needs_down = ctx.needs_input_grad[3]
         needs_up_stage = needs_sorted or needs_up
         needs_any = needs_up_stage or needs_weights or needs_down
-
-        if handle is not None:
-            if needs_any:
-                up_out = _restore_offloaded_tensor(handle, prefetch_hit_key="ffn_prefetch")
-                _MEMOPT_HITS["ffn_reload"] += 1
-            else:
-                _pop_and_prefetch_prev(handle.dev_idx, handle, None)
-                handle.release()
-                return (None,) * 13
 
         if not needs_any:
             return (None,) * 13
@@ -785,22 +448,13 @@ class _MemOptNemotronFFN(torch.autograd.Function):
         ctx.output_dtype = output_dtype
         ctx.layer_key = layer_key
 
-        if offload and up_out.is_cuda and up_out.numel() > 0:
-            handle = _offload_tensor_async(up_out, kind="ffn")
+        if recompute_up:
             del up_out
             ctx.save_for_backward(sorted_tokens, None, up_proj, down_proj, offs)
-            ctx._offload_handle = handle
-            ctx.recompute_up = False
-            _MEMOPT_HITS["ffn_offload"] += 1
-        elif recompute_up:
-            del up_out
-            ctx.save_for_backward(sorted_tokens, None, up_proj, down_proj, offs)
-            ctx._offload_handle = None
             ctx.recompute_up = True
             _MEMOPT_HITS["ffn_recompute_up"] += 1
         else:
             ctx.save_for_backward(sorted_tokens, up_out, up_proj, down_proj, offs)
-            ctx._offload_handle = None
             ctx.recompute_up = False
 
         _MEMOPT_HITS["ffn_fwd"] += 1
@@ -809,23 +463,12 @@ class _MemOptNemotronFFN(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_expert: torch.Tensor):
         sorted_tokens, up_out, up_proj, down_proj, offs = ctx.saved_tensors
-        handle: _OffloadHandle | None = ctx._offload_handle
-        ctx._offload_handle = None
 
         needs_sorted = ctx.needs_input_grad[0]
         needs_up = ctx.needs_input_grad[1]
         needs_down = ctx.needs_input_grad[2]
         needs_up_stage = needs_sorted or needs_up
         needs_any = needs_up_stage or needs_down
-
-        if handle is not None:
-            if needs_any:
-                up_out = _restore_offloaded_tensor(handle, prefetch_hit_key="ffn_prefetch")
-                _MEMOPT_HITS["ffn_reload"] += 1
-            else:
-                _pop_and_prefetch_prev(handle.dev_idx, handle, None)
-                handle.release()
-                return None, None, None, None, None, None, None, None
 
         if not needs_any:
             return None, None, None, None, None, None, None, None
@@ -893,7 +536,7 @@ class _MemOptNemotronSharedMLP(torch.autograd.Function):
             h = F.linear(hidden_states, up_weight)
         compute_dtype = h.dtype
         a = _relu2_fwd(h)
-        if recompute_h and not offload:
+        if recompute_h:
             del h
             h = None
         y = F.linear(a, down_weight)
@@ -901,21 +544,12 @@ class _MemOptNemotronSharedMLP(torch.autograd.Function):
 
         ctx.layer_key = layer_key
         ctx.compute_dtype = compute_dtype
-        if offload and h is not None and h.is_cuda and h.numel() > 0:
-            handle = _offload_tensor_async(h, kind="shared")
-            del h
+        if recompute_h:
             ctx.save_for_backward(hidden_states, None, up_weight, down_weight)
-            ctx._offload_handle = handle
-            ctx.recompute_h = False
-            _MEMOPT_HITS["shared_mlp_offload"] += 1
-        elif recompute_h:
-            ctx.save_for_backward(hidden_states, None, up_weight, down_weight)
-            ctx._offload_handle = None
             ctx.recompute_h = True
             _MEMOPT_HITS["shared_mlp_recompute_h"] += 1
         else:
             ctx.save_for_backward(hidden_states, h, up_weight, down_weight)
-            ctx._offload_handle = None
             ctx.recompute_h = False
 
         _MEMOPT_HITS["shared_mlp_fwd"] += 1
@@ -924,22 +558,11 @@ class _MemOptNemotronSharedMLP(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         hidden_states, h, up_weight, down_weight = ctx.saved_tensors
-        handle: _OffloadHandle | None = ctx._offload_handle
-        ctx._offload_handle = None
 
         needs_x = ctx.needs_input_grad[0]
         needs_up_w = ctx.needs_input_grad[1]
         needs_down_w = ctx.needs_input_grad[2]
         needs_any = needs_x or needs_up_w or needs_down_w
-
-        if handle is not None:
-            if needs_any:
-                h = _restore_offloaded_tensor(handle)
-                _MEMOPT_HITS["shared_mlp_reload"] += 1
-            else:
-                _pop_and_prefetch_prev(handle.dev_idx, handle, None)
-                handle.release()
-                return None, None, None, None, None, None, None
 
         if not needs_any:
             return None, None, None, None, None, None, None
@@ -1052,10 +675,7 @@ def nemotron_memopt_ffn_and_unpermute(
         )
 
     if not torch.is_grad_enabled() or not (
-        sorted_tokens.requires_grad
-        or sorted_weights.requires_grad
-        or up_proj.requires_grad
-        or down_proj.requires_grad
+        sorted_tokens.requires_grad or sorted_weights.requires_grad or up_proj.requires_grad or down_proj.requires_grad
     ):
         offs = offs_i32.to(torch.int32)
         active_n_ptr = offs[-1:] if (fixed_cap and sorted_tokens.is_cuda) else None

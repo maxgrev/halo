@@ -1,30 +1,13 @@
-"""Single-autograd-node memory-optimized Nemotron-H Mamba-2 mixer with tiered HBM modes.
-
-Replaces 6 separate autograd nodes (``in_proj`` -> ``fast_split3_last_dim`` -> ``causal_conv1d_fn`` ->
-``nemotron_ssd_split_and_scan`` -> ``_FusedNemotronRMSNormGated`` -> ``out_proj``) with one fused
-``autograd.Function`` supporting three HBM modes:
-
-- ``"full"`` (``<= 16,384`` tokens, e.g. ``4096x1``): keeps all intermediates, zero extra recompute, eliminates
-  5 autograd nodes/layer (115 across 23 Mamba-2 layers) and eliminates ``_pack3_last_dim_kernel`` by writing
-  ``d_gate``, ``d_xbc``, and ``d_dt`` directly into ``d_proj``.
-- ``"recompute_conv_norm"`` (Mode A, last ``K_A`` layers at ``> 16,384`` tokens; default 5 on <170 GiB H200,
-  23 on >=170 GiB B200): drops ``conv_out`` (576 MiB) + ``norm_out`` (384 MiB) = -960 MiB/layer at 49k and
-  recomputes only those two cheap kernels (~0.84 ms) in backward.
-- ``"recompute_proj_conv_norm"`` (Mode B, remaining bottom layers at ``> 16,384`` tokens on <170 GiB H200):
-  also drops ``proj`` (966 MiB), saving only ``x`` + ``scan_3d`` + ``rstd`` (+0.376 GiB net over full checkpoint!)
-  while avoiding SSD scan recomputation and keeping all 23 Mamba-2 layers direct for fused ``Add+RMSNorm``.
-"""
+"""Memory-optimized fused Mamba-2 SSD and Add+RMSNorm autograd operators for Nemotron-H."""
 
 from __future__ import annotations
-
-import os
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import triton
 
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag
 from halo.kernels.fused_rmsnorm_residual import (
     _add_rmsnorm_fwd_kernel,
     _as_2d,
@@ -60,7 +43,7 @@ _CAUSAL_CONV1D_PROBED = False
 
 def nemotron_mamba_memopt_enabled() -> bool:
     """Single-node tiered memory-optimized Mamba-2 mixer."""
-    return env_flag("HALO_NEMOTRON_MAMBA_MEMOPT", True) and env_flag("HALO_NEMOTRON_KERNELS", True)
+    return (True) and env_flag("HALO_NEMOTRON_KERNELS", True)
 
 
 def get_nemotron_mamba_memopt_hits() -> dict[str, int]:
@@ -118,15 +101,7 @@ def should_drop_mamba_scan(
     if mode == "full":
         return False
     vram_gib = _device_vram_gib(device) if vram_gib_override is None else float(vram_gib_override)
-    default_drop = n_tokens > 32768 and vram_gib < 170.0
-    raw_override = os.environ.get("HALO_NEMOTRON_MAMBA_DROP_SCAN")
-    if raw_override is not None and raw_override.strip():
-        return env_flag("HALO_NEMOTRON_MAMBA_DROP_SCAN", default_drop)
-    if default_drop and rank_from_top is not None and vram_gib >= 135.0:
-        keep_scan_layers = env_non_negative_int("HALO_NEMOTRON_MAMBA_KEEP_SCAN_LAYERS_49K", 0)
-        if rank_from_top < keep_scan_layers:
-            return False
-    return default_drop
+    return n_tokens > 32768 and vram_gib < 170.0
 
 
 def resolve_mamba_memopt_mode(
@@ -137,22 +112,16 @@ def resolve_mamba_memopt_mode(
     vram_gib_override: float | None = None,
 ) -> str:
     """Choose ``'full'``, ``'recompute_conv_norm'`` (Mode A), or ``'recompute_proj_conv_norm'`` (Mode B)."""
-    min_tokens = env_non_negative_int("HALO_NEMOTRON_MAMBA_MEMOPT_MIN_TOKENS", 16384)
+    min_tokens = 16384
     if n_tokens <= min_tokens:
         return "full"
     vram_gib = _device_vram_gib(device) if vram_gib_override is None else float(vram_gib_override)
-    if vram_gib >= 170.0:
-        default_mode_a = 23
-    elif n_tokens <= 32768:
-        default_mode_a = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_32K", 23)
+    if vram_gib >= 170.0 or n_tokens <= 32768:
+        mode_a_layers = 23
     elif vram_gib >= 135.0:
-        default_mode_a = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS_49K", 18)
+        mode_a_layers = 18
     else:
-        default_mode_a = 0
-    if os.environ.get("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS") is not None:
-        mode_a_layers = env_non_negative_int("HALO_NEMOTRON_MAMBA_FULL_PROJ_LAYERS", default_mode_a)
-    else:
-        mode_a_layers = default_mode_a
+        mode_a_layers = 0
     if rank_from_top is None or rank_from_top < mode_a_layers:
         return "recompute_conv_norm"
     return "recompute_proj_conv_norm"
@@ -284,7 +253,9 @@ class _FusedMemOptMamba2(torch.autograd.Function):
         norm_out = torch.empty((B, S, d_inner), device=x.device, dtype=norm_out_dtype)
         rstd = torch.empty((B * S, groups), device=x.device, dtype=torch.float32)
         if B * S > 0 and d_inner > 0:
-            launch_norm_gated_fwd(scan_3d, gate, norm_w_c, norm_out, rstd, group_size, float(norm_eps), store_rstd=True)
+            launch_norm_gated_fwd(
+                scan_3d, gate, norm_w_c, norm_out, rstd, group_size, float(norm_eps), store_rstd=True
+            )
         del gate
         if mode == "recompute_proj_conv_norm":
             del proj
@@ -510,7 +481,9 @@ class _FusedMemOptMamba2(torch.autograd.Function):
         # 2. Recompute norm_in if Mode A / Mode B
         if norm_in is None:
             norm_out_dtype = (
-                norm_w_c.dtype if norm_w_c.dtype == scan_3d.dtype else torch.promote_types(norm_w_c.dtype, scan_3d.dtype)
+                norm_w_c.dtype
+                if norm_w_c.dtype == scan_3d.dtype
+                else torch.promote_types(norm_w_c.dtype, scan_3d.dtype)
             )
             norm_out = torch.empty((B, S, d_inner), device=x.device, dtype=norm_out_dtype)
             if B * S > 0 and d_inner > 0:
@@ -681,7 +654,9 @@ def nemotron_mamba_memopt_forward(
     """Run ``mixer`` through single-node ``_FusedMemOptMamba2``."""
     n_tokens = hidden_states.shape[0] * hidden_states.shape[1]
     rank_from_top = getattr(mixer, "_halo_mamba_rank_from_top", None)
-    resolved_mode = mode if mode is not None else resolve_mamba_memopt_mode(n_tokens, rank_from_top, hidden_states.device)
+    resolved_mode = (
+        mode if mode is not None else resolve_mamba_memopt_mode(n_tokens, rank_from_top, hidden_states.device)
+    )
     return _FusedMemOptMamba2.apply(
         hidden_states,
         mixer.in_proj.weight,
@@ -742,11 +717,7 @@ def _mamba_memopt_full_forward_core(
     torch.Tensor | None,
     tuple[tuple[int, ...], bool, bool, bool],
 ]:
-    """Pure-compute forward for ``mode='full'`` fused ``Add+RMSNorm`` + Mamba-2 mixer.
-
-    Shared between eager ``_FusedAddRMSNormMemOptMamba2`` and per-layer CUDA-graph capture in
-    ``halo.kernels.nemotron_mamba_graph`` so both paths execute identical kernels and tensor layouts.
-    """
+    """Pure-compute forward for ``mode='full'`` fused ``Add+RMSNorm`` + Mamba-2 mixer."""
     conv_fwd_fn, _ = _get_causal_conv1d_funcs()
     B, S, H = delta_in.shape
     n_rows = B * S
@@ -785,7 +756,20 @@ def _mamba_memopt_full_forward_core(
                     int_spec_mask((s_r, s_d, s_u, s_y)),
                 ),
                 (n_rows,),
-                (res2d, delta2d, block_norm_w_c, upd2d, x2d, block_rstd, n_rows, s_r, s_d, s_u, s_y, float(block_norm_eps)),
+                (
+                    res2d,
+                    delta2d,
+                    block_norm_w_c,
+                    upd2d,
+                    x2d,
+                    block_rstd,
+                    n_rows,
+                    s_r,
+                    s_d,
+                    s_u,
+                    s_y,
+                    float(block_norm_eps),
+                ),
                 {"HIDDEN": H, "BLOCK_H": block_h, "ALIGNED8": aligned8, "num_warps": num_warps},
                 dev_idx=dev_idx,
             )
@@ -1288,7 +1272,20 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
                         int_spec_mask((s_r, s_d, s_u, s_y)),
                     ),
                     (n_rows,),
-                    (res2d, delta2d, block_norm_w_c, upd2d, x2d, block_rstd, n_rows, s_r, s_d, s_u, s_y, float(block_norm_eps)),
+                    (
+                        res2d,
+                        delta2d,
+                        block_norm_w_c,
+                        upd2d,
+                        x2d,
+                        block_rstd,
+                        n_rows,
+                        s_r,
+                        s_d,
+                        s_u,
+                        s_y,
+                        float(block_norm_eps),
+                    ),
                     {"HIDDEN": H, "BLOCK_H": block_h, "ALIGNED8": aligned8, "num_warps": num_warps},
                     dev_idx=dev_idx,
                 )
@@ -1384,7 +1381,9 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
         norm_out = torch.empty((B, S, d_inner), device=x_device, dtype=norm_out_dtype)
         rstd = torch.empty((B * S, groups), device=x_device, dtype=torch.float32)
         if n_rows > 0 and d_inner > 0:
-            launch_norm_gated_fwd(scan_3d, gate, norm_w_c, norm_out, rstd, group_size, float(norm_eps), store_rstd=True)
+            launch_norm_gated_fwd(
+                scan_3d, gate, norm_w_c, norm_out, rstd, group_size, float(norm_eps), store_rstd=True
+            )
         del gate
         if mode == "recompute_proj_conv_norm":
             del proj
@@ -1580,7 +1579,14 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
             dt_out = g_cs = h_starts = cb = None
         del saved
 
-        if ctx.mode == "full" and x is not None and proj is not None and conv_out is not None and norm_in is not None and scan_3d is not None:
+        if (
+            ctx.mode == "full"
+            and x is not None
+            and proj is not None
+            and conv_out is not None
+            and norm_in is not None
+            and scan_3d is not None
+        ):
             grads = _mamba_memopt_full_backward_core(
                 grad_upd,
                 grad_delta,
@@ -1666,7 +1672,9 @@ class _FusedAddRMSNormMemOptMamba2(torch.autograd.Function):
         # 2. Recompute norm_in if Mode A / Mode B
         if norm_in is None:
             norm_out_dtype = (
-                norm_w_c.dtype if norm_w_c.dtype == scan_3d.dtype else torch.promote_types(norm_w_c.dtype, scan_3d.dtype)
+                norm_w_c.dtype
+                if norm_w_c.dtype == scan_3d.dtype
+                else torch.promote_types(norm_w_c.dtype, scan_3d.dtype)
             )
             norm_out = torch.empty((B, S, d_inner), device=x.device, dtype=norm_out_dtype)
             if B * S > 0 and d_inner > 0:
@@ -1888,23 +1896,9 @@ def nemotron_add_rmsnorm_mamba_memopt_forward(
     """Run fused ``Add+RMSNorm`` (or standalone ``RMSNorm`` when ``prev_residual is None``) + ``_FusedMemOptMamba2``."""
     n_tokens = hidden_states.shape[0] * hidden_states.shape[1]
     rank_from_top = getattr(mixer, "_halo_mamba_rank_from_top", None)
-    resolved_mode = mode if mode is not None else resolve_mamba_memopt_mode(n_tokens, rank_from_top, hidden_states.device)
-    if resolved_mode == "full" and seq_idx is None:
-        from halo.kernels.nemotron_mamba_graph import (  # noqa: PLC0415
-            maybe_run_graphed_add_rmsnorm_mamba_memopt,
-            nemotron_mamba_cuda_graph_enabled,
-        )
-
-        if nemotron_mamba_cuda_graph_enabled():
-            graphed = maybe_run_graphed_add_rmsnorm_mamba_memopt(
-                mixer,
-                prev_residual,
-                hidden_states,
-                block_norm_w,
-                float(block_norm_eps),
-            )
-            if graphed is not None:
-                return graphed
+    resolved_mode = (
+        mode if mode is not None else resolve_mamba_memopt_mode(n_tokens, rank_from_top, hidden_states.device)
+    )
     res_out, delta_out = _FusedAddRMSNormMemOptMamba2.apply(
         prev_residual,
         hidden_states,

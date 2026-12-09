@@ -147,8 +147,6 @@ def unservable_bailing_model_types(release: str) -> dict[str, str]:
 class WeightSyncClientBase(UpdateStream, ABC):
     """One engine's weight-sync client."""
 
-    _allow_pipelined_chunks = True
-
     # The ``rollout_backend`` value the registry keys this client by.
     BACKEND_KEY: str
     LIVENESS_ROUTE: str = "/health"
@@ -668,7 +666,6 @@ class WeightSyncClientBase(UpdateStream, ABC):
     def abort_weight_update(self):
         """Close an update the sync opened but cannot finish and drop the buffer; never raises. Once a chunk went
         out there is no state to return to, so the engine stays paused (:meth:`_mark_unusable`)."""
-        self._wait_pending_chunk(suppress=True)
         self.drain_param_buffer()
         self.release_chunk_staging()
         if not self._update_open:
