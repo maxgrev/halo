@@ -15,7 +15,7 @@ _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
 _BYTES_TRUE = frozenset({b"1", b"true", b"yes", b"on", b"TRUE", b"True"})
 _BYTES_FALSE = frozenset({b"0", b"false", b"no", b"off", b"FALSE", b"False"})
-_ENCODED_ENV_KEYS: dict[str, bytes] = {}
+_encoded_env_keys: dict[str, bytes] = {}
 
 DEFAULT_NCCL_TIMEOUT_MINUTES = 30
 # Past this fraction of the NCCL watchdog, a rollout straggler leaves the cancelled rank too little margin to unwind.
@@ -51,10 +51,10 @@ def env_flag(name: str, default: bool = False) -> bool:
     environ = os.environ
     data = getattr(environ, "_data", None)
     if data is not None:
-        key = _ENCODED_ENV_KEYS.get(name)
+        key = _encoded_env_keys.get(name)
         if key is None:
             key = environ.encodekey(name)
-            _ENCODED_ENV_KEYS[name] = key
+            _encoded_env_keys[name] = key
         raw_b = data.get(key)
         if raw_b is None or not raw_b:
             return default

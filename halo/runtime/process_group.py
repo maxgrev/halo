@@ -9,7 +9,6 @@ import torch.distributed as dist
 from torch.distributed import distributed_c10d as c10d
 
 from halo.env import nccl_timeout
-from halo.runtime.allocator import configure_cuda_allocator
 from halo.runtime.filesystem import resolve_shared_filesystem_consensus
 from halo.runtime.ranks import (
     get_local_rank,
@@ -78,7 +77,6 @@ def init_distributed(backend: str = "nccl") -> bool:
     """COLLECTIVE: init the default process group, bind this rank's CUDA device, agree the shared-filesystem flags;
     return whether it initialized. No-op for a lone process; an existing group (``accelerate launch``) still gets the
     timeout and the consensus."""
-    configure_cuda_allocator()
     timeout = nccl_timeout()
     # Bare srun has a multi-rank world without RANK; skipping init would leave every rank "main" on one output_dir.
     world = launcher_global_world_size()

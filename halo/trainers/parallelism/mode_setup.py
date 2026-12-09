@@ -13,7 +13,6 @@ from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fsdp2_for_tp
 from halo.distributed.mesh import tp_local_rank
-from halo.env import env_flag
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
 from halo.models.introspection.unwrapping import find_peft_model
@@ -278,15 +277,6 @@ class ModeSetupMixin:
         """FSDP2 for DP gradient sync, shared by every mode's DP wrap so none diverges on dtype, reduce or reshard."""
         config = self.parallelism_config
         excluded_params = list(excluded_params)
-        reshard_after_forward = config.fsdp_reshard_after_forward
-        if (
-            not reshard_after_forward
-            and self._ep_config is None
-            and not config.is_pp_mode
-            and not config.is_tp_mode
-            and env_flag("HALO_DENSE_FSDP_FULL_SHARD", False)
-        ):
-            reshard_after_forward = True
         if apply_fsdp2_for_dp(
             model,
             dp_size,
@@ -294,7 +284,7 @@ class ModeSetupMixin:
             fp32_reduce=config.fsdp_reduces_in_fp32,
             ignored_params=excluded_params or None,
             dp_group=dp_group,
-            reshard_after_forward=reshard_after_forward,
+            reshard_after_forward=config.fsdp_reshard_after_forward,
             dp_replicate_size=dp_replicate_size,
             # No expert is distributed, so whatever the wrap leaves out is a whole copy on every DP rank.
             ignored_params_replicated=config.ep_group_size == 1,

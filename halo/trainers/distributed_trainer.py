@@ -16,19 +16,18 @@ from halo.checkpoint.parallel.adapters import reject_adapters_over_drawn_weights
 from halo.checkpoint.parallel.ep import reject_unmergeable_ep_sharded_save
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
 from halo.distributed.expert_parallel.deepep.backends import free_retired_ep_buffers, free_unclaimed_ep_buffers
-from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, register_forward_generation_hook
+from halo.distributed.expert_parallel.deepep.capacity import register_forward_generation_hook
 from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
 )
-from halo.distributed.expert_parallel.moe_layer.grad_sync import deferred_expert_wgrad_scope
 from halo.distributed.fsdp import prefetch_fsdp2_root_for_next_step, reshard_fsdp2_modules
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
 )
 from halo.distributed.rank_uniform_env import agree_rank_uniform_env
-from halo.env import env_flag, env_non_negative_int, env_positive_int
+from halo.kernels.grad_norm import fused_grad_norm_enabled
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.dispatch import (
     sanitize_liger_config,
@@ -47,7 +46,11 @@ from halo.model_loading.parallel.peft_setup import (
 )
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
-from halo.models.gradient_checkpointing import _dense_gc_reserve_gib, install_dense_budgeted_gc
+from halo.models.gradient_checkpointing import (
+    _dense_gc_reserve_gib,
+    dense_adaptive_gc_enabled,
+    install_dense_budgeted_gc,
+)
 from halo.models.introspection.config_access import (
     ROUTER_AUX_FIELDS,
     SPECIAL_TOKEN_ID_FIELDS,
@@ -56,7 +59,6 @@ from halo.models.introspection.config_access import (
     snapshot_config_fields,
 )
 from halo.models.introspection.context_window import bounded_row_length
-from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
@@ -119,7 +121,7 @@ logger = logging.getLogger(__name__)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
-# Must match halo.models.families.nemotron_h.ALL_ONES_MASK_VERSION_ATTR without eagerly importing model-family patches.
+# Must match halo.models.families.muse_glimmer.ALL_ONES_MASK_VERSION_ATTR without eagerly importing model-family patches.
 ALL_ONES_MASK_VERSION_ATTR = "_halo_all_ones_version"
 # Version-checked CPU metadata stamped onto CUDA-transferred batch tensors to avoid per-step GPU metric kernels/syncs.
 CPU_MASK_SUM_VERSION_ATTR = "_halo_cpu_mask_sum"
@@ -127,7 +129,7 @@ CPU_UNMASKED_COUNT_VERSION_ATTR = "_halo_cpu_unmasked_count"
 CPU_CU_SEQLENS_VERSION_ATTR = "_halo_cpu_cu_seqlens"
 _MAX_CPU_PRECOUNT_NUMEL = 1_048_576
 _MAX_CPU_CU_SEQLENS_NUMEL = 4096
-_STAMPING_LOADER_CLASSES: dict[type, type] = {}
+_stamping_loader_classes: dict[type, type] = {}
 
 
 def _is_cpu_all_ones_2d_mask(mask: Any) -> bool:
@@ -180,12 +182,7 @@ def _extract_batch_cpu_stamps(batch: Any, *, include_metric_counts: bool) -> dic
                 stamps["all_ones"] = (tuple(mask.shape), mask.dtype)
         elif _is_cpu_all_ones_2d_mask(mask):
             stamps["all_ones"] = (tuple(mask.shape), mask.dtype)
-    elif (
-        isinstance(mask, torch.Tensor)
-        and mask.ndim == 2
-        and mask.numel() > 0
-        and not mask.is_inference()
-    ):
+    elif isinstance(mask, torch.Tensor) and mask.ndim == 2 and mask.numel() > 0 and not mask.is_inference():
         if getattr(mask, ALL_ONES_MASK_VERSION_ATTR, None) == mask._version:
             stamps["all_ones"] = (tuple(mask.shape), mask.dtype)
         existing_sum = getattr(mask, CPU_MASK_SUM_VERSION_ATTR, None)
@@ -213,7 +210,11 @@ def _extract_batch_cpu_stamps(batch: Any, *, include_metric_counts: bool) -> dic
                     stamps["unmasked_count"] = (tuple(labels.shape), labels.dtype, existing_unmasked[1])
 
         cu_seq_lens = batch.get("cu_seq_lens_q")
-        if isinstance(cu_seq_lens, torch.Tensor) and cu_seq_lens.ndim == 1 and 0 < cu_seq_lens.numel() <= _MAX_CPU_CU_SEQLENS_NUMEL:
+        if (
+            isinstance(cu_seq_lens, torch.Tensor)
+            and cu_seq_lens.ndim == 1
+            and 0 < cu_seq_lens.numel() <= _MAX_CPU_CU_SEQLENS_NUMEL
+        ):
             if cu_seq_lens.device.type == "cpu":
                 stamps["cu_seq_lens_q"] = (
                     tuple(cu_seq_lens.shape),
@@ -270,6 +271,16 @@ def _stamp_all_ones_mask(batch: Any, mask_shape: tuple[int, ...] | None, mask_dt
     _apply_batch_cpu_stamps(batch, {"all_ones": (mask_shape, mask_dtype)})
 
 
+_CPU_PRECHECK_MASK_ENABLED = True
+_NON_BLOCKING_H2D_ENABLED = True
+_FAST_MODEL_TRAIN_ENABLED = True
+_FAST_ZERO_GRAD_ENABLED = True
+_FSDP_OVERLAPPED_PREFETCH_HOPS = 3
+_FSDP_OVERLAP_PREFETCH_WITH_ADAMW = True
+_SYNC_PYTHON_GC_ENABLED = True
+_SYNC_PYTHON_GC_INTERVAL = 50
+
+
 def _wrap_dataloader_stamp_all_ones_mask(loader: Any) -> Any:
     """Wrap an accelerate ``DataLoaderShard`` so CPU batches are inspected right before ``send_to_device``:
     - Stamps ``ALL_ONES_MASK_VERSION_ATTR`` on all-ones 2D ``attention_mask`` tensors (avoiding GPU-to-CPU sync in
@@ -277,7 +288,7 @@ def _wrap_dataloader_stamp_all_ones_mask(loader: Any) -> Any:
     - On CUDA transfers, stamps version-checked CPU token counts (``attention_mask`` sum, ``labels`` unmasked count)
       and small 1D ``cu_seq_lens_q`` copies (avoiding per-step GPU metric kernels and D2H syncs).
     - Uses ``non_blocking=True`` when transferring page-locked (pinned) CPU tensors to CUDA."""
-    if not env_flag("HALO_CPU_PRECHECK_ATTENTION_MASK", True):
+    if not _CPU_PRECHECK_MASK_ENABLED:
         return loader
     if getattr(loader, "_halo_stamps_all_ones_mask", False):
         return loader
@@ -287,7 +298,7 @@ def _wrap_dataloader_stamp_all_ones_mask(loader: Any) -> Any:
         return loader
 
     base_cls = type(loader)
-    subcls = _STAMPING_LOADER_CLASSES.get(base_cls)
+    subcls = _stamping_loader_classes.get(base_cls)
     if subcls is None:
 
         class _AllOnesMaskStampingLoader(base_cls):
@@ -295,14 +306,14 @@ def _wrap_dataloader_stamp_all_ones_mask(loader: Any) -> Any:
 
             def __iter__(self):
                 target_device = self.device
-                if target_device is None or not env_flag("HALO_CPU_PRECHECK_ATTENTION_MASK", True):
+                if target_device is None or not _CPU_PRECHECK_MASK_ENABLED:
                     yield from super().__iter__()
                     return
                 target_is_cuda = isinstance(target_device, torch.device) and target_device.type == "cuda"
                 if not target_is_cuda and isinstance(target_device, str):
                     target_is_cuda = target_device.startswith("cuda")
                 base_non_blocking = getattr(self, "non_blocking", False)
-                allow_pinned_async = target_is_cuda and env_flag("HALO_NON_BLOCKING_H2D", True)
+                allow_pinned_async = target_is_cuda and _NON_BLOCKING_H2D_ENABLED
                 self.device = None
                 try:
                     for batch in super().__iter__():
@@ -316,7 +327,7 @@ def _wrap_dataloader_stamp_all_ones_mask(loader: Any) -> Any:
                     self.device = target_device
 
         _AllOnesMaskStampingLoader.__name__ = f"_AllOnesMaskStamping{base_cls.__name__}"
-        _STAMPING_LOADER_CLASSES[base_cls] = _AllOnesMaskStampingLoader
+        _stamping_loader_classes[base_cls] = _AllOnesMaskStampingLoader
         subcls = _AllOnesMaskStampingLoader
 
     wrapped = object.__new__(subcls)
@@ -765,7 +776,7 @@ class DistributedTrainerMixin(
             and not config.is_pp_mode
             and get_global_world_size() == 1
             and torch.cuda.is_available()
-            and env_flag("HALO_SINGLE_GPU_FUSED_CLIP", True)
+            and fused_grad_norm_enabled()
         ):
             self._install_single_gpu_clip()
         elif (
@@ -775,7 +786,7 @@ class DistributedTrainerMixin(
             and self._fsdp_wrapped
             and not self._accelerate_manages_wrap
             and torch.cuda.is_available()
-            and env_flag("HALO_FSDP_FUSED_CLIP", True)
+            and fused_grad_norm_enabled()
         ):
             self._install_dp_fsdp_clip()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
@@ -808,7 +819,7 @@ class DistributedTrainerMixin(
             return
         config = self.parallelism_config
         if (
-            not env_flag("HALO_DENSE_ADAPTIVE_GC", True)
+            not dense_adaptive_gc_enabled()
             or config.is_pp_mode
             or config.is_cp_mode
             or config.is_tp_mode
@@ -900,7 +911,7 @@ class DistributedTrainerMixin(
         """Pre-check 2D CPU ``attention_mask`` (and on CUDA transfers, token counts and small ``cu_seq_lens_q``)
         before device transfer, preserving stamps from ``_wrap_dataloader_stamp_all_ones_mask``."""
         stamps = None
-        if env_flag("HALO_CPU_PRECHECK_ATTENTION_MASK", True) and isinstance(inputs, Mapping):
+        if _CPU_PRECHECK_MASK_ENABLED and isinstance(inputs, Mapping):
             target_dev = getattr(getattr(self, "args", None), "device", None)
             target_is_cuda = isinstance(target_dev, torch.device) and target_dev.type == "cuda"
             stamps = _extract_batch_cpu_stamps(inputs, include_metric_counts=target_is_cuda)
@@ -908,41 +919,6 @@ class DistributedTrainerMixin(
         if stamps is not None:
             _apply_batch_cpu_stamps(prepared, stamps)
         return prepared
-
-    def _prefetch_ep_capacity_scope(self, inputs: Any) -> None:
-        """Start the per-forward EP token-capacity ``MAX`` all-reduce asynchronously before ``model(**inputs)`` so it
-        overlaps FSDP2 root unsharding and token embedding with zero pageable H2D sync."""
-        if (
-            not torch.cuda.is_available()
-            or self.parallelism_config.is_cp_mode
-            or capacity_scope.open_forwards != 0
-            or not isinstance(inputs, Mapping)
-            or "pixel_values" in inputs
-        ):
-            return
-        ep_layers = self._ep_layers()
-        if not ep_layers:
-            return
-        model_cfg = getattr(self._top_level_model(), "config", None)
-        if config_declares_multimodality(model_cfg):
-            return
-        input_ids = inputs.get("input_ids")
-        if not (isinstance(input_ids, torch.Tensor) and input_ids.ndim == 2 and input_ids.numel() > 0):
-            return
-        first_disp = getattr(ep_layers[0], "dispatcher", None)
-        first_group = getattr(first_disp, "dispatch_group", None)
-        first_topk = int(getattr(ep_layers[0], "top_k", 0) or 0)
-        if first_group is None or first_topk <= 0:
-            return
-        device = input_ids.device if input_ids.is_cuda else torch.device("cuda", torch.cuda.current_device())
-        capacity_scope.prefetch_async(
-            first_group,
-            id(first_group),
-            first_topk,
-            int(input_ids.numel()),
-            device,
-            generation=capacity_scope.generation + 1,
-        )
 
     def _register_fsdp2_post_step_prefetch_hook(self) -> None:
         """Prefetch FSDP2 root + forward-prefetch chain right after FSDP2 AdamW chunks (overlapping EP expert AdamW)
@@ -987,7 +963,7 @@ class DistributedTrainerMixin(
             self._overlapped_prefetch_last_step = int(getattr(self.state, "global_step", -1))
             prefetch_fsdp2_root_for_next_step(
                 self._top_level_model(),
-                max_hops=env_non_negative_int("HALO_FSDP_OVERLAPPED_PREFETCH_HOPS", 3),
+                max_hops=_FSDP_OVERLAPPED_PREFETCH_HOPS,
             )
 
         def _post_step_prefetch(_optimizer, _args, _kwargs) -> None:
@@ -1001,7 +977,7 @@ class DistributedTrainerMixin(
         if (
             hasattr(inner_opt, "set_post_fsdp_step_hook")
             and self._ep_config is not None
-            and env_flag("HALO_FSDP_OVERLAP_PREFETCH_WITH_ADAMW", True)
+            and _FSDP_OVERLAP_PREFETCH_WITH_ADAMW
         ):
             inner_opt.set_post_fsdp_step_hook(_overlapped_prefetch)
         self.optimizer.register_step_post_hook(_post_step_prefetch)
@@ -1011,7 +987,7 @@ class DistributedTrainerMixin(
         """Pause unsynchronized cyclic GC on multi-rank CUDA steps so random ranks do not trigger 200ms STW pauses
         mid-backward while peer ranks spin at DeepEP/NCCL barriers. Re-enabled cleanly in ``_finalize_training``."""
         if not (
-            env_flag("HALO_SYNC_PYTHON_GC", True)
+            _SYNC_PYTHON_GC_ENABLED
             and torch.cuda.is_available()
             and dist.is_initialized()
             and dist.get_world_size() > 1
@@ -1027,7 +1003,7 @@ class DistributedTrainerMixin(
                 self._gc_paused_for_training = True
                 self._gc_last_sync_step = step
             return
-        interval = env_positive_int("HALO_SYNC_PYTHON_GC_INTERVAL", 50)
+        interval = _SYNC_PYTHON_GC_INTERVAL
         if step > getattr(self, "_gc_last_sync_step", 0) and step % interval == 0:
             gc.collect(1)
             self._gc_last_sync_step = step
@@ -1046,10 +1022,8 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
-        self._prefetch_ep_capacity_scope(inputs)
         try:
-            with deferred_expert_wgrad_scope():
-                loss = super().training_step(model, inputs, num_items_in_batch)
+            loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
@@ -1121,7 +1095,7 @@ class DistributedTrainerMixin(
         """Short-circuit redundant per-microbatch ``model.train(True)`` recursive module-tree walks when the model is
         already cleanly in training mode. Any ``model.eval()`` / ``model.train(False)`` or external mutation of
         ``model.training`` clears the flag so the next ``model.train(True)`` performs a full walk."""
-        if not env_flag("HALO_FAST_MODEL_TRAIN", True):
+        if not _FAST_MODEL_TRAIN_ENABLED:
             return
         model = self.model
         if model is None or getattr(model, "_halo_fast_model_train_installed", False):
@@ -1142,7 +1116,7 @@ class DistributedTrainerMixin(
     def _install_fast_zero_grad(self) -> None:
         """Cache flat parameter access so per-step ``model.zero_grad()`` avoids recursively walking thousands of
         ``nn.Module`` dicts in Python. Uses live module ``_parameters`` dicts when FSDP2 may swap parameter objects."""
-        if not env_flag("HALO_FAST_ZERO_GRAD", True):
+        if not _FAST_ZERO_GRAD_ENABLED:
             return
         model = self.model
         if model is None or getattr(model, "_halo_fast_zero_grad_installed", False):

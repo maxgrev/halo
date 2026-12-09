@@ -12,10 +12,10 @@ import weakref
 import torch
 import torch.distributed as dist
 from accelerate.optimizer import AcceleratedOptimizer
+from transformers import trainer as _hf_trainer
 
 from halo.configs.script_arguments import DEFAULT_MAX_CONSECUTIVE_NONFINITE_STEPS
 from halo.distributed.fsdp import _get_world_gloo_group, reshard_fsdp2_modules
-from halo.env import env_flag
 from halo.log import KEY_PREVIEW_COUNT
 from halo.optimizers.step_skip import DeviceStepSkipMixin
 from halo.runtime.consensus import reject_across_ranks
@@ -134,21 +134,15 @@ class NonFiniteStepGuardMixin:
             self._verdict_norm = torch.empty((), dtype=torch.float32, pin_memory=norm.is_cuda)
             self._verdict_copied = torch.cuda.Event() if norm.is_cuda else None
         self._verdict_norm.copy_(norm, non_blocking=True)
-        if (
-            env_flag("HALO_ASYNC_TR_LOSS_LOG", True)
-            and hasattr(self, "_tr_loss")
-            and isinstance(self._tr_loss, torch.Tensor)
-            and self._tr_loss.ndim == 0
-        ):
+        if hasattr(self, "_tr_loss") and isinstance(self._tr_loss, torch.Tensor) and self._tr_loss.ndim == 0:
             if self._verdict_tr_loss is None:
                 self._verdict_tr_loss = torch.empty((), dtype=torch.float32, pin_memory=norm.is_cuda)
             self._verdict_tr_loss.copy_(self._tr_loss.detach().float(), non_blocking=True)
-        if env_flag("HALO_ASYNC_TR_LOSS_LOG", True):
-            loss_metrics = getattr(self, "_loss_metrics", None)
-            if isinstance(loss_metrics, dict):
-                train_metrics = loss_metrics.get("train")
-                if train_metrics is not None and hasattr(train_metrics, "stage_to_pinned_cpu"):
-                    train_metrics.stage_to_pinned_cpu()
+        loss_metrics = getattr(self, "_loss_metrics", None)
+        if isinstance(loss_metrics, dict):
+            train_metrics = loss_metrics.get("train")
+            if train_metrics is not None and hasattr(train_metrics, "stage_to_pinned_cpu"):
+                train_metrics.stage_to_pinned_cpu()
         if self._verdict_copied is not None:
             self._verdict_copied.record(torch.cuda.current_stream(norm.device))
         return torch.isfinite(norm).logical_not_()
@@ -250,8 +244,7 @@ class NonFiniteStepGuardMixin:
         self._window_loss_scale = window / applied if applied else math.nan
         self._fast_log_tr_loss_override = None
         if (
-            env_flag("HALO_ASYNC_TR_LOSS_LOG", True)
-            and control.should_log
+            control.should_log
             and not control.should_evaluate
             and not control.should_save
             and getattr(self, "_pp_runner", None) is None
@@ -280,11 +273,7 @@ class NonFiniteStepGuardMixin:
                 elif "grad_norm" in kwargs and isinstance(kwargs["grad_norm"], torch.Tensor):
                     kwargs = dict(kwargs)
                     kwargs["grad_norm"] = float(self._verdict_norm_val)
-            try:
-                import transformers.trainer as _hf_trainer  # noqa: PLC0415
-            except Exception:
-                _hf_trainer = None
-            if _hf_trainer is not None and hasattr(_hf_trainer, "nested_gather"):
+            if hasattr(_hf_trainer, "nested_gather"):
                 orig_nested_gather = _hf_trainer.nested_gather
                 _target_loss, _mean_val = self._fast_log_tr_loss_override
 

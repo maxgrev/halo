@@ -17,8 +17,6 @@ import torch.distributed as dist
 
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.expert_parallel.deepep.capacity import (
-    DEEPEP_V1_CONFIG_RANKS,
-    DEEPEP_V1_MAX_NVL_PEERS,
     arena_capacity,
     capacity_scope,
     ep_dispatch_capacity,
@@ -34,20 +32,9 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
-from halo.env import env_flag, env_non_negative_int
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
-
-try:
-    import triton
-    import triton.language as tl
-
-    _HAS_TRITON = True
-except ImportError:  # pragma: no cover — CPU-only environments without Triton
-    triton = None  # type: ignore[assignment]
-    tl = None  # type: ignore[assignment]
-    _HAS_TRITON = False
 
 if TYPE_CHECKING:
     from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
@@ -59,44 +46,6 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
-_DEEPEP_PAD_BYPASS_HITS = 0
-
-
-def get_deepep_pad_bypass_hits() -> int:
-    """Return the count of zero-copy DeepEP ``_pad`` bypass hits."""
-    return _DEEPEP_PAD_BYPASS_HITS
-
-
-def reset_deepep_pad_bypass_hits() -> None:
-    """Reset the zero-copy DeepEP ``_pad`` bypass hit counter."""
-    global _DEEPEP_PAD_BYPASS_HITS
-    _DEEPEP_PAD_BYPASS_HITS = 0
-
-
-if _HAS_TRITON:
-
-    @triton.jit(do_not_specialize=["n_rows", "stride_row"])
-    def _pad_rows_to_width_kernel(
-        src_ptr,
-        dst_ptr,
-        n_rows,
-        stride_row,
-        HIDDEN: tl.constexpr,
-        PADDED_HIDDEN: tl.constexpr,
-        BLOCK_H: tl.constexpr,
-    ):
-        """Copy row-strided ``[n_rows, HIDDEN]`` into contiguous zero-padded ``[n_rows, PADDED_HIDDEN]`` in one pass."""
-        row = tl.program_id(0).to(tl.int64)
-        if row >= n_rows:
-            return
-        src_row = src_ptr + row * stride_row
-        dst_row = dst_ptr + row * PADDED_HIDDEN
-        for col_start in tl.static_range(0, PADDED_HIDDEN, BLOCK_H):
-            cols = col_start + tl.arange(0, BLOCK_H)
-            vals = tl.load(src_row + cols, mask=cols < HIDDEN, other=0.0)
-            tl.store(dst_row + cols, vals, mask=cols < PADDED_HIDDEN)
-else:
-    _pad_rows_to_width_kernel = None
 
 
 @lru_cache(maxsize=1)
@@ -279,14 +228,9 @@ def _configure_deepep_env(spans_domains: bool) -> None:
 class DeepEPBackend(ABC):
     """A dispatcher's transport: its claim on an arena and the four dispatch/combine ops."""
 
-    _is_legacy_v1: bool = False
-    _allow_sync_free_counts: bool = False
-    supports_async_overlap: bool = False
-
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
         self._arena: _Arena | None = None
-        self.accepts_row_strided: bool = False
 
     @property
     def buffer(self):
@@ -331,7 +275,6 @@ class _ElasticBackend(DeepEPBackend):
         self._resolved_num_sms = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
-        self.accepts_row_strided = self._needs_pad
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
@@ -367,7 +310,7 @@ class _ElasticBackend(DeepEPBackend):
         """The arena capacity this forward needs: the first MoE layer all-reduces it, the rest reuse it."""
         d = self._d
         gid = id(d.dispatch_group)
-        cached = capacity_scope.lookup(gid, num_topk, expected_local_tokens=num_tokens) if EP_CAPACITY_DEDUP else None
+        cached = capacity_scope.lookup(gid, num_topk) if EP_CAPACITY_DEDUP else None
         if cached is not None:
             # Judged against the group capacity, as per-layer counts are data-dependent per rank: the rank
             # that outgrows it raises while its peers wait in the dispatch for HALO_DEEPEP_GPU_TIMEOUT_SECONDS.
@@ -380,7 +323,7 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        cap = torch.empty((1,), device="cuda", dtype=torch.int64).fill_(int(num_tokens))
+        cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
         dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
         needed = ep_dispatch_capacity(int(cap.item()))
         if EP_CAPACITY_DEDUP:
@@ -391,7 +334,7 @@ class _ElasticBackend(DeepEPBackend):
         if DEEPEP_NUM_SMS:
             return DEEPEP_NUM_SMS
         try:
-            theoretical = self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
+            return self.buffer.get_theoretical_num_sms(self._d.num_experts, num_topk)
         except ZeroDivisionError:
             # Seen on some cross-NVLink-domain Blackwell topologies.
             logger.warning(
@@ -399,16 +342,6 @@ class _ElasticBackend(DeepEPBackend):
                 f"falling back to num_sms={DEEPEP_DEFAULT_INTERNODE_NUM_SMS} (override with HALO_DEEPEP_NUM_SMS)."
             )
             return DEEPEP_DEFAULT_INTERNODE_NUM_SMS
-        if (
-            not self._d.spans_domains
-            and self._padded_hidden >= 2048
-            and torch.cuda.is_available()
-            and torch.cuda.get_device_capability() == (9, 0)
-            and env_flag("HALO_DEEPEP_HOPPER_WIDE_SMS", True)
-        ):
-            wide_sms = env_non_negative_int("HALO_DEEPEP_HOPPER_WIDE_SMS_COUNT", 48)
-            return max(theoretical, wide_sms)
-        return theoretical
 
     def _log_built(self, capacity: int, deterministic: bool) -> None:
         d = self._d
@@ -463,46 +396,8 @@ class _ElasticBackend(DeepEPBackend):
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
         if not self._needs_pad:
             return t
-        if (
-            getattr(t, "_halo_wire_padded_cols", 0) == self._padded_hidden
-            and t.ndim == 2
-            and t.shape[1] == self._d.hidden_dim
-            and t.stride(0) == self._padded_hidden
-            and t.stride(1) == 1
-            and t.shape[0] > 0
-            and (t.storage_offset() + t.shape[0] * self._padded_hidden) * t.element_size()
-            <= t.untyped_storage().nbytes()
-            and env_flag("HALO_MOE_FUSED_WIRE_PAD", True)
-        ):
-            global _DEEPEP_PAD_BYPASS_HITS
-            _DEEPEP_PAD_BYPASS_HITS += 1
-            return t.as_strided((t.shape[0], self._padded_hidden), (self._padded_hidden, 1))
-        if t.ndim == 2 and t.shape[0] == 0:
-            return t.new_empty((0, self._padded_hidden))
         hidden = self._d.hidden_dim
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
-        if (
-            _HAS_TRITON
-            and t.is_cuda
-            and t.ndim == 2
-            and t.stride(-1) == 1
-            and t.shape[0] > 0
-            and t.is_floating_point()
-        ):
-            n_rows = t.shape[0]
-            block_h = triton.next_power_of_2(self._padded_hidden) if self._padded_hidden <= 4096 else 1024
-            num_warps = 8 if block_h >= 2048 else 4
-            _pad_rows_to_width_kernel[(n_rows,)](
-                t,
-                out,
-                n_rows,
-                t.stride(0),
-                HIDDEN=hidden,
-                PADDED_HIDDEN=self._padded_hidden,
-                BLOCK_H=block_h,
-                num_warps=num_warps,
-            )
-            return out
         out[..., :hidden].copy_(t)
         out[..., hidden:].zero_()
         return out
@@ -518,14 +413,10 @@ class _LegacyBackend(DeepEPBackend):
     """DeepEP V1 ``Buffer`` (CUDA IPC over NVLink), intranode only: a token-count-independent chunked
     pipeline with no NVLink spin barrier, built once, no hidden padding."""
 
-    _is_legacy_v1: bool = True
-    supports_async_overlap: bool = True
     _arena: _LegacyArena | None
 
     def __init__(self, dispatcher: DeepEPDispatcher):
         super().__init__(dispatcher)
-        self._enable_async_worst_tokens: bool = False
-        self.resolved_num_sms: int | None = None
         if DEEPEP_NUM_QPS:
             warn_once(
                 logger,
@@ -558,7 +449,6 @@ class _LegacyBackend(DeepEPBackend):
         hidden_bytes = d.hidden_dim * 2
         num_nvl_bytes = 0
         buffer_cls = deep_ep().Buffer
-        resolved_sms = 0
         if DEEPEP_NUM_SMS:
             # V1 carries the SM count in its per-rank-count Config tables, so the pin lands before they
             # are read; DeepEP asserts an even count, surfaced here as a config error.
@@ -567,69 +457,22 @@ class _LegacyBackend(DeepEPBackend):
                     f"HALO_DEEPEP_NUM_SMS={DEEPEP_NUM_SMS} must be even on ep_buffer_backend='legacy' "
                     f"(DeepEP V1 splits SMs into send/recv channel pairs)."
                 )
-            resolved_sms = DEEPEP_NUM_SMS
-            buffer_cls.set_num_sms(resolved_sms)
-        elif torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0):
-            hopper_sms = env_non_negative_int("HALO_DEEPEP_HOPPER_LEGACY_SMS", 64)
-            if hopper_sms > 0 and hasattr(buffer_cls, "set_num_sms"):
-                resolved_sms = max(2, hopper_sms - (hopper_sms % 2))
-                buffer_cls.set_num_sms(resolved_sms)
-        self.resolved_num_sms = resolved_sms
+            buffer_cls.set_num_sms(DEEPEP_NUM_SMS)
         for cfg in (buffer_cls.get_dispatch_config(d.ep_size), buffer_cls.get_combine_config(d.ep_size)):
             num_nvl_bytes = max(num_nvl_bytes, cfg.get_nvl_buffer_size_hint(hidden_bytes, d.ep_size))
         # The byte size is the whole shape: it already folds in hidden, ep_size and the SM pin.
         self._arena = _LegacyArena.acquire(d.dispatch_group, num_nvl_bytes)
         if self._arena.ensure():
-            sms_info = f", num_sms={resolved_sms}" if resolved_sms else ""
             logger.info(
                 f"DeepEP legacy Buffer (intranode CUDA-IPC, shared by every MoE layer): "
-                f"ep_size={d.ep_size}, hidden={d.hidden_dim}{sms_info}, num_nvl_bytes={num_nvl_bytes:,} "
+                f"ep_size={d.ep_size}, hidden={d.hidden_dim}, num_nvl_bytes={num_nvl_bytes:,} "
                 f"(token-count-independent buffer)"
             )
-
-    def _resolve_async_worst_tokens(self, num_tokens: int, num_topk: int, device: torch.device) -> int:
-        """Return ``ep_size * max_tokens_per_rank`` for zero-CPU-sync intranode dispatch at small batches, else 0."""
-        if not (
-            self._enable_async_worst_tokens
-            and env_flag("HALO_DEEPEP_LEGACY_ASYNC_WORST_TOKENS", True)
-            and self._d.ep_size > 1
-            and capacity_scope.open_forwards > 0
-            and EP_CAPACITY_DEDUP
-        ):
-            return 0
-        max_allowed = env_non_negative_int("HALO_DEEPEP_LEGACY_ASYNC_MAX_TOKENS", 4096)
-        if max_allowed <= 0:
-            return 0
-        gid = id(self._d.dispatch_group)
-        max_per_rank = capacity_scope.lookup(gid, num_topk, expected_local_tokens=num_tokens)
-        if max_per_rank is None:
-            cap = torch.empty((1,), device=device, dtype=torch.int64).fill_(int(num_tokens))
-            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=self._d.dispatch_group)
-            max_per_rank = ep_dispatch_capacity(int(cap.item()))
-            capacity_scope.store(self._d.dispatch_group, gid, num_topk, max_per_rank)
-        if 0 < max_per_rank <= max_allowed:
-            return int(self._d.ep_size * max_per_rank)
-        return 0
 
     def dispatch_forward(self, x, topk_idx, topk_weights):
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )
-        num_worst_tokens = self._resolve_async_worst_tokens(x.shape[0], topk_idx.shape[1], x.device)
-        if num_worst_tokens > 0:
-            recv_x, recv_topk_idx, recv_topk_weights, _recv_counts, handle, _ = self.buffer.dispatch(
-                x,
-                topk_idx=topk_idx,
-                topk_weights=topk_weights,
-                num_tokens_per_rank=n_per_rank,
-                num_tokens_per_rdma_rank=n_per_rdma,
-                is_token_in_rank=is_in_rank,
-                num_tokens_per_expert=n_per_expert,
-                num_worst_tokens=num_worst_tokens,
-            )
-            self._allow_sync_free_counts = True
-            return recv_x, recv_topk_idx, recv_topk_weights, handle, None
-        self._allow_sync_free_counts = False
         recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, _ = self.buffer.dispatch(
             x,
             topk_idx=topk_idx,
@@ -640,62 +483,6 @@ class _LegacyBackend(DeepEPBackend):
             num_tokens_per_expert=n_per_expert,
         )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
-
-    def dispatch_forward_async(self, x, topk_idx, topk_weights):
-        """Launch DeepEP dispatch on DeepEP's comm_stream with ``async_finish=True``.
-
-        When ``num_worst_tokens > 0`` (small-batch zero-CPU-sync fixed-capacity mode), returns
-        ``(recv_x, recv_topk_idx, recv_topk_weights, handle, None, event)``.
-        When ``num_worst_tokens == 0`` (large-batch exact-allocation mode, e.g. ``49k`` tokens) and
-        ``HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH`` is enabled (default ``True``), still launches the data transfer
-        asynchronously with ``previous_event`` and ``async_finish=True`` and returns
-        ``(recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts), event)`` so Window F1 overlaps
-        ``SharedMLP up+relu2`` behind the NVLink dispatch with zero worst-case HBM overhead."""
-        n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
-            topk_idx, self._d.num_experts
-        )
-        num_worst_tokens = self._resolve_async_worst_tokens(x.shape[0], topk_idx.shape[1], x.device)
-        if num_worst_tokens > 0:
-            prev_event = deep_ep().Buffer.capture()
-            recv_x, recv_topk_idx, recv_topk_weights, _recv_counts, handle, event = self.buffer.dispatch(
-                x,
-                topk_idx=topk_idx,
-                topk_weights=topk_weights,
-                num_tokens_per_rank=n_per_rank,
-                num_tokens_per_rdma_rank=n_per_rdma,
-                is_token_in_rank=is_in_rank,
-                num_tokens_per_expert=n_per_expert,
-                num_worst_tokens=num_worst_tokens,
-                previous_event=prev_event,
-                async_finish=True,
-            )
-            self._allow_sync_free_counts = True
-            return recv_x, recv_topk_idx, recv_topk_weights, handle, None, event
-        self._allow_sync_free_counts = False
-        if env_flag("HALO_DEEPEP_LEGACY_ASYNC_LARGE_DISPATCH", False):
-            prev_event = deep_ep().Buffer.capture()
-            recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, event = self.buffer.dispatch(
-                x,
-                topk_idx=topk_idx,
-                topk_weights=topk_weights,
-                num_tokens_per_rank=n_per_rank,
-                num_tokens_per_rdma_rank=n_per_rdma,
-                is_token_in_rank=is_in_rank,
-                num_tokens_per_expert=n_per_expert,
-                previous_event=prev_event,
-                async_finish=True,
-            )
-            return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts), event
-        recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, _ = self.buffer.dispatch(
-            x,
-            topk_idx=topk_idx,
-            topk_weights=topk_weights,
-            num_tokens_per_rank=n_per_rank,
-            num_tokens_per_rdma_rank=n_per_rdma,
-            is_token_in_rank=is_in_rank,
-            num_tokens_per_expert=n_per_expert,
-        )
-        return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts), None
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
@@ -709,73 +496,12 @@ class _LegacyBackend(DeepEPBackend):
         grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
         return grad_x
 
-    def combine_forward_async(self, x, topk_weights, handle):
-        """Launch DeepEP combine on DeepEP's comm_stream first and return ``(combined_x, EventOverlap)`` so the caller
-        can overlap compute (e.g. SharedMLP) on the current stream's remaining SMs before waiting."""
-        prev_event = deep_ep().Buffer.capture()
-        combined_x, _, event = self.buffer.combine(
-            x,
-            handle=handle,
-            topk_weights=topk_weights,
-            previous_event=prev_event,
-            async_finish=True,
-        )
-        return combined_x, event
-
-    def combine_backward_async(self, grad_combined_x, handle):
-        """Launch DeepEP combine-backward (dispatch) on DeepEP's comm_stream first and return ``(grad_x, EventOverlap)``."""
-        prev_event = deep_ep().Buffer.capture()
-        grad_x, _, _, _, _, event = self.buffer.dispatch(
-            grad_combined_x,
-            handle=handle,
-            previous_event=prev_event,
-            async_finish=True,
-        )
-        return grad_x, event
-
-    def dispatch_backward_async(self, grad_recv_x, grad_recv_topk_weights, handle):
-        """Launch DeepEP dispatch-backward (combine) on DeepEP's comm_stream first and return ``(grad_x, grad_w, EventOverlap)``."""
-        prev_event = deep_ep().Buffer.capture()
-        grad_x, grad_w, event = self.buffer.combine(
-            grad_recv_x,
-            handle=handle,
-            topk_weights=grad_recv_topk_weights,
-            previous_event=prev_event,
-            async_finish=True,
-        )
-        return grad_x, grad_w, event
-
-
-def _can_auto_select_hopper_legacy(dispatcher: DeepEPDispatcher) -> bool:
-    """True when Hopper intranode NVLink can safely auto-select the faster V1 CUDA-IPC ``Buffer``."""
-    if (
-        not env_flag("HALO_DEEPEP_HOPPER_LEGACY_V1", True)
-        or dispatcher.spans_domains
-        or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability() != (9, 0)
-        or dispatcher.ep_size not in DEEPEP_V1_CONFIG_RANKS
-        or dispatcher.ep_size > min(DEEPEP_V1_MAX_NVL_PEERS, get_local_world_size())
-    ):
-        return False
-    try:
-        return getattr(deep_ep(), "Buffer", None) is not None
-    except (ImportError, OSError):
-        return False
-
 
 def build_ep_backend(dispatcher: DeepEPDispatcher, backend: str) -> DeepEPBackend:
     """A legacy one is checked against the dispatch group first, the backstop for a hand-built ``EPConfig``."""
     if backend not in get_args(EPBufferBackend):
         expected = ", ".join(repr(name) for name in sorted(get_args(EPBufferBackend)))
         raise ValueError(f"Unknown ep_buffer_backend={backend!r}; expected one of {expected}.")
-    if backend == "auto" and _can_auto_select_hopper_legacy(dispatcher):
-        if is_global_main_process():
-            logger.info(
-                f"DeepEP auto-selected legacy V1 CUDA-IPC backend on Hopper intranode "
-                f"(ep_size={dispatcher.ep_size}, hidden={dispatcher.hidden_dim}; "
-                f"set HALO_DEEPEP_HOPPER_LEGACY_V1=0 or ep_buffer_backend='elastic' to force V2)"
-            )
-        return _LegacyBackend(dispatcher)
     if backend != "legacy":
         return _ElasticBackend(dispatcher)
     reject_legacy_backend_topology(

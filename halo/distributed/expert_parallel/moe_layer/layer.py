@@ -32,15 +32,6 @@ logger = logging.getLogger(__name__)
 _SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
-_NULL_CONTEXT = contextlib.nullcontext()
-
-
-def _profile_span(name: str) -> contextlib.AbstractContextManager:
-    """Emit a ``torch.profiler.record_function`` span only when the profiler is active."""
-    if torch.autograd._profiler_enabled():
-        return torch.profiler.record_function(name)
-    return _NULL_CONTEXT
-
 
 class EPMoELayerBase(
     EPExpertComputeMixin,
@@ -338,19 +329,17 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
-        perf = _profile_span if self._perf is torch.profiler.record_function else self._perf
-
-        with perf("ep.dispatch"):
+        with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
                 flat, experts, weights, owner=self
             )
 
-        with perf("ep.expert_compute"):
+        with self._perf("ep.expert_compute"):
             output = self._compute_experts(
                 recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
             )
 
-        with perf("ep.combine"):
+        with self._perf("ep.combine"):
             combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
 
         if self.expert_tp_size > 1:

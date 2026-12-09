@@ -63,8 +63,6 @@ def test_prefetch_fsdp2_root_for_next_step_max_hops_walks_full_chain_and_skips_v
         group._all_gather_result = object()
 
     monkeypatch.setattr(fsdp_mod.FSDPParamGroup, "_prefetch_unshard", staticmethod(_fake_prefetch))
-    monkeypatch.delenv("HALO_FSDP_POST_STEP_PREFETCH", raising=False)
-    monkeypatch.delenv("HALO_FSDP_POST_STEP_PREFETCH_HOPS", raising=False)
 
     def _idle_group(name: str):
         return SimpleNamespace(
@@ -205,7 +203,7 @@ def test_apply_fsdp2_per_layer_isolates_vision_tower_and_keeps_root_prefetch_cle
 
     fake_mesh = SimpleNamespace(device_type="cuda", size=lambda: 8, ndim=1)
     model = _MiniMuse()
-    monkeypatch.delenv("HALO_FSDP_ISOLATE_VISION_TOWER", raising=False)
+    monkeypatch.delenv("HALO_MUSE_GLIMMER_OFFLOAD_FROZEN_VISION", raising=False)
 
     apply_fsdp2_per_layer(
         model,
@@ -237,10 +235,10 @@ def test_apply_fsdp2_per_layer_isolates_vision_tower_and_keeps_root_prefetch_cle
     assert model.model in agreed_modules
     assert model in agreed_modules
 
-    # HALO_FSDP_ISOLATE_VISION_TOWER=0 disables isolation cleanly.
+    # HALO_MUSE_GLIMMER_OFFLOAD_FROZEN_VISION=0 disables isolation cleanly.
     sharded_calls.clear()
     agreed_modules.clear()
-    monkeypatch.setenv("HALO_FSDP_ISOLATE_VISION_TOWER", "0")
+    monkeypatch.setenv("HALO_MUSE_GLIMMER_OFFLOAD_FROZEN_VISION", "0")
     model2 = _MiniMuse()
     apply_fsdp2_per_layer(
         model2,
@@ -254,10 +252,10 @@ def test_apply_fsdp2_per_layer_isolates_vision_tower_and_keeps_root_prefetch_cle
     assert model2.model.multi_modal_projector not in sharded_calls
 
 
-def test_distributed_trainer_wires_overlapped_fsdp2_prefetch_and_eplb_save_restore(monkeypatch):
+def test_distributed_trainer_wires_overlapped_fsdp2_prefetch_and_cache_clear(monkeypatch):
     """``DistributedTrainer._register_fsdp2_post_step_prefetch_hook`` wires ``set_post_fsdp_step_hook`` with
-    ``HALO_FSDP_OVERLAPPED_PREFETCH_HOPS`` (default 16) when EP is active, keeps the post-step fallback, enforces
-    step/eval/save guards, and ``save_model`` restores EPLB canonical logical expert order."""
+    ``_FSDP_OVERLAPPED_PREFETCH_HOPS`` (default 3) when EP is active, keeps the post-step fallback, enforces
+    step/eval/save guards, and ``save_model`` invalidates the cached top-level model references."""
     prefetch_calls: list[tuple[object, int | None]] = []
     monkeypatch.setattr(
         trainer_mod,
@@ -265,8 +263,6 @@ def test_distributed_trainer_wires_overlapped_fsdp2_prefetch_and_eplb_save_resto
         lambda model, max_hops=None: prefetch_calls.append((model, max_hops)) or 1,
     )
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.delenv("HALO_FSDP_OVERLAP_PREFETCH_WITH_ADAMW", raising=False)
-    monkeypatch.delenv("HALO_FSDP_OVERLAPPED_PREFETCH_HOPS", raising=False)
 
     class _FakeOpt:
         def __init__(self):
@@ -344,31 +340,30 @@ def test_distributed_trainer_wires_overlapped_fsdp2_prefetch_and_eplb_save_resto
     assert t_dense.optimizer.overlapped_hook is None
     assert len(t_dense.optimizer.post_hooks) == 1
 
-    # 3. Kill-switch HALO_FSDP_OVERLAP_PREFETCH_WITH_ADAMW=0 -> skips overlapped hook.
-    monkeypatch.setenv("HALO_FSDP_OVERLAP_PREFETCH_WITH_ADAMW", "0")
+    # 3. Module flag _FSDP_OVERLAP_PREFETCH_WITH_ADAMW=False -> skips overlapped hook.
+    monkeypatch.setattr(trainer_mod, "_FSDP_OVERLAP_PREFETCH_WITH_ADAMW", False)
     t_off = _make_trainer(ep_config=SimpleNamespace(ep_size=8))
     t_off._register_fsdp2_post_step_prefetch_hook()
     assert t_off.optimizer.overlapped_hook is None
     assert len(t_off.optimizer.post_hooks) == 1
 
-    # 4. save_model invokes restore_eplb_logical_order when _ep_config is active.
-    from halo.distributed.expert_parallel import eplb as eplb_mod  # noqa: PLC0415
-    from halo.trainers.loop.checkpointing import CheckpointingMixin  # noqa: PLC0415
+    # 4. CheckpointingMixin.save_model invalidates _cached_top_level_src / _cached_top_level_dst.
+    from halo.trainers.loop import checkpointing as ckpt_mod  # noqa: PLC0415
 
-    restored_calls: list[tuple[object, object]] = []
+    monkeypatch.setattr(ckpt_mod, "reshard_fsdp2_modules", lambda _m: None)
+    monkeypatch.setattr(ckpt_mod, "fs_aware_makedirs", lambda _d: None)
+    monkeypatch.setattr(ckpt_mod, "restore_config_fields", lambda _f: None)
+    monkeypatch.setattr(ckpt_mod, "save_balancing_biases", lambda *_a, **_kw: None)
     saved_calls: list[tuple[str | None, bool]] = []
-    monkeypatch.setattr(
-        eplb_mod,
-        "restore_eplb_logical_order",
-        lambda model, opt=None: restored_calls.append((model, opt)) or 0,
-    )
-    monkeypatch.setattr(
-        CheckpointingMixin,
-        "save_model",
-        lambda self, output_dir=None, _internal_call=False: saved_calls.append((output_dir, _internal_call)),
-    )
+    t_ep.parallelism_config.is_pp_mode = False
+    t_ep._cached_top_level_src = object()
+    t_ep._cached_top_level_dst = object()
+    t_ep._checkpoint_context = lambda: SimpleNamespace(tokenizer=None)
+    t_ep._write_model_payload = lambda _ctx, out, internal: saved_calls.append((out, internal))
+    t_ep._mark_model_save_collectives_done = lambda: None
     t_ep.save_model("/tmp/fake-ckpt", _internal_call=True)
-    assert restored_calls == [(t_ep.model, t_ep.optimizer)]
+    assert t_ep._cached_top_level_src is None
+    assert t_ep._cached_top_level_dst is None
     assert saved_calls == [("/tmp/fake-ckpt", True)]
 
 
@@ -476,7 +471,7 @@ def test_fsdp2_budgeted_gc_overhead_and_muse_glimmer_30b_reserve_arithmetic(monk
     assert k_full_16k_30 == 0
     assert 8 <= k_mlp_16k_30 <= 22
 
-    # 3. _make_dense_budget_checkpoint_func uses HALO_DENSE_GC_FSDP_RESERVE_GIB (default >=14.0) ONLY when is_fsdp=True.
+    # 3. _make_dense_budget_checkpoint_func enforces >=14.0 GiB reserve floor ONLY when is_fsdp=True.
     observed_reserves: list[float] = []
 
     def _recording_budget(*args, **kwargs):
@@ -487,7 +482,6 @@ def test_fsdp2_budgeted_gc_overhead_and_muse_glimmer_30b_reserve_arithmetic(monk
     monkeypatch.setattr(gc_mod, "_is_direct_eligible_tensor", lambda _t: True)
     monkeypatch.setattr(gc_mod, "_device_total_vram_bytes", lambda _d: total_vram)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: int(35.0 * gib))
-    monkeypatch.delenv("HALO_DENSE_GC_FSDP_RESERVE_GIB", raising=False)
 
     layer = nn.Linear(8, 8)
     hs = torch.randn(1, 4, 8, requires_grad=True)
@@ -502,7 +496,7 @@ def test_fsdp2_budgeted_gc_overhead_and_muse_glimmer_30b_reserve_arithmetic(monk
     fn_1gpu(lambda x: x, hs)
     assert observed_reserves[-1] == 13.0
 
-    # FSDP2 (is_fsdp=True, state.reserve_gib=12.0): floors to 14.0 by default, honors env override.
+    # FSDP2 (is_fsdp=True, state.reserve_gib=12.0): floors to 14.0, and preserves explicit higher reserve (22.5).
     state_fsdp = _DenseBudgetState([layer], reserve_gib=12.0)
     state_fsdp.is_fsdp = True
     state_fsdp.fsdp_checked_after_wrap = True
@@ -512,8 +506,13 @@ def test_fsdp2_budgeted_gc_overhead_and_muse_glimmer_30b_reserve_arithmetic(monk
     fn_fsdp(lambda x: x, hs)
     assert observed_reserves[-1] == 14.0
 
-    monkeypatch.setenv("HALO_DENSE_GC_FSDP_RESERVE_GIB", "22.5")
-    fn_fsdp(lambda x: x, hs)
+    state_fsdp_high = _DenseBudgetState([layer], reserve_gib=22.5)
+    state_fsdp_high.is_fsdp = True
+    state_fsdp_high.fsdp_checked_after_wrap = True
+    fn_fsdp_high = _make_dense_budget_checkpoint_func(
+        lambda f, *a, **kw: f(*a, **kw), layer=layer, layer_idx=0, state=state_fsdp_high
+    )
+    fn_fsdp_high(lambda x: x, hs)
     assert observed_reserves[-1] == 22.5
 
 

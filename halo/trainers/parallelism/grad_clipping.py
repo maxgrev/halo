@@ -79,33 +79,6 @@ def scale_shards_to_max_norm_(
         torch._foreach_mul_(shards, clip_coefficient(max_norm, total_norm))
 
 
-def _deferred_expert_divide_divisor(trainer) -> float | None:
-    """Return the active deferred expert divisor for the current optimizer step, or ``None``."""
-    marker = getattr(trainer, "_deferred_expert_divide", None)
-    state = getattr(trainer, "state", None)
-    if marker is not None and state is not None and marker[0] is state and marker[1] == state.global_step:
-        return marker[2]
-    return None
-
-
-def _materialize_deferred_expert_divide(trainer, params: list[nn.Parameter]) -> None:
-    """Apply a deferred expert divide in place and clear the optimizer's pending pre-scale before eager clipping."""
-    divisor = _deferred_expert_divide_divisor(trainer)
-    if divisor is None:
-        return
-    expert_ids = trainer._get_sharded_expert_param_ids()
-    inv_divisor = 1.0 / divisor
-    target_params = trainer._top_level_model().parameters() if hasattr(trainer, "_top_level_model") else params
-    for param in target_params:
-        if id(param) in expert_ids and param.grad is not None:
-            param.grad.mul_(inv_divisor)
-    optimizer = getattr(trainer, "optimizer", None)
-    optimizer = getattr(optimizer, "optimizer", optimizer)
-    if optimizer is not None and hasattr(optimizer, "clear_deferred_param_grad_scale"):
-        optimizer.clear_deferred_param_grad_scale()
-    trainer._deferred_expert_divide = None
-
-
 def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
     """For a stage whose every parameter is a DTensor, each sharded across exactly one stage's DP group, so the world
     sum of local squared norms is the global one."""
@@ -286,7 +259,6 @@ class GradientClippingMixin:
             if deferred is not None:
                 deferred.defer_grad_scale(clip_coefficient(float(max_norm), global_norm))
             else:
-                _materialize_deferred_expert_divide(self, params)
                 scale_shards_to_max_norm_(local_grad_shards(params), float(max_norm), global_norm)
             return global_norm
 
@@ -342,7 +314,9 @@ class GradientClippingMixin:
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
         buckets = self._bucket_grad_shards(params)
-        total_norm_sq: torch.Tensor | None = local_grad_norm_sq(buckets["other"], device=device) if buckets["other"] else None
+        total_norm_sq: torch.Tensor | None = (
+            local_grad_norm_sq(buckets["other"], device=device) if buckets["other"] else None
+        )
 
         if self._device_mesh is not None:
             mesh_sq = self._reduce_shard_norm_buckets(
@@ -364,8 +338,6 @@ class GradientClippingMixin:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             if ep_cfg.dispatch_ep_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
-            if (expert_divisor := _deferred_expert_divide_divisor(self)) is not None:
-                expert_norm_sq = expert_norm_sq * ((1.0 / expert_divisor) ** 2)
             total_norm_sq = expert_norm_sq if total_norm_sq is None else total_norm_sq + expert_norm_sq
 
         if total_norm_sq is None:

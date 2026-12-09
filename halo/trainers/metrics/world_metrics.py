@@ -9,7 +9,6 @@ from itertools import chain
 import torch
 import torch.distributed as dist
 
-from halo.env import env_flag
 from halo.runtime.collectives import collective_device
 from halo.runtime.ranks import is_multi_rank_run
 
@@ -341,9 +340,7 @@ def _world_states_prefolded(
     else:
         rank_fold, schema = _RankFold(records), _schema(records)
     if is_multi_rank_run() and not any(_pooled(kind) for _, kind in layout):
-        world = _reduce_over_layout(
-            rank_fold, schema, layout, group, key_mismatch_error, use_cpu_gloo=use_cpu_gloo
-        )
+        world = _reduce_over_layout(rank_fold, schema, layout, group, key_mismatch_error, use_cpu_gloo=use_cpu_gloo)
         if world is not None:
             return world, layout
     world, union = _reduce_over_gathered_schemas(
@@ -359,8 +356,6 @@ def _world_gloo_group() -> dist.ProcessGroup | None:
     """COLLECTIVE (world). Cached CPU Gloo group spanning the full world when the default group is NCCL, so
     world-level scalar sums do not synchronize or contend with CUDA compute/NCCL streams."""
     global _WORLD_GLOO_GROUP_CACHE
-    if not env_flag("HALO_GLOO_SCALAR_COLLECTIVES", True):
-        return None
     if not is_multi_rank_run():
         return None
     if dist.get_backend() != dist.Backend.NCCL:
@@ -415,7 +410,7 @@ class WorldMetrics:
 
     def stage_to_pinned_cpu(self) -> None:
         """Non-blocking pre-stage of folded CUDA metric scalars into pinned host memory before optimizer.step()."""
-        if not env_flag("HALO_ASYNC_TR_LOSS_LOG", True) or not self._records:
+        if not self._records:
             self._clear_staged()
             return
         if any(_pooled(kind) for kind, _ in self._records.values()):

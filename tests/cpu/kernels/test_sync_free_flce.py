@@ -336,15 +336,15 @@ def test_choose_slab_rows_fixed_cap_policy(monkeypatch):
     assert choose_slab_rows(8191, 131072, cuda_dev, elem_bytes=2) == (4096, 4096)
     # 49k straggler (>8192 rows) on >=120 GiB GPU -> 8192-row large slab (halves FP32 d_weight passes).
     assert choose_slab_rows(24576, 131072, cuda_dev, elem_bytes=2) == (8192, 8192)
-    monkeypatch.setenv("HALO_FLCE_LARGE_SLAB", "0")
+    monkeypatch.setattr(flce, "_FLCE_LARGE_SLAB_ENABLED", False)
     assert choose_slab_rows(24576, 131072, cuda_dev, elem_bytes=2) == (4096, 4096)
-    monkeypatch.delenv("HALO_FLCE_LARGE_SLAB", raising=False)
+    monkeypatch.setattr(flce, "_FLCE_LARGE_SLAB_ENABLED", True)
     # Large vocab 160k < V <= 220k on >= 120 GiB GPU -> 4096 cap (1.54 GiB slab); >220k or <120 GiB or flag off -> 2048.
     assert choose_slab_rows(4095, 201088, cuda_dev, elem_bytes=2) == (4095, 4096)
     assert choose_slab_rows(4095, 262144, cuda_dev, elem_bytes=2) == (2048, 2048)
-    monkeypatch.setenv("HALO_FLCE_LARGE_SLAB", "0")
+    monkeypatch.setattr(flce, "_FLCE_LARGE_SLAB_ENABLED", False)
     assert choose_slab_rows(4095, 201088, cuda_dev, elem_bytes=2) == (2048, 2048)
-    monkeypatch.delenv("HALO_FLCE_LARGE_SLAB", raising=False)
+    monkeypatch.setattr(flce, "_FLCE_LARGE_SLAB_ENABLED", True)
     monkeypatch.setattr(flce, "_device_total_vram_gib", lambda _dev: 80.0)
     assert choose_slab_rows(4095, 201088, cuda_dev, elem_bytes=2) == (2048, 2048)
     # Smaller GPU (< 75 GiB) -> 2048 cap.
@@ -401,7 +401,7 @@ def test_fused_causal_lm_loss_wiring_kill_switch(monkeypatch):
 
 
 def test_compaction_flag_cpu_fallback_and_counters(monkeypatch):
-    monkeypatch.delenv("HALO_FLCE_COMPACT_MASKED", raising=False)
+    monkeypatch.setattr(flce, "_FLCE_COMPACT_MASKED_ENABLED", True)
     monkeypatch.delenv("HALO_SYNC_FREE_FLCE", raising=False)
     assert flce_compact_masked_enabled() is True
 
@@ -429,8 +429,8 @@ def test_compaction_flag_cpu_fallback_and_counters(monkeypatch):
     assert counts_cpu["compacted_calls"] == 0
     assert counts_cpu["rows_skipped"] == 0
 
-    # Explicit kill switch HALO_FLCE_COMPACT_MASKED=0 keeps compacted_calls == 0.
-    monkeypatch.setenv("HALO_FLCE_COMPACT_MASKED", "0")
+    # Explicit compaction disable keeps compacted_calls == 0.
+    monkeypatch.setattr(flce, "_FLCE_COMPACT_MASKED_ENABLED", False)
     assert flce_compact_masked_enabled() is False
     reset_sync_free_flce_counts()
     assert prepare_async_flce_compaction(labels=labels) is None
@@ -488,7 +488,7 @@ def test_cuda_async_compaction_parity_and_counters(monkeypatch, mask_rate, use_s
 
     # Reference run: compaction OFF.
     monkeypatch.setenv("HALO_SYNC_FREE_FLCE", "1")
-    monkeypatch.setenv("HALO_FLCE_COMPACT_MASKED", "0")
+    monkeypatch.setattr(flce, "_FLCE_COMPACT_MASKED_ENABLED", False)
     reset_sync_free_flce_counts()
     assert prepare_async_flce_compaction(**labels_kw) is None
 
@@ -510,7 +510,7 @@ def test_cuda_async_compaction_parity_and_counters(monkeypatch, mask_rate, use_s
     assert counts_off["rows_skipped"] == 0
 
     # Compacted run: compaction ON with async plan prepared and completed.
-    monkeypatch.setenv("HALO_FLCE_COMPACT_MASKED", "1")
+    monkeypatch.setattr(flce, "_FLCE_COMPACT_MASKED_ENABLED", True)
     reset_sync_free_flce_counts()
     plan = prepare_async_flce_compaction(**labels_kw)
     assert plan is not None
@@ -564,7 +564,7 @@ def test_cuda_async_compaction_zero_sync_under_sync_debug_mode(monkeypatch):
     labels = _make_masked_targets((B, T), V, 0.60, device)
 
     monkeypatch.setenv("HALO_SYNC_FREE_FLCE", "1")
-    monkeypatch.setenv("HALO_FLCE_COMPACT_MASKED", "1")
+    monkeypatch.setattr(flce, "_FLCE_COMPACT_MASKED_ENABLED", True)
 
     # Warm up Triton kernels and prepare a completed plan before arming sync_debug_mode("error").
     plan = prepare_async_flce_compaction(labels=labels)

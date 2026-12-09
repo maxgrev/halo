@@ -5,14 +5,8 @@ import logging
 import torch
 import torch.distributed as dist
 
-from halo.callbacks.moe_metrics import (
-    MoELoadMetricsBase,
-    compute_moe_load_metrics,
-    compute_moe_load_metrics_async,
-)
-from halo.distributed.expert_parallel.eplb import eplb_enabled, prewarm_eplb_comm, rebalance_ep_layers
+from halo.callbacks.moe_metrics import MoELoadMetricsBase, compute_moe_load_metrics
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.env import env_non_negative_int
 from halo.models.introspection.config_access import (
     config_model_types,
     get_config_field,
@@ -350,38 +344,11 @@ class BalancingBiasCallback(MoELoadMetricsBase):
             raise ValueError(f"update_rate must be > 0, got {update_rate}")
         super().__init__(exclude_last_slot=exclude_last_slot, log_every_n_steps=log_every_n_steps, top_k=top_k)
         self.update_rate = float(update_rate)
-        self._cached_model_id: int | None = None
-        self._cached_routers: list | None = None
-        self._run_counts_tensor: torch.Tensor | None = None
-        self._eplb_accum_counts: torch.Tensor | None = None
-
-    def _get_routers(self, model) -> list:
-        model_id = id(model)
-        if self._cached_model_id == model_id and self._cached_routers is not None:
-            return self._cached_routers
-        routers = list(iter_balancing_routers(model))
-        if routers:
-            widths = {r.balancing_biases.numel() for r in routers}
-            if len(widths) > 1:
-                raise ValueError(
-                    f"BalancingBiasCallback requires one expert-slot width across routers, got "
-                    f"{sorted(widths)}. The per-slot bias update and its all-reduce assume a single width."
-                )
-        self._cached_model_id = model_id
-        self._cached_routers = routers
-        return routers
-
-    def restore_run_counts(self, record: dict | None) -> None:
-        self._run_counts_tensor = None
-        super().restore_run_counts(record)
 
     def on_train_begin(self, args, state, control, **kwargs):
         model = kwargs.get("model")
         if model is None:
             return
-        self._cached_model_id = None
-        self._cached_routers = None
-        self._eplb_accum_counts = None
         routers = list(iter_balancing_routers(model))
         if not routers:
             if is_global_main_process():
@@ -394,8 +361,6 @@ class BalancingBiasCallback(MoELoadMetricsBase):
             # Arms recording on routers whose bias exists regardless of balancing (Zaya's native buffer).
             router.balancing_active = True
         self._record_layer_passes(model, routers)
-        if eplb_enabled():
-            prewarm_eplb_comm(model)
         # Transient only: a native slot sits in the family's own score space, where GPT-OSS logits want a larger rate.
         transient_widths = {r.balancing_biases.numel() for r in routers if is_transient_balancing_router(r)}
         if transient_widths:
@@ -421,26 +386,20 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         model = kwargs.get("model")
         if model is None:
             return
-        routers = self._get_routers(model)
+        routers = list(iter_balancing_routers(model))
         if not routers:
             return
 
         device = routers[0].balancing_biases.device
-        raw_counters = [_expert_load_counter(r) for r in routers]
-        counters = torch.stack([c if c.device == device else c.to(device) for c in raw_counters], dim=0)
+        widths = {r.balancing_biases.numel() for r in routers}
+        if len(widths) > 1:
+            raise ValueError(
+                f"BalancingBiasCallback requires one expert-slot width across routers, got "
+                f"{sorted(widths)}. The per-slot bias update and its all-reduce assume a single width."
+            )
+        counters = torch.stack([_expert_load_counter(r).to(device) for r in routers], dim=0)
         # This rank's own counts, before the reduce: the run totals reduce once, when read.
-        step_i64 = counters.detach().round().to(torch.int64)
-        if self._first_counted_step is None:
-            self._first_counted_step = int(state.global_step)
-        if (
-            self._run_counts_tensor is None
-            or self._run_counts_tensor.shape != step_i64.shape
-            or self._run_counts_tensor.device != step_i64.device
-        ):
-            self._run_counts_tensor = step_i64
-            self._run_counts = list(self._run_counts_tensor.unbind(0))
-        else:
-            self._run_counts_tensor.add_(step_i64)
+        self._count_step(state.global_step, counters.unbind(0))
         if get_global_world_size() > 1:
             dist.all_reduce(counters, op=dist.ReduceOp.SUM, group=self.reduce_group)
 
@@ -452,61 +411,21 @@ class BalancingBiasCallback(MoELoadMetricsBase):
                 "The forward path is not reaching the balancing-enabled routers' load recording."
             )
 
+        # The summary ends in a host sync only on_log consumes, so it runs on logged steps only (a rank-uniform gate).
+        if self._first_log or state.global_step % self.log_every_n_steps == 0:
+            self._pending = compute_moe_load_metrics(counters, exclude_last_slot=self.exclude_last_slot)
+
         real_counts = counters[:, :-1] if self.exclude_last_slot else counters
-        if eplb_enabled():
-            real_f32 = real_counts.detach().to(dtype=torch.float32)
-            if (
-                self._eplb_accum_counts is None
-                or self._eplb_accum_counts.shape != real_f32.shape
-                or self._eplb_accum_counts.device != real_f32.device
-            ):
-                self._eplb_accum_counts = real_f32.clone()
-            else:
-                self._eplb_accum_counts.add_(real_f32)
         mean_real = real_counts.mean(dim=-1, keepdim=True)
         update = self.update_rate * torch.sign(mean_real - real_counts)
-        bias_dtype = routers[0].balancing_biases.dtype
-        same_dev_dtype = all(
-            r.balancing_biases.device == device and r.balancing_biases.dtype == bias_dtype for r in routers
-        )
-        if same_dev_dtype:
-            upd_cast = update if update.dtype == bias_dtype else update.to(bias_dtype)
-            upd_list = list(upd_cast.unbind(0))
+        # strict: a router list that changed under the callback would leave the tail on a frozen bias.
+        for router, upd in zip(routers, update, strict=True):
             if self.exclude_last_slot:
-                torch._foreach_add_([r.balancing_biases[:-1] for r in routers], upd_list)
-                discard = torch.full((1,), _DISCARD_SLOT_BIAS, dtype=bias_dtype, device=device)
-                torch._foreach_copy_([r.balancing_biases[-1:] for r in routers], [discard] * len(routers))
+                router.balancing_biases[:-1].add_(upd)
+                router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
             else:
-                torch._foreach_add_([r.balancing_biases for r in routers], upd_list)
-        else:
-            # strict: a router list that changed under the callback would leave the tail on a frozen bias.
-            for router, upd in zip(routers, update, strict=True):
-                if self.exclude_last_slot:
-                    router.balancing_biases[:-1].add_(upd)
-                    router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
-                else:
-                    router.balancing_biases.add_(upd)
-        if all(c.device == device for c in raw_counters):
-            torch._foreach_zero_(raw_counters)
-        else:
-            for c in raw_counters:
-                c.zero_()
-
-        # Launch summary after the bias step; on CUDA after step 1, stage via non-blocking pinned D2H so on_step_end
-        # avoids a mid-callback host sync and only synchronizes inside on_log when the metrics dict is read.
-        if self._first_log or state.global_step % self.log_every_n_steps == 0:
-            if counters.is_cuda and not self._first_log:
-                if self._pinned_metrics_buf is None:
-                    self._pinned_metrics_buf = torch.empty((6,), dtype=torch.float32, pin_memory=True)
-                self._pending = {}
-                self._pending_async = compute_moe_load_metrics_async(
-                    counters,
-                    exclude_last_slot=self.exclude_last_slot,
-                    pinned_buf=self._pinned_metrics_buf,
-                )
-            else:
-                self._pending_async = None
-                self._pending = compute_moe_load_metrics(counters, exclude_last_slot=self.exclude_last_slot)
+                router.balancing_biases.add_(upd)
+            router.expert_load_counter.zero_()
 
         if self._first_log:
             if is_global_main_process():
@@ -517,21 +436,3 @@ class BalancingBiasCallback(MoELoadMetricsBase):
                     f"metrics: {self._pending}"
                 )
             self._first_log = False
-
-        if eplb_enabled() and self._eplb_accum_counts is not None:
-            step_num = int(getattr(state, "global_step", 0))
-            warmup_step = env_non_negative_int("HALO_EP_EPLB_WARMUP_STEP", 3)
-            interval = env_non_negative_int("HALO_EP_EPLB_INTERVAL_STEPS", 200)
-            should_rebalance = (warmup_step > 0 and step_num == warmup_step) or (
-                interval > 0 and step_num > warmup_step and (step_num - warmup_step) % interval == 0
-            )
-            if should_rebalance:
-                optimizer = kwargs.get("optimizer")
-                rebalance_ep_layers(
-                    model,
-                    self._eplb_accum_counts,
-                    optimizer=optimizer,
-                    routers=routers,
-                    step=step_num,
-                )
-                self._eplb_accum_counts = None

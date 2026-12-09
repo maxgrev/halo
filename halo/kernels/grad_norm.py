@@ -1,9 +1,7 @@
 """1-launch binary-searched multi-tensor Triton L2 gradient-norm squared reducer.
 
-Replaces hundreds of ``torch._foreach_norm`` kernel launches on CUDA with one Triton launch per dtype
-(chunked at 256 tensors) that binary-searches a pinned int64 index table per program, accumulates squared
-elements in FP32 registers, and atomically reduces one FP32 scalar per 65,536-element program into a
-single device-resident 0-dim scalar with zero host synchronizations.
+Accumulates squared L2 norms across up to 256 same-dtype contiguous gradient tensors per Triton launch into a single
+device-resident FP32 scalar with zero host synchronizations.
 """
 
 from __future__ import annotations
@@ -118,9 +116,9 @@ class _PinnedSlot:
 
 _PINNED_POOL_CAP = 32
 _PINNED_POOL_LOCK = threading.Lock()
-_PINNED_POOL: dict[int | None, list[_PinnedSlot]] = defaultdict(list)
+_pinned_pool: dict[int | None, list[_PinnedSlot]] = defaultdict(list)
 _INDEX_TABLE_CACHE_CAP = 64
-_INDEX_TABLE_CACHE: dict[tuple, tuple[torch.Tensor, int]] = {}
+_index_table_cache: dict[tuple, tuple[torch.Tensor, int]] = {}
 
 
 def _stage_index_to_device(cpu_tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -134,7 +132,7 @@ def _stage_index_to_device(cpu_tensor: torch.Tensor, device: torch.device) -> to
     key = device.index
     slot: _PinnedSlot | None = None
     with _PINNED_POOL_LOCK:
-        pool = _PINNED_POOL[key]
+        pool = _pinned_pool[key]
         for i, candidate in enumerate(pool):
             if not candidate.used or candidate.event.query():
                 slot = pool.pop(i)
@@ -152,7 +150,7 @@ def _stage_index_to_device(cpu_tensor: torch.Tensor, device: torch.device) -> to
     slot.event.record(torch.cuda.current_stream(device))
     slot.used = True
     with _PINNED_POOL_LOCK:
-        _PINNED_POOL[key].append(slot)
+        _pinned_pool[key].append(slot)
     return gpu_tensor
 
 
@@ -188,13 +186,13 @@ def _build_index_table_cached(chunk: list[torch.Tensor]) -> tuple[torch.Tensor, 
         tuple(t.numel() for t in chunk),
         elem_size,
     )
-    cached = _INDEX_TABLE_CACHE.get(cache_key)
+    cached = _index_table_cache.get(cache_key)
     if cached is not None:
         return cached
     built = _build_index_table(chunk)
-    if len(_INDEX_TABLE_CACHE) >= _INDEX_TABLE_CACHE_CAP:
-        _INDEX_TABLE_CACHE.clear()
-    _INDEX_TABLE_CACHE[cache_key] = built
+    if len(_index_table_cache) >= _INDEX_TABLE_CACHE_CAP:
+        _index_table_cache.clear()
+    _index_table_cache[cache_key] = built
     return built
 
 

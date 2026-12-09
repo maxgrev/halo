@@ -8,50 +8,43 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
-import os
 import threading
 from collections.abc import Callable, Sequence
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.fsdp import FSDPModule
-from torch.distributed.tensor import DTensor
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.distributed.expert_parallel.deepep.capacity import capacity_scope, ep_dispatch_capacity
-from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
-from halo.distributed.fsdp import _get_world_gloo_group
-from halo.env import env_flag, env_float, env_int
+from halo.env import env_flag
 from halo.kernels.fused_lora import (
     fused_lora_enabled,
     muse_glimmer_memopt_swiglu_enabled,
     set_lora_save_xdrop_active,
 )
 from halo.kernels.muse_glimmer import muse_glimmer_memopt_swiglu_dense_enabled
-from halo.models.activation_offload import (
-    AsyncPinnedOffloadController,
-    default_host_offload_budget_bytes,
-    dense_activation_offload_enabled,
-    dense_activation_offload_fsdp_enabled,
-)
+from halo.runtime.ranks import is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
 _local = threading.local()
+_FSDP_BUDGET_SYNC_FN: Callable[[int, int, torch.device], tuple[int, int]] | None = None
 
 _GC_HITS: dict[str, int] = {
     "direct_hits": 0,
     "selective_direct_hits": 0,
-    "high_direct_hits": 0,
-    "offload_direct_hits": 0,
     "checkpoint_hits": 0,
 }
 
 
+def register_fsdp_budget_sync(fn: Callable[[int, int, torch.device], tuple[int, int]] | None) -> None:
+    """Register the multi-rank FSDP Layer-0 ``(num_tokens, alloc_now)`` MAX reducer from ``halo.distributed.fsdp``."""
+    global _FSDP_BUDGET_SYNC_FN
+    _FSDP_BUDGET_SYNC_FN = fn
+
+
 def get_checkpoint_scope_hits() -> dict[str, int]:
-    """Snapshot of direct, selective-direct, high-tier-direct, and checkpointed layer dispatch counts."""
+    """Snapshot of direct, selective-direct, and checkpointed layer dispatch counts."""
     return dict(_GC_HITS)
 
 
@@ -143,126 +136,13 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
-def _extract_hidden_tensor(function: Callable, args: tuple, kwargs: dict) -> torch.Tensor | None:
-    """First floating >=2D tensor from positional args, kwargs['hidden_states'], or partial keywords."""
-    for arg in args:
-        if isinstance(arg, torch.Tensor) and arg.ndim >= 2 and arg.is_floating_point():
-            return arg
-    cand = kwargs.get("hidden_states")
-    if isinstance(cand, torch.Tensor) and cand.ndim >= 2 and cand.is_floating_point():
-        return cand
-    if isinstance(function, functools.partial) and function.keywords:
-        cand = function.keywords.get("hidden_states")
-        if isinstance(cand, torch.Tensor) and cand.ndim >= 2 and cand.is_floating_point():
-            return cand
-    return None
-
-
-def _is_heavy_checkpoint_layer(module: nn.Module) -> bool:
-    """True for activation-heavy Mamba-2 blocks whose ``in_proj`` + ``conv1d`` + SSD intermediates stay checkpointed
-    in the selective token regime."""
-    if getattr(module, "block_type", None) == "mamba":
-        return True
-    mixer = getattr(module, "mixer", None)
-    return mixer is not None and "mamba" in type(mixer).__name__.lower()
-
-
-def _is_attention_layer(module: nn.Module) -> bool:
-    """True for non-heavy attention blocks prioritized first in the high-token budgeted direct tier."""
-    if _is_heavy_checkpoint_layer(module):
-        return False
-    if getattr(module, "block_type", None) == "attention":
-        return True
-    for attr in ("mixer", "self_attn"):
-        sub = getattr(module, attr, None)
-        if sub is not None:
-            name = type(sub).__name__.lower()
-            if "attention" in name or "attn" in name:
-                return True
-    return False
-
-
-def _is_direct_eligible_tensor(hs: torch.Tensor) -> bool:
-    """Direct-grad bypass is gated to CUDA hidden states so CPU tests keep 2-pass checkpoint coverage."""
-    return hs.is_cuda
-
-
-def _resolve_rank_uniform_tokens(
-    local_tokens: int,
-    device: torch.device,
-    token_sync_spec: tuple[object, int] | None,
-) -> int:
-    """Resolve a rank-uniform token count across an EP dispatch group by sharing DeepEP's ``capacity_scope``.
-
-    When ``capacity_scope.open_forwards > 0`` (the hooked model forward is active on every rank) and ``dist`` is
-    initialized with >1 rank in ``dispatch_group``, Layer 0 performs the exact ``MAX`` all-reduce and stores
-    ``ep_dispatch_capacity(max_tokens)`` in ``capacity_scope``. All subsequent decoder layers and every MoE layer's
-    ``_ElasticBackend._resolve_capacity`` hit that cached value (0 net extra collectives/syncs vs stock Halo) while
-    guaranteeing every EP rank picks the identical GC tier even on uneven variable-length microbatches.
-    """
-    if token_sync_spec is None:
-        return local_tokens
-    dispatch_group, top_k = token_sync_spec
-    if dispatch_group is None or top_k <= 0:
-        return local_tokens
-    if not dist.is_initialized():
-        return local_tokens
-    if not (EP_CAPACITY_DEDUP and capacity_scope.open_forwards > 0):
-        return local_tokens
-    if dist.get_world_size(dispatch_group) <= 1:
-        return local_tokens
-    gid = id(dispatch_group)
-    cached = capacity_scope.lookup(gid, top_k, expected_local_tokens=local_tokens)
-    if cached is not None:
-        return cached
-    cap = torch.empty((1,), device=device, dtype=torch.int64).fill_(int(local_tokens))
-    dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=dispatch_group)
-    needed = ep_dispatch_capacity(int(cap.item()))
-    capacity_scope.store(dispatch_group, gid, top_k, needed)
-    return needed
-
-
-def scoped_checkpoint_func(
-    inner: Callable,
-    *,
-    direct_max_tokens: int = 0,
-    selective_max_tokens: int = 0,
-    high_max_tokens: int = 0,
-    token_sync_spec: tuple[object, int] | None = None,
-) -> Callable:
-    """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all.
-    When ``direct_max_tokens > 0`` (all layers), ``selective_max_tokens > 0`` (non-heavy layers in hybrid models), or
-    ``high_max_tokens > 0`` (layer-budgeted non-heavy subset in hybrid models) and a CUDA hidden-state tensor is within
-    budget during forward, bypass recomputation and execute ``function`` directly with autograd enabled."""
+def scoped_checkpoint_func(inner: Callable) -> Callable:
+    """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
     if getattr(inner, "_ep_scoped", False):
-        if (
-            getattr(inner, "_direct_max_tokens", 0) == direct_max_tokens
-            and getattr(inner, "_selective_max_tokens", 0) == selective_max_tokens
-            and getattr(inner, "_high_max_tokens", 0) == high_max_tokens
-            and getattr(inner, "_token_sync_spec", None) == token_sync_spec
-        ):
-            return inner
-        inner = inner.__wrapped__
+        return inner
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
-        training_forward = torch.is_grad_enabled() and not in_backward_pass()
-        if (direct_max_tokens > 0 or selective_max_tokens > 0 or high_max_tokens > 0) and training_forward:
-            hs = _extract_hidden_tensor(function, args, kwargs)
-            if hs is not None and _is_direct_eligible_tensor(hs) and hs.shape[-1] > 0:
-                local_tokens = hs.numel() // hs.shape[-1]
-                num_tokens = _resolve_rank_uniform_tokens(local_tokens, hs.device, token_sync_spec)
-                if direct_max_tokens > 0 and num_tokens <= direct_max_tokens:
-                    _GC_HITS["direct_hits"] += 1
-                    return function(*args, **kwargs)
-                if selective_max_tokens > 0 and num_tokens <= selective_max_tokens:
-                    _GC_HITS["selective_direct_hits"] += 1
-                    return function(*args, **kwargs)
-                if high_max_tokens > 0 and num_tokens <= high_max_tokens:
-                    _GC_HITS["high_direct_hits"] += 1
-                    return function(*args, **kwargs)
-        if training_forward:
-            _GC_HITS["checkpoint_hits"] += 1
         scope = RecomputeScope()
 
         def in_scope(*call_args, **call_kwargs):
@@ -272,62 +152,17 @@ def scoped_checkpoint_func(
         return inner(in_scope, *args, **kwargs)
 
     scoped._ep_scoped = True
-    scoped._direct_max_tokens = direct_max_tokens
-    scoped._selective_max_tokens = selective_max_tokens
-    scoped._high_max_tokens = high_max_tokens
-    scoped._token_sync_spec = token_sync_spec
     return scoped
 
 
-def install_recompute_scopes(
-    model,
-    *,
-    direct_max_tokens: int = 0,
-    selective_max_tokens: int = 0,
-    high_max_tokens: int = 0,
-    high_max_layers: int = 0,
-    high_mamba_max_layers: int = 0,
-    token_sync_spec: tuple[object, int] | None = None,
-) -> int:
+def install_recompute_scopes(model) -> int:
     """Run after the model's own ``gradient_checkpointing_enable``. Returns the checkpoint functions now scoped,
     already-scoped ones included, so a caller re-enabling GC can tell scopes in place from no checkpoint function."""
     checkpointed = [
         module for module in model.modules() if getattr(module, "_gradient_checkpointing_func", None) is not None
     ]
-    # Selective and high-tier budgeted checkpointing only apply to hybrid models that have heavy Mamba-2 layers to keep
-    # checkpointed; pure-Transformer models have no heavy subset to separate and must not silently bypass GC.
-    has_heavy = any(_is_heavy_checkpoint_layer(m) for m in checkpointed)
-    apply_selective = selective_max_tokens > 0 and has_heavy
-    apply_high = (
-        has_heavy
-        and high_max_tokens > max(direct_max_tokens, selective_max_tokens)
-        and (high_max_layers > 0 or high_mamba_max_layers > 0)
-    )
-    high_selected: set[int] = set()
-    if apply_high:
-        if high_max_layers > 0:
-            non_heavy = [m for m in checkpointed if not _is_heavy_checkpoint_layer(m)]
-            attn_layers = [m for m in non_heavy if _is_attention_layer(m)]
-            other_layers = [m for m in non_heavy if not _is_attention_layer(m)]
-            # Back-load MoE direct layers so highest-index layers free activations first during backward
-            # before any lower checkpointed MoE layer allocates recompute intermediates.
-            high_selected.update(id(m) for m in (attn_layers + list(reversed(other_layers)))[:high_max_layers])
-        if high_mamba_max_layers > 0:
-            heavy_layers = [m for m in checkpointed if _is_heavy_checkpoint_layer(m)]
-            high_selected.update(id(m) for m in heavy_layers[:high_mamba_max_layers])
-
     for module in checkpointed:
-        inner = module._gradient_checkpointing_func
-        is_heavy = _is_heavy_checkpoint_layer(module)
-        layer_selective = selective_max_tokens if (apply_selective and not is_heavy) else 0
-        layer_high = high_max_tokens if id(module) in high_selected else 0
-        module._gradient_checkpointing_func = scoped_checkpoint_func(
-            inner,
-            direct_max_tokens=direct_max_tokens,
-            selective_max_tokens=layer_selective,
-            high_max_tokens=layer_high,
-            token_sync_spec=token_sync_spec,
-        )
+        module._gradient_checkpointing_func = scoped_checkpoint_func(module._gradient_checkpointing_func)
     return len(checkpointed)
 
 
@@ -342,18 +177,7 @@ def _split_enable_kwargs(
     return kwargs or None, every_n_layers, offload
 
 
-def _scoped_enable(
-    model: nn.Module,
-    enable: Callable,
-    kwargs_name: str,
-    *,
-    direct_max_tokens: int = 0,
-    selective_max_tokens: int = 0,
-    high_max_tokens: int = 0,
-    high_max_layers: int = 0,
-    high_mamba_max_layers: int = 0,
-    token_sync_spec: tuple[object, int] | None = None,
-) -> Callable:
+def _scoped_enable(model: nn.Module, enable: Callable, kwargs_name: str) -> Callable:
     """``enable`` followed by the scope install, taking the checkpoint kwargs first or as ``kwargs_name``."""
 
     @functools.wraps(enable)
@@ -361,37 +185,14 @@ def _scoped_enable(
         checkpointing_kwargs = named.pop(kwargs_name, checkpointing_kwargs)
         kwargs, every_n_layers, offload = _split_enable_kwargs(checkpointing_kwargs, every_n_layers, offload)
         result = enable(**{kwargs_name: kwargs}, every_n_layers=every_n_layers, offload=offload, **named)
-        install_recompute_scopes(
-            model,
-            direct_max_tokens=direct_max_tokens,
-            selective_max_tokens=selective_max_tokens,
-            high_max_tokens=high_max_tokens,
-            high_max_layers=high_max_layers,
-            high_mamba_max_layers=high_mamba_max_layers,
-            token_sync_spec=token_sync_spec,
-        )
+        install_recompute_scopes(model)
         return result
 
     enable_with_scopes._ep_scoped = True
-    enable_with_scopes._direct_max_tokens = direct_max_tokens
-    enable_with_scopes._selective_max_tokens = selective_max_tokens
-    enable_with_scopes._high_max_tokens = high_max_tokens
-    enable_with_scopes._high_max_layers = high_max_layers
-    enable_with_scopes._high_mamba_max_layers = high_mamba_max_layers
-    enable_with_scopes._token_sync_spec = token_sync_spec
     return enable_with_scopes
 
 
-def _rescope_on_reenable(
-    model: nn.Module,
-    *,
-    direct_max_tokens: int = 0,
-    selective_max_tokens: int = 0,
-    high_max_tokens: int = 0,
-    high_max_layers: int = 0,
-    high_mamba_max_layers: int = 0,
-    token_sync_spec: tuple[object, int] | None = None,
-) -> None:
+def _rescope_on_reenable(model: nn.Module) -> None:
     """A re-enable installs HF's bare checkpoint function, and online GRPO re-enables every step. Both spellings are
     wrapped: TRL calls ``gradient_checkpointing_enable``, transformers' Trainer ``activation_checkpointing_enable``."""
     for method, kwargs_name in (
@@ -399,47 +200,11 @@ def _rescope_on_reenable(
         ("activation_checkpointing_enable", "activation_checkpointing_kwargs"),
     ):
         enable = getattr(model, method, None)
-        if enable is None:
-            continue
-        if getattr(enable, "_ep_scoped", False):
-            if (
-                getattr(enable, "_direct_max_tokens", 0) == direct_max_tokens
-                and getattr(enable, "_selective_max_tokens", 0) == selective_max_tokens
-                and getattr(enable, "_high_max_tokens", 0) == high_max_tokens
-                and getattr(enable, "_high_max_layers", 0) == high_max_layers
-                and getattr(enable, "_high_mamba_max_layers", 0) == high_mamba_max_layers
-                and getattr(enable, "_token_sync_spec", None) == token_sync_spec
-            ):
-                continue
-            enable = enable.__wrapped__
-        setattr(
-            model,
-            method,
-            _scoped_enable(
-                model,
-                enable,
-                kwargs_name,
-                direct_max_tokens=direct_max_tokens,
-                selective_max_tokens=selective_max_tokens,
-                high_max_tokens=high_max_tokens,
-                high_max_layers=high_max_layers,
-                high_mamba_max_layers=high_mamba_max_layers,
-                token_sync_spec=token_sync_spec,
-            ),
-        )
+        if enable is not None and not getattr(enable, "_ep_scoped", False):
+            setattr(model, method, _scoped_enable(model, enable, kwargs_name))
 
 
-def enable_scoped_gradient_checkpointing(
-    model: nn.Module,
-    *,
-    gradient_checkpointing_kwargs: dict,
-    direct_max_tokens: int = 0,
-    selective_max_tokens: int = 0,
-    high_max_tokens: int = 0,
-    high_max_layers: int = 0,
-    high_mamba_max_layers: int = 0,
-    token_sync_spec: tuple[object, int] | None = None,
-) -> None:
+def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpointing_kwargs: dict) -> None:
     """An EP layer replays its DeepEP dispatch/combine from the scope, as a fresh all-to-all in the recompute would
     invalidate the handle the first pass's backward still holds."""
     if not hasattr(model, "gradient_checkpointing_enable"):
@@ -454,57 +219,16 @@ def enable_scoped_gradient_checkpointing(
     model.gradient_checkpointing_enable(
         gradient_checkpointing_kwargs=kwargs, every_n_layers=every_n_layers, offload=offload
     )
-    scoped = install_recompute_scopes(
-        model,
-        direct_max_tokens=direct_max_tokens,
-        selective_max_tokens=selective_max_tokens,
-        high_max_tokens=high_max_tokens,
-        high_max_layers=high_max_layers,
-        high_mamba_max_layers=high_mamba_max_layers,
-        token_sync_spec=token_sync_spec,
-    )
+    scoped = install_recompute_scopes(model)
     if scoped == 0:
         raise RuntimeError(
             f"gradient_checkpointing=True but {type(model).__name__}.gradient_checkpointing_enable() "
             f"installed no checkpoint function: EP's dispatch replay hangs off that function, so the "
             f"run would issue a second DeepEP dispatch inside backward and corrupt every gradient."
         )
-    _rescope_on_reenable(
-        model,
-        direct_max_tokens=direct_max_tokens,
-        selective_max_tokens=selective_max_tokens,
-        high_max_tokens=high_max_tokens,
-        high_max_layers=high_max_layers,
-        high_mamba_max_layers=high_mamba_max_layers,
-        token_sync_spec=token_sync_spec,
-    )
-    selective_layers = sum(
-        1
-        for module in model.modules()
-        if getattr(getattr(module, "_gradient_checkpointing_func", None), "_selective_max_tokens", 0) > 0
-    )
-    high_layers = sum(
-        1
-        for module in model.modules()
-        if getattr(getattr(module, "_gradient_checkpointing_func", None), "_high_max_tokens", 0) > 0
-    )
-    high_mamba_layers = sum(
-        1
-        for module in model.modules()
-        if _is_heavy_checkpoint_layer(module)
-        and getattr(getattr(module, "_gradient_checkpointing_func", None), "_high_max_tokens", 0) > 0
-    )
-    extras = ""
-    if direct_max_tokens > 0:
-        extras += f", direct_max_tokens={direct_max_tokens}"
-    if selective_max_tokens > 0 and selective_layers > 0:
-        extras += f", selective_max_tokens={selective_max_tokens} ({selective_layers}/{scoped} layers)"
-    if high_max_tokens > 0 and high_layers > 0:
-        mamba_note = f", {high_mamba_layers} mamba" if high_mamba_layers > 0 else ""
-        extras += f", high_max_tokens={high_max_tokens} ({high_layers}/{scoped} layers{mamba_note})"
+    _rescope_on_reenable(model)
     logger.info(
-        f"Gradient checkpointing enabled on {scoped} modules "
-        f"(kwargs={kwargs}, every_n_layers={every_n_layers}{extras})"
+        f"Gradient checkpointing enabled on {scoped} modules (kwargs={kwargs}, every_n_layers={every_n_layers})"
     )
 
 
@@ -579,21 +303,71 @@ def _call_with_gradient_carrying_input(self, *args, **kwargs):
 GradientCheckpointingLayer.__call__ = _call_with_gradient_carrying_input
 
 
-_DENSE_VRAM_CACHE: dict[int, int] = {}
+_dense_vram_cache: dict[int, int] = {}
+_DEFAULT_SINGLE_GPU_RESERVE_GIB = 13.0
+_DEFAULT_FSDP_RESERVE_GIB = 14.0
+
+
+def _is_fsdp_module(mod: object) -> bool:
+    """Structural check for an FSDP2-wrapped module without importing ``torch.distributed`` in ``halo.models``."""
+    return callable(getattr(mod, "_get_fsdp_state", None))
+
+
+def _is_dtensor(t: object) -> bool:
+    """Structural check for a sharded ``DTensor`` without importing ``torch.distributed`` in ``halo.models``."""
+    return (
+        type(t) is not torch.Tensor
+        and type(t) is not nn.Parameter
+        and (hasattr(t, "_local_tensor") or hasattr(t, "device_mesh"))
+    )
+
+
+def _extract_hidden_tensor(function: Callable, args: tuple, kwargs: dict) -> torch.Tensor | None:
+    """First floating >=2D tensor from positional args, kwargs['hidden_states'], or partial keywords."""
+    for arg in args:
+        if isinstance(arg, torch.Tensor) and arg.ndim >= 2 and arg.is_floating_point():
+            return arg
+    cand = kwargs.get("hidden_states")
+    if isinstance(cand, torch.Tensor) and cand.ndim >= 2 and arg_is_float(cand):
+        return cand
+    if isinstance(function, functools.partial) and function.keywords:
+        cand = function.keywords.get("hidden_states")
+        if isinstance(cand, torch.Tensor) and cand.ndim >= 2 and arg_is_float(cand):
+            return cand
+    return None
+
+
+def arg_is_float(tensor: torch.Tensor) -> bool:
+    return tensor.is_floating_point()
+
+
+def _is_direct_eligible_tensor(hs: torch.Tensor) -> bool:
+    """Direct-grad bypass is gated to CUDA hidden states so CPU tests keep 2-pass checkpoint coverage."""
+    return hs.is_cuda
 
 
 def _device_total_vram_bytes(device: torch.device) -> int:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    total = _DENSE_VRAM_CACHE.get(idx)
+    total = _dense_vram_cache.get(idx)
     if total is None:
         total = int(torch.cuda.get_device_properties(idx).total_memory)
-        _DENSE_VRAM_CACHE[idx] = total
+        _dense_vram_cache[idx] = total
     return total
 
 
-def _dense_gc_reserve_gib(default: float = 13.0) -> float:
-    """Single-GPU dense HBM-budgeted GC safety reserve (GiB), overridable via ``HALO_DENSE_GC_RESERVE_GIB``."""
-    return env_float("HALO_DENSE_GC_RESERVE_GIB", default)
+def dense_adaptive_gc_enabled() -> bool:
+    """Dynamic toggle for HBM-budgeted direct & selective attention-only checkpointing on dense decoder stacks."""
+    return env_flag("HALO_DENSE_ADAPTIVE_GC", True)
+
+
+def dense_budgeted_gc_fsdp_enabled() -> bool:
+    """True when HBM-budgeted direct layers on FSDP2-wrapped dense decoder stacks are enabled."""
+    return dense_adaptive_gc_enabled()
+
+
+def _dense_gc_reserve_gib(default: float = _DEFAULT_SINGLE_GPU_RESERVE_GIB) -> float:
+    """Single-GPU dense HBM-budgeted GC safety reserve (GiB)."""
+    return float(default)
 
 
 def estimate_dense_layer_activation_bytes(
@@ -640,31 +414,19 @@ def estimate_dense_mlp_only_activation_bytes(
     return max(1, int(num_tokens)) * max(1, elems_per_token) * max(2, int(elem_bytes))
 
 
-def dense_budgeted_gc_fsdp_enabled() -> bool:
-    """Dynamic toggle for HBM-budgeted direct layers on FSDP2-wrapped dense decoder stacks."""
-    return env_flag("HALO_DENSE_BUDGETED_GC_FSDP", True)
-
-
 def _stack_is_fsdp(stack: Sequence[nn.Module]) -> bool:
-    """True when any layer in ``stack`` is an FSDP2 ``FSDPModule`` or carries sharded ``DTensor`` parameters."""
+    """True when any layer in ``stack`` is an FSDP2 module or carries sharded ``DTensor`` parameters."""
     for layer in stack:
-        if isinstance(layer, FSDPModule):
+        if _is_fsdp_module(layer):
             return True
         for param in layer.parameters():
-            if isinstance(param, DTensor):
+            if _is_dtensor(param):
                 return True
     return False
 
 
 def estimate_fsdp_transient_overhead_bytes(stack: Sequence[nn.Module]) -> int:
-    """Conservative FSDP2 transient shard/all-gather/reduce-scatter buffer overhead (bytes) for ``stack``.
-
-    Accounts for the difference between Layer 0's ``memory_allocated()`` and peak backward HBM:
-    - Under ``SHARD_GRAD_OP`` (``reshard_after_forward=False``), all layers remain unsharded across forward
-      until post-backward, plus active-unit gradient and reduce-scatter buffers.
-    - Under ``FULL_SHARD`` (``reshard_after_forward=True``), only a small rolling window of shard units
-      (current + prefetch + reduce-scatter) plus local sharded grads and head buffers coexist in HBM.
-    """
+    """Conservative FSDP2 transient shard/all-gather/reduce-scatter buffer overhead (bytes) for ``stack``."""
     if not stack or not _stack_is_fsdp(stack):
         return 0
 
@@ -683,11 +445,11 @@ def estimate_fsdp_transient_overhead_bytes(stack: Sequence[nn.Module]) -> int:
             seen_params.add(pid)
             eb = max(1, int(param.element_size()))
             p_full = int(param.numel()) * eb
-            p_local = int(param._local_tensor.numel() if isinstance(param, DTensor) else param.numel()) * eb
+            p_local = int(param._local_tensor.numel() if hasattr(param, "_local_tensor") else param.numel()) * eb
             full_bytes += p_full
             local_bytes += p_local
             layer_full += p_full
-        if isinstance(layer, FSDPModule):
+        if _is_fsdp_module(layer):
             state = layer._get_fsdp_state()
             group = getattr(state, "_fsdp_param_group", None)
             if group is not None:
@@ -708,8 +470,6 @@ def estimate_fsdp_transient_overhead_bytes(stack: Sequence[nn.Module]) -> int:
     if all_reshard_after_forward:
         head_and_slack = min(4 * (1024**3), local_bytes)
         return int(min(full_bytes + 2 * max_unit_bytes, local_bytes + 6 * max_unit_bytes + head_and_slack))
-    # Under SHARD_GRAD_OP, local_bytes is already included in alloc_now; account for the remaining unsharded
-    # full weights plus 2 prefetch units and up to 4 GiB head/FLCE slack.
     head_and_slack = min(4 * (1024**3), local_bytes)
     return int(max(0, full_bytes - local_bytes) + 2 * max_unit_bytes + head_and_slack)
 
@@ -723,18 +483,13 @@ def compute_dense_direct_layer_count(
     total_vram_bytes: int,
     allocated_bytes: int,
     *,
-    reserve_gib: float = 14.0,
+    reserve_gib: float = _DEFAULT_FSDP_RESERVE_GIB,
     elem_bytes: int = 2,
     fused_lora: bool = False,
     memopt_swiglu: bool | None = None,
     extra_overhead_bytes: int = 0,
 ) -> int:
-    """Return how many decoder layers (0..``num_layers``) safely run without checkpoint recomputation.
-
-    Accounts for the saved boundary ``hidden_states`` of all checkpointed layers, one active layer's
-    backward/recompute workspace, and any ``extra_overhead_bytes`` (such as FSDP2 transient shard buffers)
-    so long contexts (16k/32k/49k) and 8x-GPU FSDP2 runs stay OOM-free.
-    """
+    """Return how many decoder layers (0..``num_layers``) safely run without checkpoint recomputation."""
     if num_layers <= 0 or num_tokens <= 0:
         return 0
     reserve_bytes = int(max(0.0, float(reserve_gib)) * (1024**3))
@@ -769,7 +524,7 @@ def compute_dense_layer_budget(
     total_vram_bytes: int,
     allocated_bytes: int,
     *,
-    reserve_gib: float = 13.0,
+    reserve_gib: float = _DEFAULT_SINGLE_GPU_RESERVE_GIB,
     elem_bytes: int = 2,
     fused_lora: bool = False,
     memopt_swiglu: bool | None = None,
@@ -777,14 +532,7 @@ def compute_dense_layer_budget(
     is_fsdp: bool = False,
     supports_selective_attn_ckpt: bool = False,
 ) -> tuple[int, int, bool]:
-    """Compute ``(k_full_direct, k_mlp_direct, save_xdrop)`` for a dense decoder stack.
-
-    Maximizes saved backward recompute FLOPs within VRAM budget:
-    - When all layers fit full-direct on single-GPU, checks whether forward ``x_drop`` caching fits with
-      10 GiB headroom (eliminating backward Philox recompute at 1k/2k/4k).
-    - When not all layers fit full-direct and ``supports_selective_attn_ckpt`` is True (single-GPU or FSDP2),
-      fills MLP-direct (Attn-checkpointed) layers first and upgrades leftover headroom to full-direct.
-    """
+    """Compute ``(k_full_direct, k_mlp_direct, save_xdrop)`` for a dense decoder stack."""
     if num_layers <= 0 or num_tokens <= 0:
         return 0, 0, False
     if memopt_swiglu is not None:
@@ -821,25 +569,17 @@ def compute_dense_layer_budget(
     )
     if not is_fsdp and k_full_direct == num_layers:
         save_xdrop = False
-        if fused_lora and env_flag("HALO_FUSED_LORA_SAVE_XDROP", True):
+        if fused_lora and fused_lora_enabled():
             xdrop_bytes = (
-                int(num_layers)
-                * int(num_tokens)
-                * (5 * int(hidden_size) + int(q_dim) + int(intermediate_size))
-                * eb
+                int(num_layers) * int(num_tokens) * (5 * int(hidden_size) + int(q_dim) + int(intermediate_size)) * eb
             )
             xdrop_margin_bytes = int(10.0 * (1024**3))
-            save_xdrop = (
-                int(allocated_bytes) + int(num_layers) * per_layer + xdrop_bytes + xdrop_margin_bytes
-                <= int(total_vram_bytes)
+            save_xdrop = int(allocated_bytes) + int(num_layers) * per_layer + xdrop_bytes + xdrop_margin_bytes <= int(
+                total_vram_bytes
             )
         return int(num_layers), 0, save_xdrop
 
-    if (
-        k_full_direct < num_layers
-        and supports_selective_attn_ckpt
-        and env_flag("HALO_MUSE_GLIMMER_SELECTIVE_ATTN_CKPT", True)
-    ):
+    if k_full_direct < num_layers and supports_selective_attn_ckpt and dense_adaptive_gc_enabled():
         reserve_bytes = int(max(0.0, float(reserve_gib)) * (1024**3))
         overhead = max(0, int(extra_overhead_bytes))
         avail_bytes = max(0, int(total_vram_bytes) - int(allocated_bytes) - overhead - reserve_bytes)
@@ -926,9 +666,7 @@ def _select_priority_layer_sets(
 
     full_attn_valid = [i for i in full_attn_indices if 0 <= i < num_layers]
     full_attn_set = set(full_attn_valid)
-    full_order = list(reversed(full_attn_valid)) + [
-        i for i in range(num_layers - 1, -1, -1) if i not in full_attn_set
-    ]
+    full_order = list(reversed(full_attn_valid)) + [i for i in range(num_layers - 1, -1, -1) if i not in full_attn_set]
     full_sel = set(full_order[:k_full])
     mlp_candidates = [i for i in range(num_layers - 1, -1, -1) if i not in full_sel]
     mlp_sel = set(mlp_candidates[:k_mlp])
@@ -937,29 +675,25 @@ def _select_priority_layer_sets(
 
 class _DenseBudgetState:
     __slots__ = (
-        "num_layers",
-        "direct_start_idx",
-        "offload_start_idx",
-        "mlp_direct_start_idx",
-        "full_attn_indices",
-        "full_direct_indices",
-        "mlp_direct_indices",
         "budget_logged_tokens",
-        "reserve_gib",
-        "stack",
-        "is_fsdp",
+        "direct_start_idx",
         "fsdp_checked_after_wrap",
         "fsdp_overhead_bytes",
+        "full_attn_indices",
+        "full_direct_indices",
+        "is_fsdp",
+        "mlp_direct_indices",
+        "mlp_direct_start_idx",
+        "num_layers",
+        "reserve_gib",
+        "stack",
         "supports_selective_attn_ckpt",
-        "offload_controller",
-        "offload_logged",
     )
 
     def __init__(self, stack: Sequence[nn.Module], reserve_gib: float):
         self.stack = tuple(stack)
         self.num_layers = len(self.stack)
         self.direct_start_idx = self.num_layers
-        self.offload_start_idx = self.num_layers
         self.mlp_direct_start_idx = self.num_layers
         self.full_attn_indices = tuple(i for i, layer in enumerate(self.stack) if _is_full_attention_layer(layer))
         self.full_direct_indices: frozenset[int] = frozenset()
@@ -974,21 +708,6 @@ class _DenseBudgetState:
             or type(layer).__name__ == "MuseGlimmerTextDecoderLayer"
             for layer in self.stack
         )
-        self.offload_controller: AsyncPinnedOffloadController | None = None
-        self.offload_logged = False
-
-
-def _sync_fsdp_budget_max(num_tokens: int, alloc_now: int, device: torch.device) -> tuple[int, int]:
-    """COLLECTIVE (world). Synchronize Layer-0 ``[num_tokens, alloc_now]`` MAX across FSDP ranks over the cached
-    CPU Gloo group on CUDA so this 2-int metadata sync never stalls the CUDA stream or blocks FSDP AllGathers."""
-    gloo_pg = _get_world_gloo_group() if device.type == "cuda" else None
-    if gloo_pg is not None:
-        sync_vec = torch.tensor([num_tokens, alloc_now], device="cpu", dtype=torch.int64)
-        dist.all_reduce(sync_vec, op=dist.ReduceOp.MAX, group=gloo_pg)
-    else:
-        sync_vec = torch.tensor([num_tokens, alloc_now], device=device, dtype=torch.int64)
-        dist.all_reduce(sync_vec, op=dist.ReduceOp.MAX)
-    return int(sync_vec[0].item()), int(sync_vec[1].item())
 
 
 def _make_dense_budget_checkpoint_func(
@@ -1004,7 +723,7 @@ def _make_dense_budget_checkpoint_func(
     @functools.wraps(inner)
     def budgeted(function: Callable, *args, **kwargs):
         training_forward = torch.is_grad_enabled() and not in_backward_pass()
-        if training_forward and env_flag("HALO_DENSE_ADAPTIVE_GC", True):
+        if training_forward and dense_adaptive_gc_enabled():
             hs = _extract_hidden_tensor(function, args, kwargs)
             if hs is not None and _is_direct_eligible_tensor(hs) and hs.shape[-1] > 0:
                 if layer_idx == 0:
@@ -1015,7 +734,6 @@ def _make_dense_budget_checkpoint_func(
                             state.fsdp_overhead_bytes = estimate_fsdp_transient_overhead_bytes(state.stack)
                     if state.is_fsdp and not dense_budgeted_gc_fsdp_enabled():
                         state.direct_start_idx = state.num_layers
-                        state.offload_start_idx = state.num_layers
                         state.mlp_direct_start_idx = state.num_layers
                         state.full_direct_indices = frozenset()
                         state.mlp_direct_indices = frozenset()
@@ -1026,13 +744,13 @@ def _make_dense_budget_checkpoint_func(
                         inter_size, q_dim = _infer_layer_dims(layer, hidden_size)
                         total_vram = _device_total_vram_bytes(hs.device)
                         alloc_now = int(torch.cuda.memory_allocated(hs.device))
-                        if state.is_fsdp and dist.is_initialized() and dist.get_world_size() > 1:
-                            num_tokens, alloc_now = _sync_fsdp_budget_max(num_tokens, alloc_now, hs.device)
-                        max_override = env_int("HALO_DENSE_GC_MAX_DIRECT_LAYERS", -1)
+                        sync_fn = _FSDP_BUDGET_SYNC_FN
+                        if state.is_fsdp and sync_fn is not None and is_multi_rank_run():
+                            num_tokens, alloc_now = sync_fn(num_tokens, alloc_now, hs.device)
                         effective_reserve = (
-                            env_float("HALO_DENSE_GC_FSDP_RESERVE_GIB", max(14.0, float(state.reserve_gib)))
+                            max(_DEFAULT_FSDP_RESERVE_GIB, float(state.reserve_gib))
                             if state.is_fsdp
-                            else state.reserve_gib
+                            else float(state.reserve_gib)
                         )
                         use_fused_lora = _layer_uses_fused_lora(layer)
                         k_full, k_mlp, save_xdrop = compute_dense_layer_budget(
@@ -1050,100 +768,15 @@ def _make_dense_budget_checkpoint_func(
                             is_fsdp=state.is_fsdp,
                             supports_selective_attn_ckpt=state.supports_selective_attn_ckpt,
                         )
-                        if max_override >= 0:
-                            k_full = min(k_full, max_override)
-                            k_mlp = min(k_mlp, max(0, max_override - k_full))
-                            if k_full < state.num_layers:
-                                save_xdrop = False
                         if state.is_fsdp:
                             save_xdrop = False
                         set_lora_save_xdrop_active(save_xdrop)
                         state.direct_start_idx = state.num_layers - k_full
-                        state.offload_start_idx = state.direct_start_idx
                         state.mlp_direct_start_idx = max(0, state.direct_start_idx - k_mlp)
                         state.full_direct_indices, state.mlp_direct_indices = _select_priority_layer_sets(
                             state.num_layers, k_full, k_mlp, state.full_attn_indices
                         )
-
-                        # When not all layers fit in HBM, stream overflow layers' large saved activations
-                        # to pinned host RAM (zero GEMM recomputation) up to the safe host RAM budget.
-                        offload_allowed = (
-                            k_full < state.num_layers
-                            and max_override < 0
-                            and dense_activation_offload_enabled()
-                            and (not state.is_fsdp or dense_activation_offload_fsdp_enabled())
-                            and total_vram >= int(75.0 * (1024**3))
-                        )
-                        if offload_allowed:
-                            local_ws = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
-                            if state.is_fsdp and dist.is_initialized():
-                                local_ws = max(local_ws, dist.get_world_size())
-                            host_budget = default_host_offload_budget_bytes(local_world_size=local_ws)
-                            if host_budget > 0:
-                                est_layer_bytes = estimate_dense_layer_activation_bytes(
-                                    num_tokens,
-                                    hidden_size,
-                                    inter_size,
-                                    q_dim,
-                                    elem_bytes=hs.element_size(),
-                                    fused_lora=use_fused_lora,
-                                )
-                                prefetch_hbm_need = 2 * est_layer_bytes
-                                avail_hbm = max(
-                                    0,
-                                    total_vram
-                                    - alloc_now
-                                    - (state.fsdp_overhead_bytes if state.is_fsdp else 0)
-                                    - int(effective_reserve * (1024**3)),
-                                )
-                                if avail_hbm > prefetch_hbm_need:
-                                    # Reserve 2-layer prefetch window + 32 MiB/offloaded-layer small residual tensors.
-                                    max_possible_offload = min(
-                                        state.num_layers, host_budget // max(1, est_layer_bytes)
-                                    )
-                                    small_residual_bytes = max_possible_offload * 32 * 1024 * 1024
-                                    k_direct_safe = min(
-                                        k_full,
-                                        max(
-                                            0,
-                                            (avail_hbm - prefetch_hbm_need - small_residual_bytes)
-                                            // max(1, est_layer_bytes),
-                                        ),
-                                    )
-                                    state.direct_start_idx = state.num_layers - k_direct_safe
-                                    rem_layers = state.direct_start_idx
-                                    n_offload = min(rem_layers, host_budget // max(1, est_layer_bytes))
-                                    if n_offload > 0:
-                                        if state.offload_controller is None:
-                                            state.offload_controller = AsyncPinnedOffloadController(
-                                                device=hs.device,
-                                                host_budget_bytes=host_budget,
-                                            )
-                                        else:
-                                            state.offload_controller.set_host_budget(host_budget)
-                                        state.offload_controller.reset_step()
-                                        state.offload_start_idx = state.direct_start_idx - n_offload
-                                        # Any remaining layers beyond host RAM safely standard-checkpoint (no k_mlp double-count).
-                                        state.mlp_direct_start_idx = state.offload_start_idx
-                                        if not state.offload_logged:
-                                            state.offload_logged = True
-                                            logger.info(
-                                                "Dense activation_offload armed: num_layers=%d tokens=%d "
-                                                "hbm_direct=%d offload_direct=%d ckpt=%d host_budget=%.1fGiB (local_ws=%d)",
-                                                state.num_layers,
-                                                num_tokens,
-                                                state.num_layers - state.direct_start_idx,
-                                                state.direct_start_idx - state.offload_start_idx,
-                                                state.offload_start_idx,
-                                                host_budget / (1024**3),
-                                                local_ws,
-                                            )
-                        elif state.offload_controller is not None:
-                            state.offload_controller.reset_step()
-                        if (
-                            state.offload_start_idx >= state.direct_start_idx
-                            and num_tokens != state.budget_logged_tokens
-                        ):
+                        if num_tokens != state.budget_logged_tokens:
                             state.budget_logged_tokens = num_tokens
                             full_attn_direct = sum(
                                 1 for idx in state.full_attn_indices if idx in state.full_direct_indices
@@ -1159,49 +792,14 @@ def _make_dense_budget_checkpoint_func(
                                 state.num_layers - len(state.full_direct_indices) - len(state.mlp_direct_indices),
                                 save_xdrop,
                             )
-                offload_active = (
-                    state.offload_start_idx < state.direct_start_idx and state.offload_controller is not None
-                )
-                if offload_active:
-                    trigger_layer = min(state.num_layers - 1, state.direct_start_idx + 1)
-                    if layer_idx >= state.direct_start_idx:
-                        layer._halo_ckpt_attn_only = False
-                        _GC_HITS["direct_hits"] += 1
-                        out = function(*args, **kwargs)
-                        if layer_idx == trigger_layer:
-                            first_t = out if isinstance(out, torch.Tensor) else (
-                                out[0] if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor) else None
-                            )
-                            if first_t is not None and first_t.requires_grad:
-                                ctrl = state.offload_controller
-                                first_t.register_hook(lambda grad, _c=ctrl: (_c.trigger_initial_prefetch(), grad)[1])
-                        return out
-                    if layer_idx >= state.offload_start_idx:
-                        layer._halo_ckpt_attn_only = False
-                        _GC_HITS["offload_direct_hits"] += 1
-                        with state.offload_controller.offload_layer(layer_idx):
-                            out = function(*args, **kwargs)
-                        if layer_idx == trigger_layer:
-                            first_t = out if isinstance(out, torch.Tensor) else (
-                                out[0] if isinstance(out, tuple) and out and isinstance(out[0], torch.Tensor) else None
-                            )
-                            if first_t is not None and first_t.requires_grad:
-                                ctrl = state.offload_controller
-                                first_t.register_hook(lambda grad, _c=ctrl: (_c.trigger_initial_prefetch(), grad)[1])
-                        return out
-                    if layer_idx >= state.mlp_direct_start_idx:
-                        layer._halo_ckpt_attn_only = True
-                        _GC_HITS["selective_direct_hits"] += 1
-                        return function(*args, **kwargs)
-                else:
-                    if layer_idx in state.full_direct_indices:
-                        layer._halo_ckpt_attn_only = False
-                        _GC_HITS["direct_hits"] += 1
-                        return function(*args, **kwargs)
-                    if layer_idx in state.mlp_direct_indices:
-                        layer._halo_ckpt_attn_only = True
-                        _GC_HITS["selective_direct_hits"] += 1
-                        return function(*args, **kwargs)
+                if layer_idx in state.full_direct_indices:
+                    layer._halo_ckpt_attn_only = False
+                    _GC_HITS["direct_hits"] += 1
+                    return function(*args, **kwargs)
+                if layer_idx in state.mlp_direct_indices:
+                    layer._halo_ckpt_attn_only = True
+                    _GC_HITS["selective_direct_hits"] += 1
+                    return function(*args, **kwargs)
             elif layer_idx == 0:
                 set_lora_save_xdrop_active(False)
         elif layer_idx == 0 and training_forward:
@@ -1230,9 +828,7 @@ def _rescope_dense_budget_on_reenable(model: nn.Module, *, reserve_gib: float) -
             ("activation_checkpointing_enable", "activation_checkpointing_kwargs"),
         ):
             enable = getattr(target, method, None)
-            if enable is None:
-                continue
-            if getattr(enable, "_dense_budget_reenable", False):
+            if enable is None or getattr(enable, "_dense_budget_reenable", False):
                 continue
 
             @functools.wraps(enable)
@@ -1257,14 +853,10 @@ def _rescope_dense_budget_on_reenable(model: nn.Module, *, reserve_gib: float) -
 def install_dense_budgeted_gc(
     model: nn.Module,
     *,
-    reserve_gib: float = 14.0,
+    reserve_gib: float = _DEFAULT_FSDP_RESERVE_GIB,
     hook_reenable: bool = True,
 ) -> int:
-    """Wrap each ``nn.ModuleList`` stack of checkpointed dense layers with per-step HBM-budgeted direct execution.
-
-    Grouping by ``nn.ModuleList`` keeps vision encoder stacks independent from text decoder stacks on multimodal
-    composites (e.g., Muse-Glimmer's 50-layer vision tower vs 52-layer text decoder).
-    """
+    """Wrap each ``nn.ModuleList`` stack of checkpointed dense layers with per-step HBM-budgeted direct execution."""
     wrapped = 0
     seen: set[int] = set()
     for module in model.modules():

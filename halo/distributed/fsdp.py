@@ -36,7 +36,8 @@ from torch.profiler import record_function
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.env import env_flag, env_int, env_non_negative_int
+from halo.env import env_flag
+from halo.models.gradient_checkpointing import register_fsdp_budget_sync
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -54,6 +55,12 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 _FSDP_POST_STEP_PREFETCH_HITS = 0
+_FSDP_POST_STEP_PREFETCH_ENABLED = True
+_FSDP_POST_STEP_PREFETCH_HOPS = 2
+_FSDP_LAYERS_PER_UNIT_OVERRIDE: int | None = None
+_FSDP_MAX_PENDING_ASYNC_RS = 1
+_FSDP_FIRST_UNIT_LAYERS = 4
+_FSDP_MAX_UNIT_BYTES = 4 * (1024**3)
 
 
 def get_fsdp_post_step_prefetch_hits() -> int:
@@ -72,7 +79,7 @@ def prefetch_fsdp2_root_for_next_step(model: nn.Module, *, max_hops: int | None 
     (or overlapped with EP expert AdamW) so weight unsharding overlaps remaining compute, step-boundary callbacks,
     metrics, and DataLoader latency under ZeRO-2."""
     global _FSDP_POST_STEP_PREFETCH_HITS
-    if not env_flag("HALO_FSDP_POST_STEP_PREFETCH", True):
+    if not _FSDP_POST_STEP_PREFETCH_ENABLED:
         return 0
     if not hasattr(model, "_get_fsdp_state"):
         return 0
@@ -85,7 +92,7 @@ def prefetch_fsdp2_root_for_next_step(model: nn.Module, *, max_hops: int | None 
     if root_group is not None:
         candidates.append(root_group)
         seen_ids.add(id(root_group))
-    hops = env_non_negative_int("HALO_FSDP_POST_STEP_PREFETCH_HOPS", 2) if max_hops is None else max(0, int(max_hops))
+    hops = _FSDP_POST_STEP_PREFETCH_HOPS if max_hops is None else max(0, int(max_hops))
     frontier: list[Any] = [state]
     visited_states: set[int] = {id(state)}
     for _ in range(hops):
@@ -119,6 +126,7 @@ def prefetch_fsdp2_root_for_next_step(model: nn.Module, *, max_hops: int | None 
         prefetched += 1
     _FSDP_POST_STEP_PREFETCH_HITS += prefetched
     return prefetched
+
 
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
@@ -331,7 +339,7 @@ def _layer_units(
 def layers_per_shard_group(reshard_after_forward: bool, *, device_type: str | None = None) -> int:
     if reshard_after_forward:
         return 1
-    override = env_int("HALO_FSDP_LAYERS_PER_UNIT", None)
+    override = _FSDP_LAYERS_PER_UNIT_OVERRIDE
     if override is not None and override > 0:
         return override
     if device_type is not None:
@@ -419,8 +427,6 @@ def _get_world_gloo_group() -> dist.ProcessGroup | None:
     """COLLECTIVE (world). Return a cached CPU Gloo group spanning the full world when the default group is NCCL,
     so small host-metadata all-reduces (e.g. multimodal grad-presence bitmasks) never stall or drain CUDA streams."""
     global _WORLD_GLOO_GROUP_CACHE
-    if not env_flag("HALO_FSDP_GLOO_GRAD_AGREE", True):
-        return None
     if not (dist.is_initialized() and dist.get_world_size() > 1):
         return None
     if dist.get_backend() != dist.Backend.NCCL:
@@ -435,6 +441,22 @@ def _get_world_gloo_group() -> dist.ProcessGroup | None:
         gloo_pg = None
     _WORLD_GLOO_GROUP_CACHE = (pg_key, gloo_pg)
     return gloo_pg
+
+
+def sync_fsdp_budget_max(num_tokens: int, alloc_now: int, device: torch.device) -> tuple[int, int]:
+    """COLLECTIVE (world). Synchronize Layer-0 ``[num_tokens, alloc_now]`` MAX across FSDP ranks over the cached
+    CPU Gloo group on CUDA so this 2-int metadata sync never stalls the CUDA stream or blocks FSDP AllGathers."""
+    gloo_pg = _get_world_gloo_group() if device.type == "cuda" else None
+    if gloo_pg is not None:
+        sync_vec = torch.tensor([num_tokens, alloc_now], device="cpu", dtype=torch.int64)
+        dist.all_reduce(sync_vec, op=dist.ReduceOp.MAX, group=gloo_pg)
+    else:
+        sync_vec = torch.tensor([num_tokens, alloc_now], device=device, dtype=torch.int64)
+        dist.all_reduce(sync_vec, op=dist.ReduceOp.MAX)
+    return int(sync_vec[0].item()), int(sync_vec[1].item())
+
+
+register_fsdp_budget_sync(sync_fsdp_budget_max)
 
 
 def _can_use_world_gloo_for_group(group: FSDPParamGroup) -> bool:
@@ -625,14 +647,14 @@ def _gradient_divide_factors_and_op(
     return predivide_factor, postdivide_factor, reduce_op
 
 
-_ASYNC_RS_COMM_CTXS: list[weakref.ref] = []
+_async_rs_comm_ctxs: list[weakref.ref] = []
 
 
 def _register_async_rs_comm_ctx(comm_ctx: Any) -> None:
     target_id = id(comm_ctx)
     live: list[weakref.ref] = []
     seen = False
-    for ref in _ASYNC_RS_COMM_CTXS:
+    for ref in _async_rs_comm_ctxs:
         obj = ref()
         if obj is not None:
             live.append(ref)
@@ -640,7 +662,7 @@ def _register_async_rs_comm_ctx(comm_ctx: Any) -> None:
                 seen = True
     if not seen:
         live.append(weakref.ref(comm_ctx))
-    _ASYNC_RS_COMM_CTXS[:] = live
+    _async_rs_comm_ctxs[:] = live
 
 
 @torch.no_grad()
@@ -700,17 +722,17 @@ def _drain_completed_async_rs(comm_ctx: Any) -> int:
 
 def drain_completed_fsdp2_async_rs() -> int:
     """Non-blocking drain of completed FSDP2 async ``reduce_scatter_tensor`` buffers across active comm contexts."""
-    if not _ASYNC_RS_COMM_CTXS:
+    if not _async_rs_comm_ctxs:
         return 0
     drained = 0
     live: list[weakref.ref] = []
-    for ref in list(_ASYNC_RS_COMM_CTXS):
+    for ref in list(_async_rs_comm_ctxs):
         comm_ctx = ref()
         if comm_ctx is None:
             continue
         live.append(ref)
         drained += _drain_completed_async_rs(comm_ctx)
-    _ASYNC_RS_COMM_CTXS[:] = live
+    _async_rs_comm_ctxs[:] = live
     return drained
 
 
@@ -815,7 +837,7 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
         with record_function(group._with_fqn("FSDP::post_backward_async_reduce")), torch.no_grad():
             _drain_completed_async_rs(comm_ctx)
             pending_existing = getattr(comm_ctx, "_halo_pending_rs", None)
-            max_pending = max(1, env_non_negative_int("HALO_FSDP_MAX_PENDING_ASYNC_RS", 1))
+            max_pending = max(1, _FSDP_MAX_PENDING_ASYNC_RS)
             if pending_existing:
                 while len(pending_existing) >= max_pending:
                     _finalize_async_rs_entry(pending_existing.pop(0))
@@ -842,11 +864,7 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
             rs_output_numel = rs_input_numel // world_size
             rs_input = torch.empty((rs_input_numel,), dtype=reduce_dtype, device=group.device)
             rs_output = rs_input.new_empty((rs_output_numel,))
-            rs_stream = (
-                getattr(comm_ctx, "reduce_scatter_stream", None)
-                if group.device.type == "cuda" and env_flag("HALO_FSDP_ASYNC_RS_COPY_STREAM", True)
-                else None
-            )
+            rs_stream = getattr(comm_ctx, "reduce_scatter_stream", None) if group.device.type == "cuda" else None
             if rs_stream is not None:
                 cur_stream = group.device_handle.current_stream()
                 rs_stream.wait_stream(cur_stream)
@@ -895,16 +913,6 @@ def _install_async_reduce_scatter(group: FSDPParamGroup) -> None:
             )
 
     def async_finalize_backward() -> None:
-        from halo.distributed.expert_parallel.moe_layer.grad_sync import (  # noqa: PLC0415
-            flush_all_deferred_expert_wgrads,
-            launch_pending_dp_average_grads,
-        )
-
-        # Launch any remaining EP DP-average bucket asynchronously on dp_stream, then run any deferred EP expert
-        # wgrad GEMMs on the compute stream BEFORE waiting on FSDP2's final reduce-scatters so the GEMMs overlap
-        # both root ReduceScatter and tail DP AllReduce instead of stalling behind _flush_pending_async_rs.
-        launch_pending_dp_average_grads()
-        flush_all_deferred_expert_wgrads()
         _flush_pending_async_rs(group.comm_ctx)
         orig_finalize_backward()
 
@@ -1177,11 +1185,7 @@ def _install_root_prefetch_hook_if_paramless(root: nn.Module) -> None:
             return
         for target_state in state._states_to_forward_prefetch:
             target_group = getattr(target_state, "_fsdp_param_group", None)
-            if (
-                target_group is not None
-                and not target_group.is_unsharded
-                and target_group._all_gather_result is None
-            ):
+            if target_group is not None and not target_group.is_unsharded and target_group._all_gather_result is None:
                 FSDPParamGroup._prefetch_unshard(target_group, "forward")
 
     root.register_forward_pre_hook(_root_prefetch, prepend=False, with_kwargs=True)
@@ -1234,13 +1238,13 @@ def apply_fsdp2_per_layer(
     split_off: list[str] = []
     isolated_vision_groups: list[nn.Module] = []
     device_type = getattr(dp_mesh, "device_type", None)
-    explicit_prefetch = env_flag("HALO_FSDP_EXPLICIT_PREFETCH", True)
-    async_prefetch = device_type == "cuda" and env_flag("HALO_FSDP_ASYNC_PREFETCH", True)
+    explicit_prefetch = True
+    async_prefetch = device_type == "cuda"
     isolate_vision = (
         device_type == "cuda"
         and not reshard_after_forward
         and config_declares_multimodality(getattr(model, "config", None))
-        and env_flag("HALO_FSDP_ISOLATE_VISION_TOWER", True)
+        and env_flag("HALO_MUSE_GLIMMER_OFFLOAD_FROZEN_VISION", True)
     )
 
     def _shard_isolated_vision(lm_head_mod: nn.Module | None) -> None:
@@ -1287,12 +1291,12 @@ def apply_fsdp2_per_layer(
         )
         layer_calls = module_calls(model)
         first_unit_layers = (
-            env_non_negative_int("HALO_FSDP_FIRST_UNIT_LAYERS", 4)
+            _FSDP_FIRST_UNIT_LAYERS
             if (device_type == "cuda" and not reshard_after_forward and per_unit >= 12 and len(trunk) > 12)
             else None
         )
         max_unit_bytes = (
-            env_non_negative_int("HALO_FSDP_MAX_UNIT_BYTES", 4 * (1024**3))
+            _FSDP_MAX_UNIT_BYTES
             if (device_type == "cuda" and not reshard_after_forward and layers_per_unit is None)
             else 0
         )
@@ -1328,7 +1332,7 @@ def apply_fsdp2_per_layer(
             for i in range(1, len(unit_roots)):
                 if hasattr(unit_roots[i], "set_modules_to_backward_prefetch"):
                     unit_roots[i].set_modules_to_backward_prefetch([unit_roots[i - 1]])
-        if model is not embed_backbone and device_type == "cuda" and env_flag("HALO_FSDP_SHARD_LM_HEAD", True):
+        if model is not embed_backbone and device_type == "cuda":
             lm_head = _find_untied_lm_head(model, embed_backbone, root_reserved, ignored_params)
         # Isolate vision/multimodal submodules BEFORE sharding ``embed_backbone`` (composites like
         # MuseGlimmerForConditionalGeneration place ``vision_tower`` inside ``embed_backbone = model.model``) and
@@ -1343,10 +1347,7 @@ def apply_fsdp2_per_layer(
             sharded += 1
             if explicit_prefetch and unit_roots:
                 _set_forward_prefetch(unit_roots[-1], [lm_head], async_prefetch=async_prefetch)
-            defer_lm_head_rs = not reshard_after_forward and env_flag("HALO_FSDP_DEFER_LM_HEAD_RS", False)
-            _install_lm_head_backbone_hook(embed_backbone, lm_head, defer_post_backward=defer_lm_head_rs)
-            if defer_lm_head_rs:
-                _defer_lm_head_post_backward(lm_head)
+            _install_lm_head_backbone_hook(embed_backbone, lm_head, defer_post_backward=False)
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "
@@ -1358,13 +1359,7 @@ def apply_fsdp2_per_layer(
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
-        if (
-            layers is not None
-            and explicit_prefetch
-            and unit_roots
-            and model is not embed_backbone
-            and env_flag("HALO_FSDP_PREFETCH_FIRST_UNIT", True)
-        ):
+        if layers is not None and explicit_prefetch and unit_roots and model is not embed_backbone:
             root_targets: list[nn.Module] = []
             if (
                 isinstance(embed_backbone, FSDPModule)
@@ -1375,7 +1370,7 @@ def apply_fsdp2_per_layer(
             _set_forward_prefetch(model, root_targets, async_prefetch=async_prefetch)
             _install_root_prefetch_hook_if_paramless(model)
 
-    if device_type == "cuda" and env_flag("HALO_FSDP_ASYNC_REDUCE_SCATTER", True):
+    if device_type == "cuda":
         for group in fsdp2_param_groups(model):
             _install_async_reduce_scatter(group)
 

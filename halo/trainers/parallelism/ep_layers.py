@@ -6,15 +6,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 
-import torch
-
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
-from halo.env import env_flag, env_int
-from halo.hardware import current_device
-from halo.kernels.nemotron_mamba_memopt import nemotron_mamba_memopt_enabled
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.moe.config_fields import has_routed_experts
-from halo.runtime.allocator import configure_cuda_allocator
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.trainer_rules import reject_ep_gradient_checkpointing
 
@@ -67,79 +61,6 @@ def require_ep_config(ep_config):
     return ep_config
 
 
-def _resolve_ep_adaptive_gc_thresholds(ep_config, parallelism_config) -> tuple[int, int]:
-    """Return ``(direct_max_tokens, selective_max_tokens)`` for ZeRO-2 EP on >=120 GiB GPUs, else ``(0, 0)``."""
-    if not (
-        env_flag("HALO_EP_ADAPTIVE_GC", True)
-        and ep_config is not None
-        and getattr(ep_config, "ep_size", 0) > 1
-        and not parallelism_config.is_pp_mode
-        and not parallelism_config.fsdp_reshard_after_forward
-        and torch.cuda.is_available()
-    ):
-        return 0, 0
-    total_gib = torch.cuda.get_device_properties(current_device()).total_memory / (1024**3)
-    default_direct = 8192 if total_gib >= 120.0 else 0
-    direct_max_tokens = max(0, env_int("HALO_EP_DIRECT_GC_MAX_TOKENS", default_direct))
-    if direct_max_tokens <= 0:
-        return 0, 0
-    default_selective = 24576 if total_gib >= 170.0 else (16384 if total_gib >= 120.0 else 0)
-    selective_max_tokens = max(0, env_int("HALO_EP_SELECTIVE_GC_MAX_TOKENS", default_selective))
-    if selective_max_tokens <= direct_max_tokens:
-        selective_max_tokens = 0
-    return direct_max_tokens, selective_max_tokens
-
-
-def _resolve_ep_high_gc_budget(
-    ep_config, parallelism_config, direct_max_tokens: int, selective_max_tokens: int
-) -> tuple[int, int]:
-    """Return ``(high_max_tokens, high_max_layers)`` for budgeted Attn+MoE direct-grad up to 49k tokens on >=120 GiB
-    ZeRO-2 EP GPUs, else ``(0, 0)``."""
-    if not (
-        direct_max_tokens > 0
-        and env_flag("HALO_EP_ADAPTIVE_GC", True)
-        and ep_config is not None
-        and getattr(ep_config, "ep_size", 0) > 1
-        and not parallelism_config.is_pp_mode
-        and not parallelism_config.fsdp_reshard_after_forward
-        and torch.cuda.is_available()
-    ):
-        return 0, 0
-    total_gib = torch.cuda.get_device_properties(current_device()).total_memory / (1024**3)
-    if total_gib < 120.0:
-        return 0, 0
-    high_max_tokens = max(0, env_int("HALO_EP_HIGH_GC_MAX_TOKENS", 49152))
-    if high_max_tokens <= max(direct_max_tokens, selective_max_tokens):
-        return 0, 0
-    # With programmatic expandable_segments + pure-HBM tiered memopt direct MoE FFN (bottom layers drop up_out on
-    # <170 GiB H200, keeping all 29 non-heavy layers direct with zero MoE checkpoint recompute spike).
-    default_layers = 29
-    high_max_layers = max(0, env_int("HALO_EP_HIGH_GC_MAX_LAYERS", default_layers))
-    if high_max_layers <= 0:
-        return 0, 0
-    return high_max_tokens, high_max_layers
-
-
-def _resolve_ep_high_mamba_budget(ep_config, parallelism_config, high_max_tokens: int) -> int:
-    """Return ``high_mamba_max_layers`` for budgeted Mamba-2 direct-grad up to ``high_max_tokens`` on >=120 GiB
-    ZeRO-2 EP GPUs, else ``0``."""
-    if not (
-        high_max_tokens > 0
-        and env_flag("HALO_EP_ADAPTIVE_GC", True)
-        and ep_config is not None
-        and getattr(ep_config, "ep_size", 0) > 1
-        and not parallelism_config.is_pp_mode
-        and not parallelism_config.fsdp_reshard_after_forward
-        and torch.cuda.is_available()
-    ):
-        return 0
-    total_gib = torch.cuda.get_device_properties(current_device()).total_memory / (1024**3)
-    if total_gib < 120.0:
-        return 0
-    default_mamba_layers = 23 if (total_gib >= 170.0 or nemotron_mamba_memopt_enabled()) else 0
-    return max(0, env_int("HALO_EP_HIGH_MAMBA_MAX_LAYERS", default_mamba_layers))
-
-
 class EPLayersMixin:
     # ``id(param)`` sets by name. FSDP2 replaces the Parameter objects it manages, so a set taken before
     # the wrap names dead objects: the wrap clears them all.
@@ -182,7 +103,6 @@ class EPLayersMixin:
     def _install_ep_gradient_checkpointing(self) -> None:
         """Enabled here rather than by HF: EP's recompute must replay the checkpoint frame's dispatch/combine results
         rather than issue a second DeepEP cycle."""
-        configure_cuda_allocator()
         ep_layers = self._ep_layers()
         if not ep_layers:
             return
@@ -206,28 +126,7 @@ class EPLayersMixin:
         use_reentrant = resolve_use_reentrant(config, model_config, gc_kwargs.get("use_reentrant"))
         # Explicit where nothing forces reentrancy too: the PP stage's checkpoint takes the value as given.
         gc_kwargs = {**gc_kwargs, "use_reentrant": bool(use_reentrant)}
-        direct_max_tokens, selective_max_tokens = _resolve_ep_adaptive_gc_thresholds(self._ep_config, config)
-        high_max_tokens, high_max_layers = _resolve_ep_high_gc_budget(
-            self._ep_config, config, direct_max_tokens, selective_max_tokens
-        )
-        high_mamba_max_layers = _resolve_ep_high_mamba_budget(self._ep_config, config, high_max_tokens)
-        gc_extra: dict[str, object] = {}
-        if direct_max_tokens > 0:
-            gc_extra["direct_max_tokens"] = direct_max_tokens
-        if selective_max_tokens > 0:
-            gc_extra["selective_max_tokens"] = selective_max_tokens
-        if high_max_tokens > 0 and high_max_layers > 0:
-            gc_extra["high_max_tokens"] = high_max_tokens
-            gc_extra["high_max_layers"] = high_max_layers
-            if high_mamba_max_layers > 0:
-                gc_extra["high_mamba_max_layers"] = high_mamba_max_layers
-        if gc_extra:
-            first_disp = getattr(ep_layers[0], "dispatcher", None)
-            first_group = getattr(first_disp, "dispatch_group", None)
-            first_topk = int(getattr(ep_layers[0], "top_k", 0) or 0)
-            if first_group is not None and first_topk > 0:
-                gc_extra["token_sync_spec"] = (first_group, first_topk)
-        enable_scoped_gradient_checkpointing(self.model, gradient_checkpointing_kwargs=gc_kwargs, **gc_extra)
+        enable_scoped_gradient_checkpointing(self.model, gradient_checkpointing_kwargs=gc_kwargs)
         # TRL's disable_gradient_checkpointing context manager re-enables GC from these kwargs on exit. Left on,
         # transformers' Trainer re-installs a bare checkpoint in train().
         apply_checkpointing_args(self.args, gc_kwargs, enabled=False)

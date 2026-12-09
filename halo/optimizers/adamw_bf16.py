@@ -17,7 +17,6 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
-from halo.env import env_flag, env_non_negative_int, env_positive_int
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -68,13 +67,14 @@ _MAX_TENSORS_PER_LAUNCH = 256
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
-# the GPU. Override at launch time via HALO_ADAM_BLOCKS_PER_PROGRAM.
+# the GPU.
 _BLOCKS_PER_PROGRAM = 16
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Kept at 32 so upstream TTGIR/PTX equivalence tests
 # compile against the lone-tensor baseline; runtime launches default to _DEFAULT_ADAM_MAX_REGISTERS (0 = uncapped,
-# fastest on H200 at 3.815 TB/s; override via HALO_ADAM_MAXNREG).
+# fastest on H200 at 3.815 TB/s).
 _ADAM_MAX_REGISTERS = 32
 _DEFAULT_ADAM_MAX_REGISTERS = 0
+_FAST_PLAN_ENABLED = True
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
@@ -82,11 +82,11 @@ _DIVISIBILITY_FLAGS = ("NUMEL_DIVISIBLE", "P_ALIGNED", "GRAD_ALIGNED", "EA_ALIGN
 
 
 def _blocks_per_program() -> int:
-    return env_positive_int("HALO_ADAM_BLOCKS_PER_PROGRAM", _BLOCKS_PER_PROGRAM)
+    return _BLOCKS_PER_PROGRAM
 
 
 def _adam_max_registers() -> int:
-    return env_non_negative_int("HALO_ADAM_MAXNREG", _DEFAULT_ADAM_MAX_REGISTERS)
+    return _DEFAULT_ADAM_MAX_REGISTERS
 
 
 @triton.constexpr_function
@@ -712,7 +712,7 @@ class _PinnedSlot:
 
 _PINNED_POOL_CAP = 64
 _PINNED_POOL_LOCK = threading.Lock()
-_PINNED_POOL: dict[tuple[int | None, torch.dtype], list[_PinnedSlot]] = defaultdict(list)
+_pinned_pool: dict[tuple[int | None, torch.dtype], list[_PinnedSlot]] = defaultdict(list)
 
 
 def _stage_to_device(cpu_tensor: Tensor, device: torch.device) -> Tensor:
@@ -726,7 +726,7 @@ def _stage_to_device(cpu_tensor: Tensor, device: torch.device) -> Tensor:
     key = (device.index, cpu_tensor.dtype)
     slot: _PinnedSlot | None = None
     with _PINNED_POOL_LOCK:
-        pool = _PINNED_POOL[key]
+        pool = _pinned_pool[key]
         for i, candidate in enumerate(pool):
             if not candidate.used or candidate.event.query():
                 slot = pool.pop(i)
@@ -744,7 +744,7 @@ def _stage_to_device(cpu_tensor: Tensor, device: torch.device) -> Tensor:
     slot.event.record(torch.cuda.current_stream(device))
     slot.used = True
     with _PINNED_POOL_LOCK:
-        _PINNED_POOL[key].append(slot)
+        _pinned_pool[key].append(slot)
     return gpu_tensor
 
 
@@ -886,7 +886,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     ) -> bool:
         if _launch_fused is not _DEFAULT_LAUNCH_FUSED:
             return False
-        if not env_flag("HALO_ADAMW_FAST_PLAN", True):
+        if not _FAST_PLAN_ENABLED:
             return False
         if plan.split_fsdp != split_fsdp:
             return False
@@ -1196,7 +1196,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         fast_meta = self._fast_param_meta
         step_mix_cache: dict[int, int] = {}
         div_val = _DIVISIBILITY.value
-        can_build_steady = env_flag("HALO_ADAMW_FAST_PLAN", True) and _launch_fused is _DEFAULT_LAUNCH_FUSED
+        can_build_steady = _FAST_PLAN_ENABLED and _launch_fused is _DEFAULT_LAUNCH_FUSED
         steady_meta_by_pid: dict[int, tuple[dict, Tensor, Tensor, int, int, bool]] = {}
         steady_fp32_records: list[tuple[Tensor, dict, int, bool]] = []
         for group_idx, group in enumerate(self.param_groups):
@@ -1384,7 +1384,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         index_dev = _stage_to_device(index_cpu, device)
                         hparams_dev = _stage_to_device(hparams_cpu, device)
                         out.append(
-                            (chunk, index_cpu, hparams_cpu, index_dev, hparams_dev, num_programs, _tensors_per_launch(device))
+                            (
+                                chunk,
+                                index_cpu,
+                                hparams_cpu,
+                                index_dev,
+                                hparams_dev,
+                                num_programs,
+                                _tensors_per_launch(device),
+                            )
                         )
                     return out
 
@@ -1448,7 +1456,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     index_dev = _stage_to_device(index_cpu, device)
                     hparams_dev = _stage_to_device(hparams_cpu, device)
                     staged.append(
-                        (chunk, index_cpu, hparams_cpu, index_dev, hparams_dev, num_programs, _tensors_per_launch(device))
+                        (
+                            chunk,
+                            index_cpu,
+                            hparams_cpu,
+                            index_dev,
+                            hparams_dev,
+                            num_programs,
+                            _tensors_per_launch(device),
+                        )
                     )
                 for chunk, _, _, index_dev, hparams_dev, num_programs, table_size in staged:
                     _launch_fused(chunk, index_dev, hparams_dev, num_programs, grad_scale, skip, table_size)

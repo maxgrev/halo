@@ -1,14 +1,7 @@
 """Fused vectorized Triton kernels for Meta Muse-Glimmer-30B text decoder layers.
 
-Covers the four non-GEMM hotspots exposed by Chrome-trace profiling on 1x H200:
-1. Centered ``(1 + w)`` RMSNorm, ``MuseGlimmerRMSNorm`` (weighted & weightless), fused
-   ``post_norm(x) + residual``, and fused sandwich ``post_norm(x) + residual -> pre_norm(res)``
-   supporting ``hidden_size = 6656`` (up to ``8192`` in a single register-resident pass) with a
-   frozen-weight backward fast path that skips ``dW`` reduction when ``not weight.requires_grad``.
-2. Fused weightless QK-RMSNorm + ``qk_scale_factor`` + optional RoPE + ``[B, S, H, D] -> [B, H, S, D]``
-   layout transpose in a single combined Q+K launch (handles both RoPE and NoPE layers).
-3. Fused attention output sigmoid gate ``attn_out * sigmoid(gate)``.
-4. Fused SwiGLU ``silu(gate) * up``.
+Owns centered/uncentered RMSNorm, fused residual-add and sandwich norms, fused QK-RMSNorm + RoPE + layout transpose,
+attention output sigmoid gating, and SwiGLU (including MemOpt dense ``down_proj``) on CUDA.
 """
 
 from __future__ import annotations
@@ -16,7 +9,6 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributed.tensor import DTensor
 
 from halo.env import env_flag
 
@@ -32,7 +24,7 @@ except ImportError:
 
 _MAX_FUSED_HIDDEN = 8192
 _DEFAULT_SM_COUNT = 132
-_SM_COUNT_CACHE: dict[int, int] = {}
+_sm_count_cache: dict[int, int] = {}
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 _COUNTS: dict[str, int] = {
@@ -47,14 +39,23 @@ _COUNTS: dict[str, int] = {
 }
 
 
+def _is_dtensor(t: object) -> bool:
+    """Sharding-agnostic DTensor check without importing ``torch.distributed`` inside ``halo.kernels``."""
+    return (
+        type(t) is not torch.Tensor
+        and type(t) is not nn.Parameter
+        and (hasattr(t, "_local_tensor") or hasattr(t, "device_mesh"))
+    )
+
+
 def muse_glimmer_kernels_enabled() -> bool:
     """Dynamic toggle so in-process A/B benchmarks can disable without reloading."""
     return env_flag("HALO_MUSE_GLIMMER_KERNELS", True)
 
 
 def muse_glimmer_memopt_swiglu_dense_enabled() -> bool:
-    """Dynamic toggle for non-LoRA MemOpt SwiGLU + dense ``down_proj`` (drops saved ``swiglu_out``)."""
-    return env_flag("HALO_MUSE_GLIMMER_MEMOPT_SWIGLU_DENSE", True)
+    """True when non-LoRA MemOpt SwiGLU + dense ``down_proj`` (dropping saved ``swiglu_out``) is active."""
+    return muse_glimmer_kernels_enabled()
 
 
 def get_muse_glimmer_kernel_counts() -> dict[str, int]:
@@ -70,10 +71,10 @@ def reset_muse_glimmer_kernel_counts() -> None:
 
 def _get_sm_count(device: torch.device) -> int:
     idx = device.index if device.index is not None else torch.cuda.current_device()
-    sm = _SM_COUNT_CACHE.get(idx)
+    sm = _sm_count_cache.get(idx)
     if sm is None:
         sm = torch.cuda.get_device_properties(idx).multi_processor_count or _DEFAULT_SM_COUNT
-        _SM_COUNT_CACHE[idx] = sm
+        _sm_count_cache[idx] = sm
     return sm
 
 
@@ -104,7 +105,7 @@ def _can_fuse_norm(x: torch.Tensor, weight: torch.Tensor | None = None) -> bool:
         return False
     if not x.is_cuda or x.dtype not in _SUPPORTED_DTYPES:
         return False
-    if isinstance(x, DTensor) or isinstance(weight, DTensor):
+    if _is_dtensor(x) or _is_dtensor(weight):
         return False
     if x.ndim < 1 or x.shape[-1] == 0 or x.shape[-1] > _MAX_FUSED_HIDDEN:
         return False
@@ -1239,7 +1240,7 @@ def muse_glimmer_centered_norm_add(
         and residual.is_cuda
         and residual.dtype == x.dtype
         and residual.shape == x.shape
-        and not isinstance(residual, DTensor)
+        and not _is_dtensor(residual)
     ):
         return _MuseGlimmerCenteredNormAddFn.apply(x, residual, weight, float(eps))
     return residual + muse_glimmer_rms_norm(x, weight, eps, centered=True)
@@ -1260,9 +1261,7 @@ def muse_glimmer_sandwich_norm_add_norm(
         and residual.dtype == x.dtype
         and residual.shape == x.shape
     ):
-        return _MuseGlimmerSandwichNormAddNormFn.apply(
-            x, residual, w_post, float(eps_post), w_pre, float(eps_pre)
-        )
+        return _MuseGlimmerSandwichNormAddNormFn.apply(x, residual, w_post, float(eps_post), w_pre, float(eps_pre))
     res_mid = residual + muse_glimmer_rms_norm(x, w_post, eps_post, centered=True)
     return res_mid, muse_glimmer_rms_norm(res_mid, w_pre, eps_pre, centered=True)
 
@@ -1291,8 +1290,8 @@ def muse_glimmer_qk_norm_rope(
         and D % 2 == 0
         and (half_d & (half_d - 1)) == 0
         and half_d <= 256
-        and not isinstance(q_bshd, DTensor)
-        and not isinstance(k_bshd, DTensor)
+        and not _is_dtensor(q_bshd)
+        and not _is_dtensor(k_bshd)
         and (
             (cos is None and sin is None)
             or (
@@ -1330,8 +1329,8 @@ def muse_glimmer_sigmoid_gate(attn_out: torch.Tensor, gate: torch.Tensor) -> tor
         and attn_out.dtype == gate.dtype
         and attn_out.dtype in _SUPPORTED_DTYPES
         and attn_out.shape == gate.shape
-        and not isinstance(attn_out, DTensor)
-        and not isinstance(gate, DTensor)
+        and not _is_dtensor(attn_out)
+        and not _is_dtensor(gate)
     ):
         return _MuseGlimmerSigmoidGateFn.apply(attn_out, gate)
     return attn_out * torch.sigmoid(gate)
@@ -1347,8 +1346,8 @@ def muse_glimmer_swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         and gate.dtype == up.dtype
         and gate.dtype in _SUPPORTED_DTYPES
         and gate.shape == up.shape
-        and not isinstance(gate, DTensor)
-        and not isinstance(up, DTensor)
+        and not _is_dtensor(gate)
+        and not _is_dtensor(up)
     ):
         return _MuseGlimmerSwiGLUFn.apply(gate, up)
     return F.silu(gate) * up
@@ -1364,7 +1363,7 @@ def muse_glimmer_swiglu_packed(gate_up: torch.Tensor) -> torch.Tensor:
         and gate_up.ndim >= 2
         and gate_up.shape[-1] > 0
         and gate_up.shape[-1] % 2 == 0
-        and not isinstance(gate_up, DTensor)
+        and not _is_dtensor(gate_up)
     ):
         return _MuseGlimmerSwiGLUPackedFn.apply(gate_up)
     g, u = gate_up.chunk(2, dim=-1)
@@ -1383,9 +1382,7 @@ class _MuseGlimmerSwiGLUDownDenseFn(torch.autograd.Function):
         else:
             swiglu = torch.empty_like(g2d)
             n_elems = g2d.numel()
-            _mg_swiglu_fwd_kernel[(triton.cdiv(n_elems, 1024),)](
-                g2d, u2d, swiglu, n_elems, BLOCK=1024, num_warps=4
-            )
+            _mg_swiglu_fwd_kernel[(triton.cdiv(n_elems, 1024),)](g2d, u2d, swiglu, n_elems, BLOCK=1024, num_warps=4)
             y2d = torch.mm(swiglu, w_down.t())
             del swiglu
         _COUNTS["swiglu_down_dense"] += 1
@@ -1437,9 +1434,7 @@ class _MuseGlimmerSwiGLUDownDenseFn(torch.autograd.Function):
         return dg, du, dw
 
 
-def muse_glimmer_swiglu_down_dense(
-    down_proj: nn.Module, gate: torch.Tensor, up: torch.Tensor
-) -> torch.Tensor | None:
+def muse_glimmer_swiglu_down_dense(down_proj: nn.Module, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor | None:
     """Compute ``down_proj(silu(gate) * up)`` for a plain dense ``nn.Linear`` without saving ``swiglu_out``."""
     if not (
         _HAS_TRITON
@@ -1452,8 +1447,8 @@ def muse_glimmer_swiglu_down_dense(
         and gate.dtype == up.dtype
         and gate.device == up.device
         and gate.dtype in _SUPPORTED_DTYPES
-        and not isinstance(gate, DTensor)
-        and not isinstance(up, DTensor)
+        and not _is_dtensor(gate)
+        and not _is_dtensor(up)
         and type(down_proj) is nn.Linear
         and down_proj.bias is None
         and not hasattr(down_proj, "lora_A")
@@ -1474,7 +1469,7 @@ def muse_glimmer_swiglu_down_dense(
     if (
         not isinstance(w, torch.Tensor)
         or not w.is_cuda
-        or isinstance(w, DTensor)
+        or _is_dtensor(w)
         or hasattr(w, "_local_tensor")
         or w.ndim != 2
         or w.dtype != gate.dtype

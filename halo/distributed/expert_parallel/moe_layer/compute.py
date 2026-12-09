@@ -171,11 +171,7 @@ class EPExpertComputeMixin:
                 if grouped:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
-                    wire_padded_cols = self._wire_padded_cols(hidden)
-                    if wire_padded_cols:
-                        warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype, wire_padded_cols)
-                    else:
-                        warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -237,15 +233,6 @@ class EPExpertComputeMixin:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
-    def _wire_padded_cols(self, hidden: int) -> int:
-        """Return the backend's padded wire width when DeepEP pads ``hidden``, else ``0``."""
-        backend = getattr(getattr(self, "dispatcher", None), "backend", None)
-        if backend is not None and getattr(backend, "_needs_pad", False):
-            padded = int(getattr(backend, "_padded_hidden", 0))
-            if padded > hidden:
-                return padded
-        return 0
-
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -264,15 +251,6 @@ class EPExpertComputeMixin:
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
-        wire_padded_cols = self._wire_padded_cols(tokens.shape[-1])
-        if wire_padded_cols and getattr(MoEWeightedUnpermute, "_supports_wire_pad", False):
-            return MoEWeightedUnpermute.apply(
-                expert_out.to(output_dtype).contiguous(),
-                sorted_weights.to(output_dtype),
-                sorted_token_idx,
-                inv_map,
-                wire_padded_cols,
-            )
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
         )
@@ -307,27 +285,13 @@ class EPExpertComputeMixin:
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
-        sync_free = (
-            self.ep_size > 1
-            and recv_counts is None
-            and bool(getattr(getattr(getattr(self, "dispatcher", None), "backend", None), "_allow_sync_free_counts", False))
-        )
-        counts = None if sync_free else (self._require_recv_counts(recv_counts) if self.ep_size > 1 else None)
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts, allow_nonlocal=sync_free
+            experts, weights, self.experts_per_rank, counts
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
-        wire_padded_cols = self._wire_padded_cols(tokens.shape[-1])
-        active_n_ptr = offs[-1:] if (sync_free and tokens.is_cuda) else None
-        if active_n_ptr is not None:
-            sorted_tokens = MoEGatherPermute.apply(
-                tokens, sorted_token_idx, inv_map, wire_padded_cols if getattr(MoEGatherPermute, "_supports_wire_pad", False) else 0, active_n_ptr
-            )
-        elif wire_padded_cols and getattr(MoEGatherPermute, "_supports_wire_pad", False):
-            sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, wire_padded_cols)
-        else:
-            sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
         return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
 
     def _expert_proj(

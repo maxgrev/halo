@@ -5,10 +5,9 @@ from __future__ import annotations
 import math
 
 import torch
-import torch.distributed as dist
 
 from halo.distributed.expert_parallel.deepep.settings import EP_CAPACITY_DEDUP
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_non_negative_int
 
 # DeepEP V1 (legacy) drives its CUDA-IPC buffer over at most this many NVLink peers; its NVSHMEM
 # internode path is not wired up here, hence ``num_rdma_bytes=0``.
@@ -42,123 +41,22 @@ class CapacityScope:
         # id(group) -> (group, generation, top_k, capacity). The group is held because its id is the
         # key, which the allocator could otherwise recycle onto a rebuilt group.
         self._entries: dict[int, tuple[object, int, int, int]] = {}
-        # id(group) -> (group, target_generation, top_k, local_tokens, work, buf, host_buf, done_evt) for async MAX.
-        self._pending: dict[
-            int,
-            tuple[object, int, int, int, object, torch.Tensor, torch.Tensor | None, object | None],
-        ] = {}
-        self._scalar_bufs: dict[tuple[str, int | None], torch.Tensor] = {}
-        self._cap_streams: dict[int, torch.cuda.Stream] = {}
-        self._pinned_host_bufs: dict[int, torch.Tensor] = {}
-        self._done_events: dict[int, torch.cuda.Event] = {}
-
-    def _get_scalar_buf(self, device: torch.device) -> torch.Tensor:
-        key = (device.type, device.index)
-        buf = self._scalar_bufs.get(key)
-        if buf is None:
-            buf = torch.empty((1,), device=device, dtype=torch.int64)
-            self._scalar_bufs[key] = buf
-        return buf
-
-    def _get_cuda_async_resources(
-        self, device: torch.device
-    ) -> tuple[torch.cuda.Stream, torch.Tensor, torch.cuda.Event]:
-        idx = device.index if device.index is not None else torch.cuda.current_device()
-        stream = self._cap_streams.get(idx)
-        if stream is None:
-            stream = torch.cuda.Stream(device=idx)
-            self._cap_streams[idx] = stream
-        host_buf = self._pinned_host_bufs.get(idx)
-        if host_buf is None:
-            host_buf = torch.empty((1,), dtype=torch.int64, pin_memory=True)
-            self._pinned_host_bufs[idx] = host_buf
-        evt = self._done_events.get(idx)
-        if evt is None:
-            evt = torch.cuda.Event()
-            self._done_events[idx] = evt
-        return stream, host_buf, evt
 
     def bump(self) -> None:
         self.generation += 1
 
-    def prefetch_async(
-        self,
-        group,
-        group_id: int,
-        top_k: int,
-        local_tokens: int,
-        device: torch.device,
-        *,
-        generation: int | None = None,
-    ) -> bool:
-        """Launch a non-blocking ``MAX`` all-reduce for ``local_tokens`` on a dedicated side stream with pinned D2H
-        readback so ``lookup()`` never synchronizes the main compute stream."""
-        if not (EP_CAPACITY_DEDUP and env_flag("HALO_EP_ASYNC_CAPACITY_PREFETCH", True)):
-            return False
-        if group is None or top_k <= 0 or local_tokens <= 0 or not dist.is_initialized():
-            return False
-        if dist.get_world_size(group) <= 1:
-            return False
-        target_gen = self.generation if generation is None else int(generation)
-        prev = self._pending.pop(group_id, None)
-        if prev is not None:
-            if prev[7] is not None:
-                prev[7].synchronize()
-            elif prev[4] is not None:
-                prev[4].wait()
-        buf = self._get_scalar_buf(device)
-        if device.type == "cuda" and torch.cuda.is_available():
-            cap_stream, host_buf, done_evt = self._get_cuda_async_resources(device)
-            with torch.cuda.stream(cap_stream):
-                buf.fill_(int(local_tokens))
-                work = dist.all_reduce(buf, op=dist.ReduceOp.MAX, group=group, async_op=True)
-                if work is not None:
-                    work.wait()
-                host_buf.copy_(buf, non_blocking=True)
-                done_evt.record(cap_stream)
-            self._pending[group_id] = (group, target_gen, int(top_k), int(local_tokens), None, buf, host_buf, done_evt)
-            return True
-        buf.fill_(int(local_tokens))
-        work = dist.all_reduce(buf, op=dist.ReduceOp.MAX, group=group, async_op=True)
-        self._pending[group_id] = (group, target_gen, int(top_k), int(local_tokens), work, buf, None, None)
-        return True
-
-    def lookup(self, group_id: int, top_k: int, *, expected_local_tokens: int | None = None) -> int | None:
+    def lookup(self, group_id: int, top_k: int) -> int | None:
         entry = self._entries.get(group_id)
-        if entry is not None and entry[1] == self.generation and entry[2] == top_k:
-            return entry[3]
-        pending = self._pending.get(group_id)
-        if pending is not None and pending[1] == self.generation and pending[2] == top_k:
-            group, _gen, _tk, prefetched_local, work, buf, host_buf, done_evt = self._pending.pop(group_id)
-            if done_evt is not None and host_buf is not None:
-                done_evt.synchronize()
-                val = int(host_buf[0].item())
-            else:
-                if work is not None:
-                    work.wait()
-                val = int(buf.item())
-            if expected_local_tokens is None or prefetched_local == expected_local_tokens:
-                needed = ep_dispatch_capacity(val)
-                self._entries[group_id] = (group, self.generation, top_k, needed)
-                return needed
-        return None
+        if entry is None or entry[1] != self.generation or entry[2] != top_k:
+            return None
+        return entry[3]
 
     def store(self, group, group_id: int, top_k: int, capacity: int) -> None:
         self._entries[group_id] = (group, self.generation, top_k, capacity)
 
     def clear(self) -> None:
         """Drop every entry and the groups they hold (EP teardown)."""
-        for pending in self._pending.values():
-            if pending[7] is not None:
-                pending[7].synchronize()
-            elif pending[4] is not None:
-                pending[4].wait()
-        self._pending.clear()
         self._entries.clear()
-        self._scalar_bufs.clear()
-        self._cap_streams.clear()
-        self._pinned_host_bufs.clear()
-        self._done_events.clear()
 
 
 capacity_scope = CapacityScope()

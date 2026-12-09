@@ -5,8 +5,7 @@
 - Fast live ``clip_grad_norm_`` parameter walk, cached FSDP shard group, and active-bucket norm computation
 - Version-checked CPU batch pre-stamping (all-ones mask, mask sum, unmasked label count, small ``cu_seq_lens_q``)
 - Single-row ``_compensated_sum`` parity and Gloo-routed ``world_sums``
-- CPU Gloo ``_agree_unsharded_grad_presence`` in FSDP2
-- Cached ``_classify_deferred_params`` in ``GradientSyncMixin``
+- CPU Gloo ``_agree_unsharded_grad_presence`` and ``sync_fsdp_budget_max`` in FSDP2
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ import torch
 import torch.nn as nn
 
 from halo.distributed import fsdp
-from halo.models import gradient_checkpointing as gc_mod
+from halo.trainers import distributed_trainer as trainer_mod
 from halo.trainers.distributed_trainer import (
     ALL_ONES_MASK_VERSION_ATTR,
     CPU_CU_SEQLENS_VERSION_ATTR,
@@ -117,8 +116,8 @@ def test_fast_model_train_short_circuits_and_invalidates_on_eval():
     assert model.training
 
 
-def test_fast_model_train_respects_env_disable(monkeypatch):
-    monkeypatch.setenv("HALO_FAST_MODEL_TRAIN", "0")
+def test_fast_model_train_respects_flag_disable(monkeypatch):
+    monkeypatch.setattr(trainer_mod, "_FAST_MODEL_TRAIN_ENABLED", False)
     model = _TinyModel()
     trainer = _MinimalTrainer(model)
     trainer._install_fast_model_train()
@@ -417,33 +416,6 @@ def test_agree_unsharded_grad_presence_uses_gloo_group_on_cpu():
     assert p2.grad is None
 
 
-# ---------------------------------------------------------------------------
-# 7. GradientSyncMixin._classify_deferred_params cache
-# ---------------------------------------------------------------------------
-
-
-def test_classify_deferred_params_caches_and_invalidates():
-    model = _TinyModel()
-    trainer = _MinimalTrainer(model)
-    ep_cfg = SimpleNamespace(is_deferred_dp=False)
-    calls = 0
-    orig_named = model.named_parameters
-
-    def counting_named(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return orig_named(*args, **kwargs)
-
-    model.named_parameters = counting_named
-    r1 = trainer._classify_deferred_params(ep_cfg)
-    r2 = trainer._classify_deferred_params(ep_cfg)
-    assert r1 is r2 and calls == 1
-
-    trainer._param_id_caches.clear()
-    r3 = trainer._classify_deferred_params(ep_cfg)
-    assert calls == 2 and len(r3[1]) == len(list(orig_named()))
-
-
 def test_gc_layer0_fsdp_budget_sync_uses_cpu_gloo_on_cuda():
     fake_gloo = object()
     seen = []
@@ -454,10 +426,10 @@ def test_gc_layer0_fsdp_budget_sync_uses_cpu_gloo_on_cuda():
         tensor[1] = 42_000_000_000
 
     with (
-        patch.object(gc_mod, "_get_world_gloo_group", return_value=fake_gloo),
-        patch("halo.models.gradient_checkpointing.dist.all_reduce", side_effect=fake_all_reduce),
+        patch.object(fsdp, "_get_world_gloo_group", return_value=fake_gloo),
+        patch("halo.distributed.fsdp.dist.all_reduce", side_effect=fake_all_reduce),
     ):
-        max_toks, max_alloc = gc_mod._sync_fsdp_budget_max(4096, 30_000_000_000, torch.device("cuda", 0))
+        max_toks, max_alloc = fsdp.sync_fsdp_budget_max(4096, 30_000_000_000, torch.device("cuda", 0))
 
     assert seen == [("cpu", torch.int64, fake_gloo, [4096, 30_000_000_000])]
     assert (max_toks, max_alloc) == (8192, 42_000_000_000)

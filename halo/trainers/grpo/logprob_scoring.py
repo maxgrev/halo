@@ -34,7 +34,6 @@ from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.full_logits_memory import LogitsWidth, verify_full_logits_fit
 from halo.trainers.grpo.packed_forward import build_packed_rows
-from halo.trainers.grpo.rounds.packed_rules import resolve_dispatch_ceiling
 from halo.trainers.head_projection import HeadProjector, OutputEmbedding, resolve_output_embedding
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
 
@@ -379,27 +378,6 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
                 unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head
             )
             return logps, entropies, None
-        can_pack_offline = getattr(self, "_can_pack_offline_microbatches", None)
-        if (
-            can_pack_offline is not None
-            and self._armed_completion_term is None
-            and input_ids.size(0) > 1
-            and can_pack_offline(unwrapped_model)
-        ):
-            spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
-            parallelism = getattr(self, "parallelism_config", None)
-            ceiling = resolve_dispatch_ceiling(parallelism) if parallelism is not None else None
-            if ceiling is None or sum(hi - lo for lo, hi in spans) <= ceiling:
-                logps, entropies = self._packed_logps(
-                    unwrapped_model,
-                    input_ids,
-                    attention_mask,
-                    logits_to_keep,
-                    compute_entropy,
-                    head,
-                    precomputed_spans=(spans, n_comps),
-                )
-                return logps, entropies, None
         dense = rows_forward_densely(unwrapped_model, batch_size)
         spans, completions = self._row_spans_for(attention_mask, logits_to_keep) if dense else ([], [])
         term = self._armed_completion_term
@@ -441,24 +419,12 @@ class LogprobScoringMixin(HiddenStateForwardMixin):
         entropies = torch.cat(all_entropies, dim=0) if compute_entropy else None
         return logps, entropies, torch.cat(term_values) if term is not None else None
 
-    def _packed_logps(
-        self,
-        unwrapped_model,
-        input_ids,
-        attention_mask,
-        logits_to_keep,
-        compute_entropy,
-        head,
-        *,
-        precomputed_spans: tuple[list[tuple[int, int]], list[int]] | None = None,
-    ):
+    def _packed_logps(self, unwrapped_model, input_ids, attention_mask, logits_to_keep, compute_entropy, head):
         """All rows handed in as one flattened varlen backbone call (their ``batch_size`` chunking ignored: the caller
         picked the micro-batch). Each row's positions restart at 0, so it scores as it does alone."""
         if self._armed_completion_term is not None:
             raise RuntimeError("Packed micro-batches score no completion term for a loss that needs one.")
-        spans, n_comps = (
-            self._row_spans_for(attention_mask, logits_to_keep) if precomputed_spans is None else precomputed_spans
-        )
+        spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
         rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped_model.config))
         hidden = self._packed_hidden_state(unwrapped_model, rows)

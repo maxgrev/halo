@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn as nn
+import transformers.trainer as hf_trainer
 
 from halo.env import env_flag
 from halo.optimizers import adamw_bf16
@@ -21,7 +22,6 @@ from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from halo.trainers.metrics import world_metrics as wm_mod
 from halo.trainers.metrics.world_metrics import WorldMetrics
-
 
 # ---------------------------------------------------------------------------
 # 1. env_flag fast-path live coherence
@@ -76,9 +76,7 @@ def test_world_metrics_staged_flush_matches_eager_and_invalidates_on_record():
     rank_fold = wm_mod._RankFold(wm_fast._records)
     schema = wm_mod._schema(wm_fast._records)
     tensor_addrs = tuple(sorted(addr for addr, val in rank_fold._folded.items() if torch.is_tensor(val)))
-    pinned = torch.tensor(
-        [float(rank_fold._folded[addr].item()) for addr in tensor_addrs], dtype=torch.float64
-    )
+    pinned = torch.tensor([float(rank_fold._folded[addr].item()) for addr in tensor_addrs], dtype=torch.float64)
     wm_fast._staged_pinned = pinned
     wm_fast._staged_snapshot = (len(wm_fast._records), schema, rank_fold, tensor_addrs)
     wm_fast.mark_staged_ready()
@@ -103,8 +101,6 @@ def test_world_metrics_staged_flush_matches_eager_and_invalidates_on_record():
 
 
 def test_step_guard_patches_transformers_nested_gather_and_grad_norm(monkeypatch):
-    import transformers.trainer as hf_trainer
-
     seen: dict[str, object] = {}
 
     class _Base:
@@ -165,7 +161,7 @@ class _FakeCudaParam(nn.Parameter):
 
 
 def _run_mocked_fused_steps(monkeypatch, *, fast_plan: bool, include_fp32: bool):
-    monkeypatch.setenv("HALO_ADAMW_FAST_PLAN", "1" if fast_plan else "0")
+    monkeypatch.setattr(adamw_bf16, "_FAST_PLAN_ENABLED", fast_plan)
     monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda _dev: 256)
     monkeypatch.setattr(adamw_bf16, "_stage_to_device", lambda t, _dev: t.clone())
 
@@ -255,3 +251,7 @@ def test_adamw_steady_plan_bit_exact_parity_and_fallback(monkeypatch, include_fp
         for row in (0, 1, 2):
             assert torch.equal(fi[row], ri[row]), f"index row {row} mismatch"
         assert torch.equal(fh, rh), "hparams mismatch"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
