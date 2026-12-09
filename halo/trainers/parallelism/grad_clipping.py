@@ -58,7 +58,12 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
     target_device = torch.device(device)
-    if target_device.type == "cuda" and fused_grad_norm_available() and fused_grad_norm_enabled():
+    if (
+        target_device.type == "cuda"
+        and all(s.is_cuda for s in shards)
+        and fused_grad_norm_available()
+        and fused_grad_norm_enabled()
+    ):
         return fused_local_grad_norm_sq(shards, device=target_device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
@@ -214,12 +219,12 @@ class GradientClippingMixin:
             if norm_type != 2:
                 return base_clip(parameters, max_norm, norm_type)
             params = self._fast_trainable_clip_params(parameters)
-            device = current_device()
             if not params:
-                return torch.zeros((), device=device, dtype=torch.float32)
+                return torch.zeros((), device=current_device(), dtype=torch.float32)
             shards = local_grad_shards(params)
             if not shards:
-                return torch.zeros((), device=device, dtype=torch.float32)
+                return torch.zeros((), device=params[0].device, dtype=torch.float32)
+            device = shards[0].device
             local_sq = local_grad_norm_sq(shards, device=device)
             total_norm = local_sq.sqrt()
             if not is_clipping_enabled(max_norm):
