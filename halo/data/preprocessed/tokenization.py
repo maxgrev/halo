@@ -47,7 +47,6 @@ from halo.data.vlm_render import (
     resolve_image_token_ids,
     run_vlm_processor,
 )
-from halo.env import env_flag
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.model_preparation import find_generation_config
 from halo.model_loading.tokenizer_backend import install_processor_backend, resolve_tokenizer_backend
@@ -246,8 +245,7 @@ def _fast_tokenize_text_dataset(
     Returns ``None`` when the input or tokenizer is not eligible, falling back cleanly to ``coordinated_map``.
     """
     if not (
-        env_flag("HALO_FAST_TEXT_TOKENIZE", True)
-        and config.mode == "text"
+        config.mode == "text"
         and not config.train_on_completions_only
         and config.tokenizer_backend == "hf"
         and isinstance(dataset, Dataset)
@@ -281,31 +279,30 @@ def _fast_tokenize_text_dataset(
     truncate = not config.pack_sequences
     cap = (config.max_length - 1 if add_eos else config.max_length) if truncate else None
 
-    if env_flag("HALO_FAST_NATIVE_BPE", True):
-        native_result = try_tokenize_arrow_text_column(
-            text_col,
-            tokenizer.backend_tokenizer,
-            eos_id=eos_id,
-            add_eos=add_eos,
-            cap=cap,
-            workers=workers,
-            include_attention_mask=include_attention_mask,
-            tokenizer_json_path=getattr(tokenizer, "_halo_tokenizer_json_path", None),
-        )
-        if native_result is not None:
-            native_ds, filtered_len = native_result
-            logger.info(f"[{op_name}] Main (rank {rank}) completed")
-            if n_rows > 0 and filtered_len == 0:
-                raise ValueError(
-                    f"Every example in the '{split_name}' split was dropped during tokenization "
-                    f"({n_rows} → 0). The usual cause is a wrong field name (check conversation_field / text_field) "
-                    f"or an assistant_message_template that does not match the rendered assistant turn, "
-                    f"not max_length={config.max_length}. Inspect one raw example against the config."
-                )
-            report_rejected_rows(
-                n_rows, filtered_len, f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
+    native_result = try_tokenize_arrow_text_column(
+        text_col,
+        tokenizer.backend_tokenizer,
+        eos_id=eos_id,
+        add_eos=add_eos,
+        cap=cap,
+        workers=workers,
+        include_attention_mask=include_attention_mask,
+        tokenizer_json_path=getattr(tokenizer, "_halo_tokenizer_json_path", None),
+    )
+    if native_result is not None:
+        native_ds, filtered_len = native_result
+        logger.info(f"[{op_name}] Main (rank {rank}) completed")
+        if n_rows > 0 and filtered_len == 0:
+            raise ValueError(
+                f"Every example in the '{split_name}' split was dropped during tokenization "
+                f"({n_rows} → 0). The usual cause is a wrong field name (check conversation_field / text_field) "
+                f"or an assistant_message_template that does not match the rendered assistant turn, "
+                f"not max_length={config.max_length}. Inspect one raw example against the config."
             )
-            return native_ds
+        report_rejected_rows(
+            n_rows, filtered_len, f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
+        )
+        return native_ds
 
     all_texts = text_col.to_pylist()
     use_i32 = len(tokenizer) < (1 << 31) and (eos_id is None or 0 <= eos_id < (1 << 31))
@@ -452,7 +449,9 @@ def _fast_tokenize_text_dataset(
             f"not max_length={config.max_length}. Inspect one raw example against the config."
         )
 
-    report_rejected_rows(n_rows, filtered_len, f"tokenization of '{split_name}' (rows over max_length={config.max_length})")
+    report_rejected_rows(
+        n_rows, filtered_len, f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
+    )
 
     out_cols: dict[str, pa.ChunkedArray] = {"input_ids": pa.chunked_array(id_chunks, type=pa.list_(pa_id_type))}
     if include_attention_mask:

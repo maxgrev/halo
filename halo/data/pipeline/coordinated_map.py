@@ -41,7 +41,7 @@ from halo.data.pipeline.map_column_types import (
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.preprocessed._fast_bpe_native import fast_pack_bfd_arrow
 from halo.data.sources.dataset_cache import publish_cached_download
-from halo.env import env_flag, env_int
+from halo.env import env_int
 from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
@@ -573,7 +573,7 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
-    if env_flag("HALO_FAST_PACK", True) and _scratch_cache_dir is not None:
+    if _scratch_cache_dir is not None:
         if not len(dataset):
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
         rank = get_global_rank()
@@ -600,11 +600,20 @@ def coordinated_pack(
             if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
                 raise ValueError(f"Cannot pack the {split} split: it has no rows.")
             return batch_starts.with_format("arrow").map(
-                pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
+                pack,
+                batched=True,
+                batch_size=1,
+                remove_columns=["batch_start"],
+                desc=operation_name,
+                **operation_kwargs,
             )
 
         packed = coordinated_dataset_operation(
-            pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
+            pack_rows,
+            dataset=dataset,
+            operation_name=operation_name,
+            num_proc=num_proc,
+            cache_file_name=cache_file_name,
         )
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format

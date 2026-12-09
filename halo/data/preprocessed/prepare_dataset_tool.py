@@ -29,7 +29,6 @@ from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
-from halo.env import env_flag
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 
@@ -87,15 +86,10 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     tok_json_path = (
-        os.path.join(config.model_name_or_path, "tokenizer.json")
-        if os.path.isdir(config.model_name_or_path)
-        else None
+        os.path.join(config.model_name_or_path, "tokenizer.json") if os.path.isdir(config.model_name_or_path) else None
     )
-    if env_flag("HALO_FAST_NATIVE_BPE", True):
-        warmup_native_model_async(tok_json_path)
-    tokenizer = AutoTokenizer.from_pretrained(
-        config.model_name_or_path, trust_remote_code=config.trust_remote_code
-    )
+    warmup_native_model_async(tok_json_path)
+    tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     backend_before = getattr(tokenizer, "backend_tokenizer", None)
     added_before = len(backend_before.get_added_tokens_decoder()) if backend_before is not None else -1
     apply_tokenizer_overrides(tokenizer, config)
@@ -323,7 +317,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
     # Output-side classification: a bare "org/name" stays local; only an explicit hf:// uploads.
     output_type, output_bucket, output_key = parse_dataset_destination(args.output)
 
-    if not config.is_vlm and config.mode == "text" and env_flag("HALO_FAST_NATIVE_BPE", True):
+    if not config.is_vlm and config.mode == "text":
         tok_json_hint = (
             os.path.join(config.model_name_or_path, "tokenizer.json")
             if os.path.isdir(config.model_name_or_path)
@@ -378,13 +372,13 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        if not config.is_vlm and env_flag("HALO_PARALLEL_LOAD", True):
+        if not config.is_vlm:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 ds_future = pool.submit(load_input_dataset, args)
                 tokenizer_or_processor = load_tokenizer(config)
                 dataset = ds_future.result()
         else:
-            tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+            tokenizer_or_processor = load_vlm_processor(config)
             dataset = load_input_dataset(args)
         require_declared_columns(dataset, config, args.input)
         try:
