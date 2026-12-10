@@ -106,8 +106,8 @@ def _lora_wgrad_stream_min_m() -> int:
 
 
 def _lora_wgrad_stream_max_m() -> int:
-    """Maximum token rows ``m`` for dual-stream LoRA overlap (default 0 = unlimited; positive caps ``m <= max_m``)."""
-    return max(0, env_int("HALO_FUSED_LORA_WGRAD_STREAM_MAX_M", 0))
+    """Maximum token rows ``m`` for dual-stream LoRA overlap (default 4096 to avoid 2-stream HBM fragmentation at 8k+; 0 disables cap)."""
+    return max(0, env_int("HALO_FUSED_LORA_WGRAD_STREAM_MAX_M", 4096))
 
 
 def _get_or_create_lora_side_stream(device: torch.device) -> torch.cuda.Stream:

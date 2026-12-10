@@ -88,7 +88,7 @@ def test_fused_lora_wgrad_stream_toggle_and_cpu_noop(monkeypatch):
     assert fused_lora_wgrad_stream_enabled() is True
     assert fused_lora_fwd_stream_enabled() is True
     assert _lora_wgrad_stream_min_m() == 2048
-    assert _lora_wgrad_stream_max_m() == 0
+    assert _lora_wgrad_stream_max_m() == 4096
     assert _dense_gc_reserve_gib() == 13.0
     assert _get_lora_wgrad_stream(torch.device("cpu")) is None
     assert _get_lora_fwd_stream(torch.device("cpu"), 4096) is None
@@ -104,17 +104,16 @@ def test_fused_lora_wgrad_stream_toggle_and_cpu_noop(monkeypatch):
         assert _get_lora_fwd_stream(cuda_dev, 1024) is None
         assert _get_lora_wgrad_stream(cuda_dev, 2048) is sentinel
         assert _get_lora_fwd_stream(cuda_dev, 4096) is sentinel
-        # M2: default max_m=0 (unlimited) keeps side-stream overlap active at 8k, 16k, and 32k rows.
-        assert _get_lora_wgrad_stream(cuda_dev, 8192) is sentinel
-        assert _get_lora_fwd_stream(cuda_dev, 8192) is sentinel
-        assert _get_lora_wgrad_stream(cuda_dev, 32768) is sentinel
-        assert _get_lora_fwd_stream(cuda_dev, 32768) is sentinel
-
-        monkeypatch.setenv("HALO_FUSED_LORA_WGRAD_STREAM_MAX_M", "4096")
-        assert _lora_wgrad_stream_max_m() == 4096
-        assert _get_lora_wgrad_stream(cuda_dev, 4096) is sentinel
+        # Default max_m=4096 disables dual-stream overlap at >=8k tokens to prevent HBM allocator thrashing (E0050).
         assert _get_lora_wgrad_stream(cuda_dev, 8192) is None
         assert _get_lora_fwd_stream(cuda_dev, 8192) is None
+        assert _get_lora_wgrad_stream(cuda_dev, 32768) is None
+        assert _get_lora_fwd_stream(cuda_dev, 32768) is None
+
+        monkeypatch.setenv("HALO_FUSED_LORA_WGRAD_STREAM_MAX_M", "0")
+        assert _lora_wgrad_stream_max_m() == 0
+        assert _get_lora_wgrad_stream(cuda_dev, 8192) is sentinel
+        assert _get_lora_fwd_stream(cuda_dev, 8192) is sentinel
 
     monkeypatch.setenv("HALO_FUSED_LORA_WGRAD_STREAM_MAX_M", "8192")
     assert _lora_wgrad_stream_max_m() == 8192
