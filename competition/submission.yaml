@@ -68,12 +68,14 @@ finetune:
   eval_data: ''
   post: ''
 partner:
-  used: 'Modal: hosted the persistent mahtan-halo-cache Volume (64.4 GB weights, canonical UltraChat 1k-32k, base
-    .git pack), CPU-4/16 ruff and pytest verification gates, 1x H200 kernel A/B/B/A brackets, 8x H200 PyTorch profiler
-    traces, and 8x H200 SFT certifications (172 of 247 governed campaign jobs, ~70%, tracked in .mahtan/state.db
-    with 0 unbooked closed leases; sanitized modal_halo_runner.py published with the writeup). Lovable: hosts our
-    zero-login public technical writeup, interactive real-time 6.04x step race, runnable Mahtan verdict rule, 54-experiment
-    ledger, and drag-and-drop Halo compare.py result.json viewer.'
+  used: "Modal: hosted the persistent mahtan-halo-cache Volume (64.4 GB weights, canonical UltraChat 1k-32k, base\
+    \ .git pack), CPU-4/16 ruff and pytest verification gates, 1x H200 kernel A/B/B/A brackets, 8x H200 PyTorch\
+    \ profiler traces, and 8x H200 SFT certifications \u2014 172 of 247 governed campaign jobs (~70%), including\
+    \ 33.79 GPU-hours across 86 Modal GPU leases with recorded durations (partial recorded usage; 0 unbooked closed\
+    \ leases in .mahtan/state.db; sanitized modal_halo_runner.py published with the writeup while the broader Mahtan\
+    \ workbench repo remains private). Lovable: hosts our zero-login public technical writeup, interactive real-time\
+    \ 6.04x step race, runnable Mahtan verdict rule, 54-experiment ledger, and drag-and-drop Halo compare.py result.json\
+    \ viewer."
   url: ''
   video: ''
 final_review: false
@@ -85,21 +87,25 @@ artifacts:
 - competition/artifacts/nemotron_stress_ablation_sft.json
 agents:
 - name: Antigravity
-  model: Gemini Neon / Gemini Carbon / Claude Opus 5.5 / GPT-6.2-Astra
+  model: Gemini Neon / Gemini Carbon / Gemini Hydrogen / Claude Opus 5.5 / GPT-6.2-Astra
 - name: Claude Code
-  model: Claude Opus 5.5
+  model: Claude Opus 5.5 / Claude Fable 5.2 / Claude Sonnet 5.5 / Claude Haiku 5.5
 - name: Codex
-  model: GPT-6.2-Astra
-notes: 'Headline 6.040x (5.0048 to 30.2266 samples/s/GPU, 1,598.5 to 264.7 ms/step) is certified 3-repeat on HF
-  Jobs 8x H200 (pruned commit f7169bbf, KIT_LINES=0, 4/4 checks, 378/378 params). Supporting artifacts in competition/artifacts/nemotron_stress_ablation_sft.json:
-  matched 2x2 ablation (intermediate packing-only 1.897x and EP8-stack-only 2.742x are 1-repeat 100-step diagnostics;
-  combined 6.040x = +16.1% synergy), 20-step head-only batch stress up to 6144x32 (0 OOMs), and 4 single-launch/side
-  25-step SFT points (2.573x geomean). Campaign governed by Mahtan across 247 jobs (172 on Modal, ~70%, 0 unbooked
-  closed leases).'
+  model: GPT-6.2-Astra / GPT-6.3-Astra
+notes: 'Headline 6.040x (exact 6.0395x; 5.0048 to 30.2266 samples/s/GPU, 1,598.5 to 264.7 ms/step, whole launch
+  ~230 s to ~96 s = ~2.40x, time to step 1 61.0 to 57.3 s) is certified 3-repeat on HF Jobs 8x H200 (pruned commit
+  f7169bbf, +20,238 runtime lines across 49 files, 5 catalogued HALO_* flags, KIT_LINES=0, 4/4 checks, 378/378 params).
+  Point 6144x8 names the UltraFeedback completion-length cap (median real completion 333 tokens, max 1,110). Key
+  Mahtan wins: E0053 (+3.72%) and E0054 (+5.89%). Supporting artifacts in competition/artifacts/nemotron_stress_ablation_sft.json:
+  matched 2x2 ablation (1-repeat 100-step intermediate cells: 1.897x packing only, 2.742x EP8 stack only, 6.040x
+  combined = +16.1% synergy), 20-step head-only batch stress up to 6144x32 (0 OOMs; 63.0 GiB at 6144x16, 86.1 GiB
+  at 6144x32), and 4 single-launch/side 25-step SFT points (2.573x geomean). Campaign governed by private Mahtan
+  workbench across 247 jobs: Modal 172 (~70%, 33.79 GPU-hours across 86 recorded GPU leases), HF Jobs 34, RunPod
+  21, Nebius Spot VMs 13, Brev 4, Vast.ai 3.'
 limitations: Submitted GPU numbers establish NVIDIA H200 SXM (139.81 GiB HBM, sm_90) behavior. Peak allocated HBM
   rises from 44.2 to 100.1 GiB at 6144x8; 80 GiB H100 and Blackwell (sm_100) rely on the adaptive HBM guard and
-  were not benchmarked end-to-end. Whole-launch speedup is ~2.40x (~230 s to ~96 s) due to 57-61 s model load. Multi-node
-  EP and RL convergence past 100 steps untested.
+  were not benchmarked end-to-end. Whole-launch speedup is ~2.40x (~230 s to ~96 s) due to 57-61 s startup and model
+  load. Multi-node EP and RL convergence past 100 steps untested.
 extra:
   model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
   reference_row: "nemotron-3.5-lightning-offline-grpo-ep8"
