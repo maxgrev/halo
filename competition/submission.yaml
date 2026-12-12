@@ -25,7 +25,7 @@ run:
   config: scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml
   gpus: 1
   hardware: H200
-  minutes: 3
+  minutes: 10
 result:
   metric: tokens per second per GPU, geometric mean over the reference row's points
   unit: tokens/s/GPU
@@ -117,10 +117,11 @@ finetune:
   post: ''
 partner:
   used: 'Modal: hosted the persistent mahtan-halo-cache Volume (64.4 GB weights, canonical UltraChat 1k-32k, base
-    .git pack), CPU-4 ruff/pytest verification jobs, 1x H200 kernel A/B/B/A gates, 8x H200 PyTorch profiler traces,
-    and 8x H200 SFT certifications ($230.84 across 175 logged GPU jobs in .mahtan/state.db). Lovable: hosts our
-    zero-login public technical writeup, interactive Mahtan 54-experiment verdict explorer, and drag-and-drop Halo
-    compare.py result.json comparison viewer for Halo users.'
+    .git pack), CPU-4/16 ruff and pytest verification gates, 1x H200 kernel A/B/B/A brackets, 8x H200 PyTorch profiler
+    traces, and 8x H200 SFT certifications (172 of 247 governed campaign jobs, ~70%, tracked in .mahtan/state.db
+    with 0 unbooked closed leases; sanitized modal_halo_runner.py published with the writeup). Lovable: hosts our
+    zero-login public technical writeup, interactive real-time 6.04x step race, runnable Mahtan verdict rule, 54-experiment
+    ledger, and drag-and-drop Halo compare.py result.json viewer.'
   url: ''
   video: ''
 final_review: false
@@ -131,24 +132,20 @@ artifacts:
 - competition/artifacts/muse_glimmer_1gpu_result.json
 agents:
 - name: Antigravity
-  model: Gemini 3.1 Pro / Claude Opus
+  model: Gemini Neon / Gemini Carbon / Claude Opus 5.5 / GPT-6.2-Astra
 - name: Claude Code
-  model: Claude Opus 4.6
+  model: Claude Opus 5.5
 - name: Codex
-  model: GPT-5.4
-notes: 'Final certified on pruned commit b98a6a99c9fd030c9e6e18ab543031258c1111f2 on NVIDIA Brev 1x H200 SXM (mahtan-muse-h200-v4,
-  210.6 min, $22.75). Official 3-repeat sweep measured all 10 unique points: 9 common points give 1.8385x geomean
-  (2,374.0 to 4,364.5 tok/s/GPU, faster absolute head throughput on every point than pre-prune d03f7f86 4,313.2;
-  all 7 checks pass, 728/728 parameters stepped) and seq 32k batch 1 trains at 3,391.2 tok/s/GPU (126.6 GiB) where
-  baseline OOMs. Initial pruned commit 0bb3a60c on HF 1x H200 ($15.50) regressed to 1.6985x because pruning accidentally
-  set HALO_FUSED_LORA_WGRAD_STREAM_MAX_M=0, a default already killed in Mahtan E0050 (-9.17% at 16k x 1); restoring
-  default 4096 in b98a6a99 recovered +14.0 percentage points and motivated our mahtan gate killed-defaults release
-  check (maxgrev/mahtan commit c7ba9d0). Bundled opt-prep-v2 (a976e787) also reaches 10.096x tokenization on muse-spark-open-tokenization-cpu16
-  and 7.612x on muse-glimmer-30b-tokenization-cpu16.'
-limitations: Selective direct-grad checkpointing increases allocated HBM at 1k through 8k (for example 71.2 to 119.0
-  GiB at 4k x 1) to stay within the 140 GiB H200 envelope and automatically checkpoints more layers on smaller GPUs.
-  Side-stream LoRA wgrad overlap at large M was tested and rejected via Mahtan (E0050, -9.17% at 16k x 1) and stays
-  disabled at default threshold 4096. Multi-GPU FSDP2/CP2/TP2 rows were not submitted in this manifest.
+  model: GPT-6.2-Astra
+notes: 'Certified 3-repeat on NVIDIA Brev 1x H200 SXM (pruned commit b98a6a99, KIT_LINES=0, 7/7 checks, 728/728
+  params): 2,374.0 to 4,364.5 tok/s/GPU (1.8385x over 9 common points, beating pre-prune d03f7f86 on every point)
+  plus 32k x 1 unlock at 3,391.2 tok/s/GPU in 126.6 GiB where stock OOMs. Bundles the identical halo/data/ C11 preparation
+  engine (4,761 runtime lines, ~32% of runtime diff) which also reaches 10.096x on muse-spark-open and 7.612x on
+  muse-glimmer-30b CPU-16. Campaign governed by Mahtan across 247 jobs (172 on Modal, ~70%, 0 unbooked closed leases).'
+limitations: Submitted GPU numbers establish NVIDIA H200 SXM (sm_90) behavior (up to 129.3 GiB allocated); 80 GiB
+  H100 and Blackwell (sm_100) rely on the memory-budgeted checkpointing guard and were not benchmarked end-to-end.
+  Side-stream LoRA wgrad overlap at large M regressed 16k x 1 by -9.17% (Mahtan E0050 KILL) and remains capped at
+  _lora_wgrad_stream_max_m() = 4096.
 extra:
   model: "meta-models/Muse-Glimmer-30B"
   reference_row: "muse-glimmer-30b-sft-lora-1gpu"
