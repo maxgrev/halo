@@ -20,8 +20,8 @@ run:
   command: python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-tokenization-cpu16
   config: scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml
   gpus: 1
-  hardware: H200
-  minutes: 2
+  hardware: ""
+  minutes: 4
 result:
   metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
   unit: text-tokens/s
@@ -61,10 +61,11 @@ finetune:
   post: ''
 partner:
   used: 'Modal: hosted the persistent mahtan-halo-cache Volume (64.4 GB weights, canonical UltraChat 1k-32k, base
-    .git pack), CPU-4 ruff/pytest verification jobs, 1x H200 kernel A/B/B/A gates, 8x H200 PyTorch profiler traces,
-    and 8x H200 SFT certifications ($230.84 across 175 logged GPU jobs in .mahtan/state.db). Lovable: hosts our
-    zero-login public technical writeup, interactive Mahtan 54-experiment verdict explorer, and drag-and-drop Halo
-    compare.py result.json comparison viewer for Halo users.'
+    .git pack), CPU-4/16 ruff and pytest verification gates, 1x H200 kernel A/B/B/A brackets, 8x H200 PyTorch profiler
+    traces, and 8x H200 SFT certifications (172 of 247 governed campaign jobs, ~70%, tracked in .mahtan/state.db
+    with 0 unbooked closed leases; sanitized modal_halo_runner.py published with the writeup). Lovable: hosts our
+    zero-login public technical writeup, interactive real-time 6.04x step race, runnable Mahtan verdict rule, 54-experiment
+    ledger, and drag-and-drop Halo compare.py result.json viewer.'
   url: ''
   video: ''
 final_review: false
@@ -73,16 +74,21 @@ builds_on: []
 writeup: ''
 artifacts:
 - competition/artifacts/gpt-oss-20b-tokenization-cpu16_result.json
+- competition/artifacts/gpt-oss-20b-data-processing-cpu16_result.json
 agents:
 - name: Antigravity
-  model: Gemini 3.1 Pro / Claude Opus
+  model: Gemini Neon / Gemini Carbon / Claude Opus 5.5 / GPT-6.2-Astra
 - name: Claude Code
-  model: Claude Opus 4.6
+  model: Claude Opus 5.5
 - name: Codex
-  model: GPT-5.4
-notes: Certified 3-repeat on opt-prep-v2 commit a976e787594f9ee47503988fe554d06e7dffbd7b on HF Jobs cpu-xl (16 pinned
-  CPUs). run.hardware is set to H200 and run.gpus to 1 per manifest schema rules for CPU preparation rows. All 18
-  Halo convention suites passed (205 passed, 4,055 subtests, 0 failed).
+  model: GPT-6.2-Astra
+notes: 'Measured on 16 pinned CPUs (HF Jobs cpu-xl, commit a976e787, KIT_LINES=0, 4/4 checks); run.hardware is left
+  empty per Halo issue #449 / CPU-only FAQ. o200k-style 200k-vocab ByteLevel-BPE (no normalizer): dedicated ASCII
+  o200k C11 pre-tokenizer DFA, 16-byte open-addressing merge table, direct Arrow `int32` buffers, and zero-copy
+  C11 exact BFD packer. Companion certified 3-repeat `gpt-oss-20b-data-processing-cpu16` on identical commit `a976e787`:
+  `1,506.4` to `12,551.8 rows/s` (`8.332x`, `4/4` checks, committed under `competition/artifacts/gpt-oss-20b-data-processing-cpu16_result.json`).
+  Shared _csrc/ engine across the five CPU-16 tracks (uniqueness credit claimed once). Campaign governed by Mahtan
+  across 247 jobs (172 on Modal, ~70%).'
 limitations: First-use C11 compilation into a process-private temporary directory adds about 0.8 s to cold launch
   overhead (included in the reported 41.9 s launch wall time). Tokenizers whose validation disagrees on any edge
   case fall back automatically to Hugging Face tokenizers.
