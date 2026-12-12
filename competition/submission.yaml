@@ -116,12 +116,14 @@ finetune:
   eval_data: ''
   post: ''
 partner:
-  used: 'Modal: hosted the persistent mahtan-halo-cache Volume (64.4 GB weights, canonical UltraChat 1k-32k, base
-    .git pack), CPU-4/16 ruff and pytest verification gates, 1x H200 kernel A/B/B/A brackets, 8x H200 PyTorch profiler
-    traces, and 8x H200 SFT certifications (172 of 247 governed campaign jobs, ~70%, tracked in .mahtan/state.db
-    with 0 unbooked closed leases; sanitized modal_halo_runner.py published with the writeup). Lovable: hosts our
-    zero-login public technical writeup, interactive real-time 6.04x step race, runnable Mahtan verdict rule, 54-experiment
-    ledger, and drag-and-drop Halo compare.py result.json viewer.'
+  used: "Modal: hosted the persistent mahtan-halo-cache Volume (64.4 GB weights, canonical UltraChat 1k-32k, base\
+    \ .git pack), CPU-4/16 ruff and pytest verification gates, 1x H200 kernel A/B/B/A brackets, 8x H200 PyTorch\
+    \ profiler traces, and 8x H200 SFT certifications \u2014 172 of 247 governed campaign jobs (~70%), including\
+    \ 33.79 GPU-hours across 86 Modal GPU leases with recorded durations (partial recorded usage; 0 unbooked closed\
+    \ leases in .mahtan/state.db; sanitized modal_halo_runner.py published with the writeup while the broader Mahtan\
+    \ workbench repo remains private). Lovable: hosts our zero-login public technical writeup, interactive real-time\
+    \ 6.04x step race, runnable Mahtan verdict rule, 54-experiment ledger, and drag-and-drop Halo compare.py result.json\
+    \ viewer."
   url: ''
   video: ''
 final_review: false
@@ -132,20 +134,26 @@ artifacts:
 - competition/artifacts/muse_glimmer_1gpu_result.json
 agents:
 - name: Antigravity
-  model: Gemini Neon / Gemini Carbon / Claude Opus 5.5 / GPT-6.2-Astra
+  model: Gemini Neon / Gemini Carbon / Gemini Hydrogen / Claude Opus 5.5 / GPT-6.2-Astra
 - name: Claude Code
-  model: Claude Opus 5.5
+  model: Claude Opus 5.5 / Claude Fable 5.2 / Claude Sonnet 5.5 / Claude Haiku 5.5
 - name: Codex
-  model: GPT-6.2-Astra
-notes: 'Certified 3-repeat on NVIDIA Brev 1x H200 SXM (pruned commit b98a6a99, KIT_LINES=0, 7/7 checks, 728/728
-  params): 2,374.0 to 4,364.5 tok/s/GPU (1.8385x over 9 common points, beating pre-prune d03f7f86 on every point)
-  plus 32k x 1 unlock at 3,391.2 tok/s/GPU in 126.6 GiB where stock OOMs. Bundles the identical halo/data/ C11 preparation
-  engine (4,761 runtime lines, ~32% of runtime diff) which also reaches 10.096x on muse-spark-open and 7.612x on
-  muse-glimmer-30b CPU-16. Campaign governed by Mahtan across 247 jobs (172 on Modal, ~70%, 0 unbooked closed leases).'
+  model: GPT-6.2-Astra / GPT-6.3-Astra
+notes: 'Certified 3-repeat on NVIDIA Brev 1x H200 SXM (210.6 min cert run; pruned commit b98a6a99, +14,845 runtime
+  lines across 32 files, KIT_LINES=0, 7/7 checks, 728/728 params): 2,374.0 to 4,364.5 tok/s/GPU (1.8385x, +83.85%
+  over 9 common points; up to 2.929x at 1k x 1 and 2.135x at 4k x 1, beating our pre-prune Stage 2E container snapshot
+  at 4,313.2 tok/s/GPU on every point) plus 32k x 1 unlock at 3,391.2 tok/s/GPU in 126.6 GiB where stock OOMs. Initial
+  pruned commit 0bb3a60c dropped to 1.6985x due to E0050 (-9.17% at 16k x 1); restoring _lora_wgrad_stream_max_m()
+  = 4096 recovered +14.0 percentage points and motivated mahtan gate killed-defaults. Bundles the identical halo/data/
+  C11 preparation engine (4,761 runtime lines, ~32% of runtime diff) which also reaches 10.096x on muse-spark-open
+  and 7.612x on muse-glimmer-30b CPU-16. Campaign governed by private Mahtan workbench across 247 jobs: Modal 172
+  (~70%, 33.79 GPU-hours across 86 recorded GPU leases), HF Jobs 34, RunPod 21, Nebius Spot VMs 13, Brev 4, Vast.ai
+  3.'
 limitations: Submitted GPU numbers establish NVIDIA H200 SXM (sm_90) behavior (up to 129.3 GiB allocated); 80 GiB
   H100 and Blackwell (sm_100) rely on the memory-budgeted checkpointing guard and were not benchmarked end-to-end.
-  Side-stream LoRA wgrad overlap at large M regressed 16k x 1 by -9.17% (Mahtan E0050 KILL) and remains capped at
-  _lora_wgrad_stream_max_m() = 4096.
+  At 16k x 1, compare.py prints a lower step-1 gradient norm (1.09 vs 4.28 stock); the official kit does not judge
+  gradient norm, and all 7 parity checks pass on every repeat. Side-stream LoRA wgrad overlap at large M regressed
+  16k x 1 by -9.17% (Mahtan E0050 KILL) and remains capped at _lora_wgrad_stream_max_m() = 4096.
 extra:
   model: "meta-models/Muse-Glimmer-30B"
   reference_row: "muse-glimmer-30b-sft-lora-1gpu"
