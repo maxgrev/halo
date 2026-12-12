@@ -59,12 +59,14 @@ finetune:
   eval_data: ''
   post: ''
 partner:
-  used: 'Modal: hosted the persistent mahtan-halo-cache Volume (64.4 GB weights, canonical UltraChat 1k-32k, base
-    .git pack), CPU-4/16 ruff and pytest verification gates, 1x H200 kernel A/B/B/A brackets, 8x H200 PyTorch profiler
-    traces, and 8x H200 SFT certifications (172 of 247 governed campaign jobs, ~70%, tracked in .mahtan/state.db
-    with 0 unbooked closed leases; sanitized modal_halo_runner.py published with the writeup). Lovable: hosts our
-    zero-login public technical writeup, interactive real-time 6.04x step race, runnable Mahtan verdict rule, 54-experiment
-    ledger, and drag-and-drop Halo compare.py result.json viewer.'
+  used: "Modal: hosted the persistent mahtan-halo-cache Volume (64.4 GB weights, canonical UltraChat 1k-32k, base\
+    \ .git pack), CPU-4/16 ruff and pytest verification gates, 1x H200 kernel A/B/B/A brackets, 8x H200 PyTorch\
+    \ profiler traces, and 8x H200 SFT certifications \u2014 172 of 247 governed campaign jobs (~70%), including\
+    \ 33.79 GPU-hours across 86 Modal GPU leases with recorded durations (partial recorded usage; 0 unbooked closed\
+    \ leases in .mahtan/state.db; sanitized modal_halo_runner.py published with the writeup while the broader Mahtan\
+    \ workbench repo remains private). Lovable: hosts our zero-login public technical writeup, interactive real-time\
+    \ 6.04x step race, runnable Mahtan verdict rule, 54-experiment ledger, and drag-and-drop Halo compare.py result.json\
+    \ viewer."
   url: ''
   video: ''
 final_review: false
@@ -75,22 +77,26 @@ artifacts:
 - competition/artifacts/gemma4-26b-a4b-data-processing-cpu16_result.json
 agents:
 - name: Antigravity
-  model: Gemini Neon / Gemini Carbon / Claude Opus 5.5 / GPT-6.2-Astra
+  model: Gemini Neon / Gemini Carbon / Gemini Hydrogen / Claude Opus 5.5 / GPT-6.2-Astra
 - name: Claude Code
-  model: Claude Opus 5.5
+  model: Claude Opus 5.5 / Claude Fable 5.2 / Claude Sonnet 5.5 / Claude Haiku 5.5
 - name: Codex
-  model: GPT-6.2-Astra
-notes: 'Measured on 16 pinned CPUs (HF Jobs cpu-xl, commit a976e787, KIT_LINES=0, 4/4 checks); run.hardware is left
-  empty per Halo issue #449 / CPU-only FAQ. SentencePiece Metaspace (not ByteLevel-BPE): automatic validator fallback
-  keeps Hugging Face `tokenizers` for exact token IDs while parallel C11 Parquet extraction and zero-copy C11 BFD
-  packing deliver `1.889x` end-to-end. Because Gemma 4 uses a SentencePiece Metaspace pre-tokenizer (accounting
-  for ~31 s of the optimized processing clock), our built-in validator intentionally preserves Hugging Face `tokenizers`
-  for bit-exact token IDs while our C11 Parquet reader and exact BFD packer accelerate the host pipeline. Shared
-  _csrc/ engine across the five CPU-16 tracks (uniqueness credit claimed once). Campaign governed by Mahtan across
-  247 jobs (172 on Modal, ~70%).'
-limitations: Gemma 4 uses a SentencePiece-style Metaspace tokenizer rather than ByteLevel-BPE, so the built-in validator
-  keeps Hugging Face tokenizers for token IDs and accelerates Parquet extraction, Arrow construction, and exact
-  C11 BFD sequence packing.
+  model: GPT-6.2-Astra / GPT-6.3-Astra
+notes: 'Measured on 16 pinned CPUs (HF Jobs cpu-xl, commit a976e787, 4,761 runtime lines across _fast_bpe_native.py
+  and five _csrc/ files, KIT_LINES=0, 4/4 checks); run.hardware is left empty per Halo issue #449 / CPU-only FAQ.
+  Startup probe validates synthetic edge cases plus up to 16 sampled corpus rows; official compare.py batch_digests
+  verify all 100,000 rows bit-for-bit. SentencePiece Metaspace (not ByteLevel-BPE): fork-based Rust tokenization
+  over shared-memory buffers with inline filtering (`63.67 s` -> `30.89 s` median tokenize+filter), plus parallel
+  C11 Parquet extraction and zero-copy C11 BFD packing for `1.889x` end-to-end. Primary whole-sample result: 1,292.5
+  -> 2,440.8 rows/s (1.889x, +88.85%, launch wall 110.5 -> 73.7 s). Gemma 4 uses a SentencePiece Metaspace pre-tokenizer
+  rather than ByteLevel-BPE; our fork-based Rust tokenization path over shared-memory buffers with inline filtering
+  cut median tokenize+filter stage time from 63.67 s to 30.89 s, paired with parallel C11 Parquet reads and zero-copy
+  C11 BFD packing. Shared _csrc/ engine across the five CPU-16 tracks (uniqueness credit claimed once). Campaign
+  governed by private Mahtan workbench across 247 jobs: Modal 172 (~70%, 33.79 GPU-hours across 86 recorded GPU
+  leases) and HF Jobs 34 (including the 12-row CPU-16 certification).'
+limitations: Cold shared-library compilation into a process-private temp dir adds ~0.8 s per launch (included in
+  measured wall time). Non-ByteLevel-BPE tokenizers or any startup probe mismatch fall back automatically to Hugging
+  Face tokenizers.
 extra:
   model: "google/gemma-4-26B-A4B-it"
   reference_row: "gemma4-26b-a4b-data-processing-cpu16"
