@@ -17,33 +17,33 @@ description: 'Accelerates qwen3-4b-tokenization-cpu16 and qwen3-4b-data-processi
   rows/s (7.769x data processing, launch wall 113.9 to 42.1 s), all 4 checks passing.'
 base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 run:
-  command: python scripts/benchmarks/reference/compare.py measure qwen3-4b-tokenization-cpu16
+  command: python scripts/benchmarks/reference/compare.py measure qwen3-4b-data-processing-cpu16
   config: scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml
   gpus: 1
   hardware: ""
   minutes: 4
 result:
-  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
-  unit: text-tokens/s
+  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: rows/s
   repeats: 3
-  baseline: 1253362.9
-  value: 11924044.9
-  conditions: 'reference row qwen3-4b-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16
-    map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side,
-    3 interleaved repeats per side, base d18283633f241412d888c2d9a3c3858698be38bd, gain 9.5136 (+851.36%): the geometric
+  seed: null
+  baseline: 1228.9
+  value: 9547.5
+  conditions: 'reference row qwen3-4b-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only,
+    16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side,
+    3 interleaved repeats per side, base d18283633f241412d888c2d9a3c3858698be38bd, gain 7.7691 (+676.91%): the geometric
     mean of the speedups of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     none. Checks passed on every repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch
-    to exit, the median base/head and the head''s warm-up launch: whole sample 115.5/40.0, 42.5. Seconds the head''s
-    median saves in the clock and from launch to exit: whole sample 74.2/75.5. The head''s warm-up launch in the
-    clock over its measured median: whole sample 1.07. CPU seconds in the clock per pinned CPU and second, the median
-    base/head: whole sample 0.56/0.22 by process tree, 0.56/0.22 by cgroup.'
+    to exit, the median base/head and the head''s warm-up launch: whole sample 113.9/42.1, 43.3. Seconds the head''s
+    median saves in the clock and from launch to exit: whole sample 70.9/71.8. The head''s warm-up launch in the
+    clock over its measured median: whole sample 1.09. CPU seconds in the clock per pinned CPU and second, the median
+    base/head: whole sample 0.59/0.21 by process tree, 0.59/0.21 by cgroup.'
   points:
   - label: whole sample
-    baseline: 1253362.9
-    value: 11924044.9
-  seed: null
+    baseline: 1228.9
+    value: 9547.5
 optimization:
-  category: tokenization
+  category: data-processing
   dataset: HuggingFaceFW/fineweb-edu
   subset: sample-10BT
   dataset_reason: Pinned FineWeb-Edu 100,000-row sample of Halo's official qwen3-4b-tokenization-cpu16 reference
@@ -60,12 +60,14 @@ finetune:
   eval_data: ''
   post: ''
 partner:
-  used: 'Modal: hosted the persistent mahtan-halo-cache Volume (64.4 GB weights, canonical UltraChat 1k-32k, base
-    .git pack), CPU-4/16 ruff and pytest verification gates, 1x H200 kernel A/B/B/A brackets, 8x H200 PyTorch profiler
-    traces, and 8x H200 SFT certifications (172 of 247 governed campaign jobs, ~70%, tracked in .mahtan/state.db
-    with 0 unbooked closed leases; sanitized modal_halo_runner.py published with the writeup). Lovable: hosts our
-    zero-login public technical writeup, interactive real-time 6.04x step race, runnable Mahtan verdict rule, 54-experiment
-    ledger, and drag-and-drop Halo compare.py result.json viewer.'
+  used: "Modal: hosted the persistent mahtan-halo-cache Volume (64.4 GB weights, canonical UltraChat 1k-32k, base\
+    \ .git pack), CPU-4/16 ruff and pytest verification gates, 1x H200 kernel A/B/B/A brackets, 8x H200 PyTorch\
+    \ profiler traces, and 8x H200 SFT certifications \u2014 172 of 247 governed campaign jobs (~70%), including\
+    \ 33.79 GPU-hours across 86 Modal GPU leases with recorded durations (partial recorded usage; 0 unbooked closed\
+    \ leases in .mahtan/state.db; sanitized modal_halo_runner.py published with the writeup while the broader Mahtan\
+    \ workbench repo remains private). Lovable: hosts our zero-login public technical writeup, interactive real-time\
+    \ 6.04x step race, runnable Mahtan verdict rule, 54-experiment ledger, and drag-and-drop Halo compare.py result.json\
+    \ viewer."
   url: ''
   video: ''
 final_review: false
@@ -73,27 +75,30 @@ trajectories: []
 builds_on: []
 writeup: ''
 artifacts:
-- competition/artifacts/qwen3-4b-tokenization-cpu16_result.json
 - competition/artifacts/qwen3-4b-data-processing-cpu16_result.json
+- competition/artifacts/qwen3-4b-tokenization-cpu16_result.json
 agents:
 - name: Antigravity
-  model: Gemini Neon / Gemini Carbon / Claude Opus 5.5 / GPT-6.2-Astra
+  model: Gemini Neon / Gemini Carbon / Gemini Hydrogen / Claude Opus 5.5 / GPT-6.2-Astra
 - name: Claude Code
-  model: Claude Opus 5.5
+  model: Claude Opus 5.5 / Claude Fable 5.2 / Claude Sonnet 5.5 / Claude Haiku 5.5
 - name: Codex
-  model: GPT-6.2-Astra
-notes: 'Measured on 16 pinned CPUs (HF Jobs cpu-xl, commit a976e787, KIT_LINES=0, 4/4 checks); run.hardware is left
-  empty per Halo issue #449 / CPU-only FAQ. Qwen3-4B ByteLevel-BPE with Unicode NFC normalizer: custom C11 ASCII
-  + NFC-invariant scan (`CCC == 0 && NFC_QC == Yes`) with Rust `backend_tokenizer.normalizer.normalize_str` fallback
-  only on rows needing composition, lifting tokenization from `1.396x` to `9.514x` and data processing from `1.000x`
-  to `7.769x`. Companion certified 3-repeat `qwen3-4b-data-processing-cpu16` on identical commit `a976e787`: `1,228.9`
-  to `9,547.5 rows/s` (`7.769x`, `4/4` checks, committed under `competition/artifacts/qwen3-4b-data-processing-cpu16_result.json`).
-  Shared _csrc/ engine across the five CPU-16 tracks (uniqueness credit claimed once). Campaign governed by Mahtan
-  across 247 jobs (172 on Modal, ~70%).'
-limitations: Cold C11 compilation into a process-private temporary directory adds about 0.8 s per launch (included
-  in the 40.0 s wall time). Remaining non-ASCII rows that fail the C11 NFC-invariant check (CCC == 0 && NFC_QC ==
-  Yes) fall back strictly to backend_tokenizer.normalizer.normalize_str in the Rust tokenizers crate before PCRE2-JIT
-  pre-tokenization.
+  model: GPT-6.2-Astra / GPT-6.3-Astra
+notes: 'Measured on 16 pinned CPUs (HF Jobs cpu-xl, commit a976e787, 4,761 runtime lines across _fast_bpe_native.py
+  and five _csrc/ files, KIT_LINES=0, 4/4 checks); run.hardware is left empty per Halo issue #449 / CPU-only FAQ.
+  Startup probe validates synthetic edge cases plus up to 16 sampled corpus rows; official compare.py batch_digests
+  verify all 100,000 rows bit-for-bit. Qwen3-4B ByteLevel-BPE with Unicode NFC normalizer: custom C11 ASCII + NFC-invariant
+  scan (`CCC == 0 && NFC_QC == Yes`) with Rust `backend_tokenizer.normalizer.normalize_str` fallback only on rows
+  needing composition, lifting full data processing from `1.000x` to `7.769x` and tokenization from `1.396x` to
+  `9.514x`. Primary whole-sample result: 1,228.9 -> 9,547.5 rows/s (7.769x, +676.91%, launch wall 113.9 -> 42.1
+  s). Companion certified 3-repeat qwen3-4b-tokenization-cpu16 on identical commit a976e787: 1,253,362.9 -> 11,924,044.9
+  text-tokens/s (9.514x, launch wall 115.5 -> 40.0 s, 4/4 checks, committed under competition/artifacts/qwen3-4b-tokenization-cpu16_result.json).
+  Shared _csrc/ engine across the five CPU-16 tracks (uniqueness credit claimed once). Campaign governed by private
+  Mahtan workbench across 247 jobs: Modal 172 (~70%, 33.79 GPU-hours across 86 recorded GPU leases) and HF Jobs
+  34 (including the 12-row CPU-16 certification).'
+limitations: Cold shared-library compilation into a process-private temp dir adds ~0.8 s per launch (included in
+  measured wall time). Non-ByteLevel-BPE tokenizers or any startup probe mismatch fall back automatically to Hugging
+  Face tokenizers.
 extra:
   model: "Qwen/Qwen3-4B-Instruct-2507"
-  reference_row: "qwen3-4b-tokenization-cpu16"
+  reference_row: "qwen3-4b-data-processing-cpu16"
