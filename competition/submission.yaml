@@ -91,13 +91,14 @@ notes: 'Measured on 16 pinned CPUs (HF Jobs cpu-xl, commit a976e787, 4,761 runti
   C11 state machine, 4-tuple frequent-word cache, zero-copy Arrow assembly, and exact C11 BFD packer. Primary whole-sample
   result: 1,383.9 -> 10,281.7 rows/s (7.429x, +642.93%, launch wall 104.7 -> 42.7 s). Companion certified 3-repeat
   inkling2-small-tokenization-cpu16 on identical commit a976e787: 1,330,587.6 -> 12,729,367.4 text-tokens/s (9.567x,
-  launch wall 120.7 -> 42.8 s, 4/4 checks, committed under competition/artifacts/inkling2-small-tokenization-cpu16_result.json).
+  launch wall 119.3 -> 42.8 s, 4/4 checks, committed under competition/artifacts/inkling2-small-tokenization-cpu16_result.json).
   Shared _csrc/ engine across the five CPU-16 tracks (uniqueness credit claimed once). Campaign governed by private
   Mahtan workbench across 247 jobs: Modal 172 (~70%, 33.79 GPU-hours across 86 recorded GPU leases) and HF Jobs
   34 (including the 12-row CPU-16 certification).'
-limitations: Cold shared-library compilation into a process-private temp dir adds ~0.8 s per launch (included in
-  measured wall time). Non-ByteLevel-BPE tokenizers or any startup probe mismatch fall back automatically to Hugging
-  Face tokenizers.
+limitations: First use compiles five C files via gcc (-fopenmp, -march=native) into a process-private temp dir (~0.8
+  s cold compile, included in measured wall time) and dynamically loads libpcre2-8.so.0; if gcc/cc or libpcre2-8 is
+  missing, compilation fails, or the startup probe mismatches, execution falls back cleanly to stock Hugging Face
+  tokenizers. Both hopper-1.3.0 and blackwell-1.3.0 share the same Halo Dockerfile base (build-essential + libpcre2-8.so.0).
 extra:
   model: "thinkingmachines/Inkling-2-Small"
   reference_row: "inkling2-small-data-processing-cpu16"
