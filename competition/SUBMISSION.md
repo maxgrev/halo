@@ -22,7 +22,7 @@ Modular C11 + OpenMP + `libpcre2-8` preparation engine on base `d18283633f241412
 Official 3-repeat `compare.py` on 16 pinned CPUs (HF Jobs `cpu-xl`, commit `a976e787594f`, `kit_modified: false`, `run.hardware: ""` per Halo issue #449 / CPU-only FAQ, 100,000 pinned FineWeb-Edu rows):
 
 - Whole sample: `1,548.4` -> `11,443.0 rows/s` (`7.390x`, `+639.02%`, launch wall `95.8` -> `39.7 s`); all 4 official checks passed (`inputs`, bit-exact `batch_digests`, `cold_launches`, `whole_launch`).
-- Companion certified 3-repeat `mistral-small-4-tokenization-cpu16` on identical commit `a976e787`: `1,361,591.8` -> `13,413,535.9 text-tokens/s` (`9.851x`, launch wall `111.9` -> `41.0 s`, `4/4` checks, committed under `competition/artifacts/mistral-small-4-tokenization-cpu16_result.json`).
+- Companion certified 3-repeat `mistral-small-4-tokenization-cpu16` on identical commit `a976e787`: `1,361,591.8` -> `13,413,535.9 text-tokens/s` (`9.851x`, launch wall `110.7` -> `41.0 s`, `4/4` checks, committed under `competition/artifacts/mistral-small-4-tokenization-cpu16_result.json`).
 
 ## How to reproduce
 
