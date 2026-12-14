@@ -103,7 +103,7 @@ optimization:
   dataset_reason: Canonical dataset pinned by Halo's official muse-glimmer-30b-sft-lora-1gpu reference row (revision
     8049631c405ae6576f93f445c6b8166f76f5505a); FineWeb raw text cannot replace multi-turn SFT chat conversations
     for the shipped recipe.
-  post: ''
+  post: 'https://x.com/max_grev/status/2132364852303982981'
 finetune:
   checkpoint: ''
   recipe: ''
