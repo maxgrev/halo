@@ -1,6 +1,5 @@
 # Halo Competition manifest for opt-mistral (branch: submit-mistral)
 # Status note: FINAL CERTIFIED 3-repeat on opt-prep-v2 commit a976e787594f (KIT_LINES=0).
-# Before final push: fill writeup (Lovable URL), partner.url, trajectories (HF URL), and set final_review: true.
 
 schema: 1
 track: "opt-mistral"
@@ -67,12 +66,13 @@ partner:
     \ workbench repo remains private). Lovable: hosts our zero-login public technical writeup, interactive real-time\
     \ 6.04x step race, runnable Mahtan verdict rule, 54-experiment ledger, and drag-and-drop Halo compare.py result.json\
     \ viewer."
-  url: ''
+  url: 'https://mahtan-halo-bf16.lovable.app/'
   video: ''
-final_review: false
-trajectories: []
+final_review: true
+trajectories:
+- https://huggingface.co/datasets/mgrev/mahtan-halo-trajectories
 builds_on: []
-writeup: ''
+writeup: 'https://mahtan-halo-bf16.lovable.app/mistral'
 artifacts:
 - competition/artifacts/mistral-small-4-data-processing-cpu16_result.json
 - competition/artifacts/mistral-small-4-tokenization-cpu16_result.json
