@@ -46,7 +46,7 @@ optimization:
   subset: sample-10BT
   dataset_reason: Pinned FineWeb-Edu 100,000-row sample of Halo's official mistral-small-4-tokenization-cpu16 reference
     row (revision 87f09149ef4734204d70ed1d046ddc9ca3f2b8f9, 000_00000.parquet, text_sha256 387c4828c71b4461d730216b73216f3bd748445a3dada02bd49e5a1d554933c5).
-  post: ''
+  post: 'https://x.com/max_grev/status/2132375672563831000'
 finetune:
   checkpoint: ''
   recipe: ''
