@@ -55,7 +55,7 @@ optimization:
   dataset_reason: Canonical rollout set pinned by Halo's official nemotron-3.5-lightning-offline-grpo-ep8 reference
     row (revision 40b436560ca83a8dba36114c22ab3c66e43f6d5e, ultrachat.jsonl, 2,048 groups, sha256 41fa6a12783ba30cac5276b7bb7eaa9315932d2f5ab6157a51f372f50841f5b5);
     FineWeb raw text cannot replace rated prompt-completion groups for offline GRPO.
-  post: ''
+  post: 'https://x.com/max_grev/status/2132359263918141919'
 finetune:
   checkpoint: ''
   recipe: ''
